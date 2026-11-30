@@ -241,6 +241,7 @@ class Measurements(QWidget):
         self.editor = editor
         self.run_id = None
         self.pending = {}
+        self.declared = False          # whether the plan shown declares values to type in
         self.cells = {}
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -261,10 +262,13 @@ class Measurements(QWidget):
 
     def preview(self, fields):
         self.run_id = None
+        self.declared = bool(fields)
         self.render(fields, {})
-        self.setVisible(bool(fields))
+        self.setVisible(self.declared)
 
     def attach(self, run_id):
+        if not self.declared:
+            return                     # most runs declare nothing to type in: nothing to show
         try:
             data = self.editor.backend.measurements(run_id)
         except FileNotFoundError:

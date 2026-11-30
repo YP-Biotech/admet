@@ -222,6 +222,31 @@ class WindowTests(Case):
             self.wait(lambda: errors)
         self.assertIn("unknown", errors[0])
 
+    def test_a_run_shows_its_measurements_only_when_it_declares_them(self):
+        window = self.window
+        self.gates = 0
+        self.api.call("connect_fluidics")
+        self.api.call("apply_corrections")
+        index = next(i for i, stage in enumerate(window.workflow.stages) if stage.id == "custom")
+        window._select_stage(index)
+        pump(self.app)
+        editor = window._protocol_editor(window.workflow.stages[index])
+        errors = []
+        with patch.object(editor, "error", side_effect=lambda exc: errors.append(str(exc))):
+            for document in (CUSTOM, {**CUSTOM, "measurements": {"mass_mg": {"label": "Tube mass (mg)", "step": 1}}}):
+                previous = (editor.plan or {}).get("plan_id")
+                editor.set_document(document)
+                editor.build_plan()
+                self.wait(lambda: editor.plan is not None and editor.plan["plan_id"] != previous)
+                editor.execute()
+                self.wait(lambda: editor.plan["state"] == "completed")
+                if "measurements" not in document:
+                    self.assertTrue(editor.measurements.isHidden())          # nothing to type in: nothing shown
+        self.assertEqual(errors, [])
+        self.assertEqual(editor.measurements.run_id, editor.plan["run_id"])
+        self.assertFalse(editor.measurements.isHidden())
+        self.assertEqual(list(editor.measurements.cells), ["mass_mg"])
+
 
 CUSTOM = {"name": "custom_test", "steps": [{"sensor_setpoints": {"0": 10}, "trigger_type": "time",
                                             "trigger_params": {"duration_s": 0.2}, "on_complete": "zero"}]}
