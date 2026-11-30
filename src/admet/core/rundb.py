@@ -452,7 +452,8 @@ def channel_counts(columns: Iterable[str]) -> tuple[int, int]:
 
 
 def write_timeline(target: Target, rows: Iterable[dict[str, Any]], pressure_count: int, sensor_count: int) -> int:
-    """Timeline rows written at once, a reading or a QC row each as its columns say; how many."""
+    """Timeline rows written at once, a reading or a QC row each as its columns say (for tests and
+    tools); how many."""
     path, run_id = locate(target)
     keyed = run_id is not None
     connection = connect(path)
