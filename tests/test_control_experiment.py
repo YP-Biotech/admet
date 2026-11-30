@@ -104,7 +104,7 @@ class PanelTests(Case):
         self.assertEqual([(run["id"], run["oil"], run["replicates"]) for run in written["runs"]],
                          [(f"{again.code}-01", 300, 2), (f"{again.code}-02", 350, 2)])
 
-    def test_run_next_hands_over_the_next_planned_row_and_mark_records_where_it_got_to(self):
+    def test_run_next_hands_over_the_first_row_not_done_and_mark_records_where_it_got_to(self):
         panel = self.panel
         experiment = panel.new_experiment()
         panel.add_run()
@@ -116,12 +116,59 @@ class PanelTests(Case):
         panel.mark(f"{code}-01", "done", "run_folder_1")
         panel.run_next()
         panel.mark(f"{code}-02", "failed")
+        panel.run_next()                                      # a failed row is taken up again
+        panel.mark(f"{code}-02", "done", "run_folder_2")
         self.assertIsNone(panel.run_next())
 
-        self.assertEqual(asked, [f"{code}-01", f"{code}-02"])
+        self.assertEqual(asked, [f"{code}-01", f"{code}-02", f"{code}-02"])
         self.assertEqual(self.cell(0, "Run folder").text(), "run_folder_1")
-        self.assertEqual([run.state for run in experiment.runs], ["done", "failed"])
+        self.assertEqual([run.state for run in experiment.runs], ["done", "done"])
         self.assertEqual(self.notes[-1][1], "success")
+
+
+class RecoveryTests(Case):
+    def stale_experiment(self):
+        """An experiment whose first row a closed window left running, one replicate in."""
+        from admet.core.experiments import Experiment
+
+        experiment = Experiment("K7Q", "recover")
+        experiment.add(replicates=3)
+        experiment.add(oil=250)
+        go = self.api.service.runs._new("k7q_01")
+        go.write({"run_id": go.run_id, "state": "executing",
+                  "events": [{"step_name": "K7Q-01 rep01", "outcome": "completed"},
+                             {"step_name": "K7Q-01 rep02", "outcome": "running"}]})
+        experiment.mark("K7Q-01", "running", go.run_id)
+        self.api.service.experiments.save(experiment)
+        return go.run_id
+
+    def test_a_row_left_running_by_a_closed_window_is_interrupted_with_what_it_collected(self):
+        folder = self.stale_experiment()
+        asked, started = [], []
+        panel = ExperimentPanel(self.api, confirm=lambda text, then: asked.append((text, then)))
+        panel.run_requested.connect(lambda exp, run: started.append(run.run_id(exp.code)))
+        first = panel.experiment.runs[0]
+        self.assertEqual((first.state, first.collected, first.run_folders), ("interrupted", [1], [folder]))
+        self.assertEqual(panel.table.item(0, HEADERS.index("State")).text(), "interrupted · 1/3")
+        self.assertEqual(self.api.service.experiments.load("K7Q").runs[0].state, "interrupted")   # kept
+
+        panel.run_next()                                             # the interrupted row, not the next one
+        self.assertEqual(asked[0][0], "K7Q-01 was interrupted with 1 of 3 replicates collected. "
+                                      "Continue with replicates 2, 3?")
+        asked[0][1]()
+        panel.table.selectRow(1)
+        panel.run_selected()                                         # any row not done can be picked
+        self.assertEqual(started, ["K7Q-01", "K7Q-02"])
+
+    def test_a_row_this_window_is_running_is_left_alone(self):
+        self.stale_experiment()
+        panel = ExperimentPanel(self.api, is_live=lambda run_id: run_id == "K7Q-01")
+        self.assertEqual(panel.experiment.runs[0].state, "running")
+        notes = []
+        panel.notify = lambda text, kind="primary": notes.append(text)
+        panel.table.selectRow(0)
+        self.assertIsNone(panel.run_selected())
+        self.assertEqual(notes, ["K7Q-01 is running."])
 
 
 class WindowTests(Case):
@@ -246,6 +293,30 @@ class WindowTests(Case):
         self.assertEqual(editor.measurements.run_id, editor.plan["run_id"])
         self.assertFalse(editor.measurements.isHidden())
         self.assertEqual(list(editor.measurements.cells), ["mass_mg"])
+
+    def test_an_interrupted_row_goes_on_with_only_its_missing_replicate(self):
+        from admet.core.experiments import Experiment
+
+        window = self.window
+        self.gates = 0
+        self.api.call("connect_fluidics")
+        self.api.call("apply_corrections")
+        experiment = Experiment("M4T", "resume")
+        experiment.add(oil=30, cells=10, beads=10, stop_oil_ul=None, stop_s=0.2, replicates=2)
+        experiment.runs[0].state, experiment.runs[0].collected = "interrupted", [1]
+        experiment.runs[0].run_folders = ["earlier_go"]
+        self.api.service.experiments.save(experiment)
+        index = next(i for i, stage in enumerate(window.workflow.stages) if stage.id == "experiment")
+        window._select_stage(index)
+        pump(self.app)
+        panel = window._experiment
+        with patch.object(window, "_confirm", side_effect=lambda text, then, **_: then()):
+            panel.run_next()
+            self.wait(lambda: panel.experiment.runs[0].state == "done")
+        editor = window.protocol_editors["experiment_run"]
+        self.assertEqual([step["name"] for step in editor.plan["steps"]], ["M4T-01 rep02"])   # only what was missing
+        row = panel.experiment.runs[0]
+        self.assertEqual((row.collected, len(row.run_folders), self.gates), ([1, 2], 2, 1))
 
 
 CUSTOM = {"name": "custom_test", "steps": [{"sensor_setpoints": {"0": 10}, "trigger_type": "time",

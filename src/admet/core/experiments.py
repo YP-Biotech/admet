@@ -29,7 +29,8 @@ from typing import Any
 
 ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"     # no 0 O 1 I L: nothing to mistake when typed
 CODE_LENGTH = 3
-STATES = ("planned", "running", "done", "failed")
+STATES = ("planned", "running", "interrupted", "done", "failed")
+TO_RUN = ("planned", "interrupted", "failed")      # what Run next and Run selected take up
 _CODE = f"[{ALPHABET}]{{{CODE_LENGTH}}}"
 RUN_ID = re.compile(rf"{_CODE}-\d{{2,3}}")
 # A sample's id as typed into a folder's name: any case, the parts joined by -, _, . or a space, the
@@ -119,8 +120,10 @@ class Run:
     condition: str = ""
     note: str = ""
     state: str = "planned"
-    run_folder: str = ""             # the run's folder name once it ran
+    run_folder: str = ""             # the folder of the run's latest go
     protocol: str = ""               # a custom run's protocol; its values are not what it ran
+    collected: list[int] = field(default_factory=list)      # replicates collected so far, over every go
+    run_folders: list[str] = field(default_factory=list)    # every go's folder, oldest first
 
     def run_id(self, code: str) -> str:
         return f"{code}-{self.number:02d}"
@@ -136,6 +139,10 @@ class Run:
         checked = check_values({**self.values(), **values})
         for name, value in checked.items():
             setattr(self, name, value)
+
+    def remaining(self) -> list[int]:
+        """The replicates still to collect, in order."""
+        return [n for n in range(1, self.replicates + 1) if n not in self.collected]
 
     def condition_text(self) -> str:
         return self.condition or default_condition(self)
@@ -235,8 +242,9 @@ class Experiment:
                 return run
         raise LookupError(f"no run {run_id} in experiment {self.code}")
 
-    def next_planned(self) -> Run | None:
-        return next((run for run in self.runs if run.state == "planned"), None)
+    def next_to_run(self) -> Run | None:
+        """The first row in the table not yet done: planned, interrupted or failed."""
+        return next((run for run in self.runs if run.state in TO_RUN), None)
 
     def mark(self, run_id: str, state: str, run_folder: str = "") -> Run:
         if state not in STATES:
@@ -245,6 +253,23 @@ class Experiment:
         run.state = state
         if run_folder:
             run.run_folder = run_folder
+            if run_folder not in run.run_folders:
+                run.run_folders.append(run_folder)
+        return run
+
+    def settle(self, run_id: str, record: dict[str, Any] | None) -> Run:
+        """Where a row got to, from the record of its latest go (None when there is none): the
+        replicates it collected are added; every replicate in, it is done; a run that failed or was
+        stopped is failed; anything else (the app closed or died mid-run) is interrupted."""
+        run = self.run(run_id)
+        if record:
+            run.collected = sorted(set(run.collected) | collected_replicates(record, run_id))
+        if not run.remaining():
+            run.state = "done"
+        elif record and record.get("state") in ("failed", "cancelled"):
+            run.state = "failed"
+        else:
+            run.state = "interrupted"
         return run
 
     # -- what a run is given --------------------------------------------------------------------
@@ -254,16 +279,17 @@ class Experiment:
         return run_identity({"name": run_id, "id": run_id, "condition": run.condition_text()[:80],
                              "experiment": self.name[:80]})
 
-    def document(self, run: Run) -> dict[str, Any]:
-        """The protocol the row runs: for each replicate, a fresh collection confirmed, then the
-        channels at the row's setpoints until its first stop."""
+    def document(self, run: Run, replicates: list[int] | None = None) -> dict[str, Any]:
+        """The protocol the row runs: for each replicate (REPLICATES, or all), a fresh collection
+        confirmed, then the channels at the row's setpoints until its first stop. A replicate keeps
+        its number however many are left, so its sample id is the same."""
         run_id = run.run_id(self.code)
         kind, params, timeout = collection_stop(run)
         key = "sensor_setpoints" if run.mode == "flow" else "pressure_setpoints"
         unit = "µL/min" if run.mode == "flow" else "mbar"
         setpoints = {str(CHANNELS[name]): getattr(run, name) for name in CHANNELS}
         steps = []
-        for replicate in range(1, run.replicates + 1):
+        for replicate in (replicates if replicates is not None else range(1, run.replicates + 1)):
             step = {"name": f"{run_id} rep{replicate:02d}", key: dict(setpoints), "trigger_type": kind,
                     "trigger_params": deepcopy(params), "timeout_s": timeout, "on_complete": "zero",
                     "confirm_message": (f"Replicate {replicate} of {run.replicates}, sample {sample_id(run_id, replicate)}: "
@@ -280,7 +306,8 @@ class Experiment:
                 **({"custom": True} if self.custom else {}),
                 "runs": [{"id": run.run_id(self.code), **({"protocol": run.protocol} if run.protocol else {}),
                           **run.values(), "condition": run.condition, "note": run.note, "state": run.state,
-                          "run_folder": run.run_folder} for run in self.runs]}
+                          "run_folder": run.run_folder, "run_folders": run.run_folders,
+                          "collected": run.collected} for run in self.runs]}
 
     @classmethod
     def from_json(cls, document: dict[str, Any], *, taken: set[str] | None = None) -> Experiment:
@@ -297,7 +324,8 @@ class Experiment:
         if document.get("created_at"):
             experiment.created_at = str(document["created_at"])
         shared = _row_values(DEFAULTS, document)
-        known = {*FIELDS, "id", "condition", "note", "state", "run_folder", *(("protocol",) if experiment.custom else ())}
+        known = {*FIELDS, "id", "condition", "note", "state", "run_folder", "run_folders", "collected",
+                 *(("protocol",) if experiment.custom else ())}
         for index, entry in enumerate(document["runs"], 1):
             where = f"run {index}"
             if not isinstance(entry, dict):
@@ -321,11 +349,20 @@ class Experiment:
             if state not in STATES:
                 raise ValueError(f"{where}: state is one of {', '.join(STATES)}")
             run.state, run.run_folder = state, str(entry.get("run_folder") or "")
+            run.run_folders = [str(folder) for folder in entry.get("run_folders") or ([run.run_folder] if run.run_folder else [])]
+            run.collected = sorted({int(n) for n in entry.get("collected") or [] if 1 <= int(n) <= run.replicates})
             experiment.runs.append(run)
         numbers = [run.number for run in experiment.runs]
         if len(set(numbers)) != len(numbers):
             raise ValueError("two runs share an id")
         return experiment
+
+
+def collected_replicates(record: dict[str, Any], run_id: str) -> set[int]:
+    """The replicates of RUN_ID a run's record says were collected: their steps completed."""
+    step = re.compile(rf"{re.escape(run_id)} rep(\d+)")
+    return {int(match.group(1)) for event in record.get("events") or []
+            if event.get("outcome") == "completed" and (match := step.fullmatch(str(event.get("step_name") or "")))}
 
 
 def _row_values(base: dict[str, Any], given: dict[str, Any]) -> dict[str, Any]:

@@ -19,7 +19,7 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QComboBox, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
-from admet.core.experiments import Experiment, Run, default_condition, new_code
+from admet.core.experiments import TO_RUN, Experiment, Run, default_condition, new_code
 from admet.ui import theme as ui
 from admet.ui.tables import GridTable, fit_table_height
 from admet.ui.theme import Theme
@@ -38,10 +38,14 @@ class ExperimentPanel(QWidget):
     run_requested = Signal(object, object)     # (experiment, run): the window runs it
     changed = Signal()
 
-    def __init__(self, api, *, notify: Callable[[str, str], None] | None = None) -> None:
+    def __init__(self, api, *, notify: Callable[[str, str], None] | None = None,
+                 confirm: Callable[[str, Callable[[], None]], None] | None = None,
+                 is_live: Callable[[str], bool] | None = None) -> None:
         super().__init__()
         self.api = api
         self.notify = notify or (lambda text, kind="primary": None)
+        self.confirm = confirm or (lambda text, then: then())     # asks before going on with a partly run row
+        self.is_live = is_live or (lambda run_id: False)           # whether this window is running that row now
         self.experiment: Experiment | None = None
         self._columns: list[str] = []
         self._filling = False
@@ -69,6 +73,9 @@ class ExperimentPanel(QWidget):
             button.clicked.connect(lambda _checked=False, slot=slot: slot())
             buttons.addWidget(button)
         buttons.addStretch(1)
+        self.run_selected_button = ui.button("Run selected")
+        self.run_selected_button.clicked.connect(lambda _checked=False: self.run_selected())
+        buttons.addWidget(self.run_selected_button)
         self.run_next_button = ui.button("Run next", variant="primary")
         self.run_next_button.clicked.connect(lambda _checked=False: self.run_next())
         buttons.addWidget(self.run_next_button)
@@ -107,7 +114,26 @@ class ExperimentPanel(QWidget):
             index = self.chooser.findData(self.experiment.code)
             self.chooser.setCurrentIndex(max(index, 0))
         self.chooser.blockSignals(False)
+        self._settle_stale()
         self._fill()
+
+    def _record(self, folder: str) -> dict[str, Any] | None:
+        try:
+            return self.api.service.runs.open(folder).read() if folder else None
+        except (LookupError, ValueError):
+            return None
+
+    def _settle_stale(self) -> None:
+        """A row left running by a window that closed or died is settled from its run's record:
+        the replicates it collected are kept, and it is done, failed or interrupted."""
+        if self.experiment is None:
+            return
+        stale = [run for run in self.experiment.runs
+                 if run.state == "running" and not self.is_live(run.run_id(self.experiment.code))]
+        for run in stale:
+            self.experiment.settle(run.run_id(self.experiment.code), self._record(run.run_folder))
+        if stale:
+            self._save()
 
     def _chosen(self, index: int) -> None:
         code = self.chooser.itemData(index)
@@ -115,6 +141,7 @@ class ExperimentPanel(QWidget):
             self.new_experiment()
             return
         self.experiment = self.store.load(code)
+        self._settle_stale()
         self._fill()
 
     # -- the experiment -------------------------------------------------------------------
@@ -174,15 +201,48 @@ class ExperimentPanel(QWidget):
         self.refresh()
 
     def run_next(self) -> Run | None:
-        """The next planned run, handed to the window to run; None when every run has been run."""
+        """The first row not yet done, in table order, handed to the window to run; None when every
+        row is done."""
         if self.experiment is None:
             return None
-        run = self.experiment.next_planned()
+        run = self.experiment.next_to_run()
         if run is None:
             self.notify(f"Every run of {self.experiment.code} has been run.", "success")
             return None
-        self.run_requested.emit(self.experiment, run)
+        self._start(run)
         return run
+
+    def run_selected(self) -> Run | None:
+        """The selected row, if it is not done or running, handed to the window to run."""
+        run = self._selected()
+        if run is None:
+            self.notify("Select the run to start.", "warning")
+            return None
+        if run.state not in TO_RUN:
+            self.notify(f"{run.run_id(self.experiment.code)} is {run.state}.", "warning")
+            return None
+        self._start(run)
+        return run
+
+    def _start(self, run: Run) -> None:
+        """A partly run row asks first, naming the replicates it goes on with."""
+        run_id = run.run_id(self.experiment.code)
+        if run.state == "planned" and not run.collected:
+            self.run_requested.emit(self.experiment, run)
+            return
+        left = run.remaining()
+        self.confirm(f"{run_id} was {run.state} with {len(run.collected)} of {run.replicates} replicates collected. "
+                     f"Continue with replicate{'s' if len(left) > 1 else ''} {', '.join(map(str, left))}?",
+                     lambda: self.run_requested.emit(self.experiment, run))
+
+    def settle(self, run_id: str, run_folder: str) -> None:
+        """Where a row got to once its go ended, from that go's record."""
+        if self.experiment is None:
+            return
+        self.experiment.mark(run_id, "running", run_folder)
+        self.experiment.settle(run_id, self._record(run_folder))
+        self._save()
+        self.refresh()
 
     # -- JSON -------------------------------------------------------------------------------
     def import_json(self, path: str | Path) -> Experiment:
@@ -232,7 +292,7 @@ class ExperimentPanel(QWidget):
         self.table.setHorizontalHeaderLabels(HEADERS)
         self.table.setRowCount(len(runs))
         for row, run in enumerate(runs):
-            editable = run.state == "planned"
+            editable = run.state == "planned" and not run.collected
             self._set(row, "Id", run.run_id(experiment.code), editable=False)
             for header, name in COLUMNS:
                 if name is None:
@@ -241,15 +301,16 @@ class ExperimentPanel(QWidget):
                     self._set(row, header, default_condition(run), editable=editable, default=True)
                 else:
                     self._set(row, header, _text(getattr(run, name)), editable=editable)
-            self._set(row, "State", run.state, editable=False)
-            self._set(row, "Run folder", run.run_folder, editable=False)
+            partly = f" · {len(run.collected)}/{run.replicates}" if run.collected and run.state != "done" else ""
+            self._set(row, "State", run.state + partly, editable=False)
+            self._set(row, "Run folder", ", ".join(run.run_folders) or run.run_folder, editable=False)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(HEADERS.index("Note"), QHeaderView.ResizeMode.Stretch)
         self.table.resizeRowsToContents()
         fit_table_height(self.table, max_rows=20)
-        planned = sum(1 for run in runs if run.state == "planned")
-        self.summary.setText(f"{len(runs)} runs, {planned} planned. Oil, cells and beads are µL/min, or mbar "
+        planned = sum(1 for run in runs if run.state in TO_RUN)
+        self.summary.setText(f"{len(runs)} runs, {planned} still to run. Oil, cells and beads are µL/min, or mbar "
                              f"under pressure; an empty stop is off, the first met ends a collection. Label "
                              f"samples with the run's id and the replicate: {experiment.code}-01-r1."
                              if experiment else "No experiment yet: choose New experiment… or import one.")
