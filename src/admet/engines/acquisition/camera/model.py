@@ -66,7 +66,7 @@ class ModelCamera:
             time.sleep(wait)
         number = self._next
         self._next += 1
-        ticks = int((due - self._started) * 1e9)
+        ticks = round((number + 1) * 1e9 / self.fps)               # from the frame's number: exact, no clock rounding
         return self.frames[number % len(self.frames)].copy(), ticks, number
 
     def grab_frame(self, timeout_ms: int = 5) -> np.ndarray | None:
