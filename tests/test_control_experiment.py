@@ -5,6 +5,7 @@ import os
 import tempfile
 import time
 import unittest
+from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
@@ -167,6 +168,9 @@ class WindowTests(Case):
         stage = next(stage for stage in window.workflow.stages if stage.id == "experiment_run")
         editor = window.protocol_editors[stage.id]
         self.assertEqual(editor.plan["tag"], f"{code}-01")
+        self.assertTrue(editor.library.isHidden() and editor.editor.isHidden())   # the row is the definition
+        self.assertIsNone(editor.parameter_table)
+        self.assertFalse(editor.table.isHidden())                                 # only the plan shows
         self.assertTrue(experiment.runs[0].run_folder)
         record = self.api.service.runs.open(experiment.runs[0].run_folder).read()
         self.assertEqual((record.get("run_code"), record.get("experiment")), (f"{code}-01", "two runs"))
@@ -178,6 +182,74 @@ class WindowTests(Case):
         self.assertEqual([s.id for s in window.workflow.stages].count("experiment_run"), 1)
         stored = self.api.service.experiments.load(code)
         self.assertEqual([run.state for run in stored.runs], ["done", "done"])
+
+    def test_a_custom_protocol_runs_with_the_next_id_of_the_days_custom_runs(self):
+        window = self.window
+        self.gates = 0
+        self.api.call("connect_fluidics")
+        self.api.call("apply_corrections")
+        index = next(i for i, stage in enumerate(window.workflow.stages) if stage.id == "custom")
+        window._select_stage(index)
+        pump(self.app)
+        editor = window._protocol_editor(window.workflow.stages[index])
+        editor.set_document(CUSTOM)
+        pump(self.app, 0.05)
+        self.assertFalse(editor.library.isHidden() or editor.editor.isHidden())   # chosen and edited here
+        editor.run_editors["condition"].setText("oil only")
+        editor.build_plan()
+        self.wait(lambda: editor.plan is not None)
+        day = self.api.service.experiments.custom(date.today().isoformat())
+        self.assertEqual((editor.plan["run_code"], editor.plan["condition"], editor.plan["experiment"]),
+                         (f"{day.code}-01", "oil only", day.name))
+        editor.execute()
+        self.wait(lambda: editor.plan["state"] == "completed")
+        self.wait(lambda: self.api.service.experiments.load(day.code).runs
+                  and self.api.service.experiments.load(day.code).runs[0].state == "done")
+        row = self.api.service.experiments.load(day.code).runs[0]
+        self.assertEqual((row.protocol, row.condition, row.run_folder), ("custom_test", "oil only", editor.plan["run_id"]))
+
+        previous = editor.plan["plan_id"]
+        editor.build_plan()
+        self.wait(lambda: editor.plan["plan_id"] != previous)
+        self.assertEqual(editor.plan["run_code"], f"{day.code}-02")              # the next one
+        self.assertNotIn(day.code, [window._experiment.chooser.itemData(i) for i in range(window._experiment.chooser.count())]
+                         if window._experiment is not None else [])
+
+        errors = []
+        editor.set_document({**CUSTOM, "run": {"name": "oil 3"}})                 # names are not the protocol's
+        with patch.object(editor, "error", side_effect=lambda exc: errors.append(str(exc))):
+            editor.build_plan()
+            self.wait(lambda: errors)
+        self.assertIn("unknown", errors[0])
+
+    def test_a_run_shows_its_measurements_only_when_it_declares_them(self):
+        window = self.window
+        self.gates = 0
+        self.api.call("connect_fluidics")
+        self.api.call("apply_corrections")
+        index = next(i for i, stage in enumerate(window.workflow.stages) if stage.id == "custom")
+        window._select_stage(index)
+        pump(self.app)
+        editor = window._protocol_editor(window.workflow.stages[index])
+        errors = []
+        with patch.object(editor, "error", side_effect=lambda exc: errors.append(str(exc))):
+            for document in (CUSTOM, {**CUSTOM, "measurements": {"mass_mg": {"label": "Tube mass (mg)", "step": 1}}}):
+                previous = (editor.plan or {}).get("plan_id")
+                editor.set_document(document)
+                editor.build_plan()
+                self.wait(lambda: editor.plan is not None and editor.plan["plan_id"] != previous)
+                editor.execute()
+                self.wait(lambda: editor.plan["state"] == "completed")
+                if "measurements" not in document:
+                    self.assertTrue(editor.measurements.isHidden())          # nothing to type in: nothing shown
+        self.assertEqual(errors, [])
+        self.assertEqual(editor.measurements.run_id, editor.plan["run_id"])
+        self.assertFalse(editor.measurements.isHidden())
+        self.assertEqual(list(editor.measurements.cells), ["mass_mg"])
+
+
+CUSTOM = {"name": "custom_test", "steps": [{"sensor_setpoints": {"0": 10}, "trigger_type": "time",
+                                            "trigger_params": {"duration_s": 0.2}, "on_complete": "zero"}]}
 
 
 if __name__ == "__main__":
