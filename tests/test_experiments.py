@@ -93,13 +93,40 @@ class ExperimentTests(unittest.TestCase):
         experiment = Experiment.from_json(DESIGN)
         first, second = (run.run_id(experiment.code) for run in experiment.runs[:2])
         experiment.mark(first, "done", "20261126_140000_" + first.lower())
-        self.assertEqual(experiment.next_planned().run_id(experiment.code), second)
+        self.assertEqual(experiment.next_to_run().run_id(experiment.code), second)
         again = Experiment.from_json(json.loads(json.dumps(experiment.to_json())))
         self.assertEqual(again.to_json(), experiment.to_json())
         with self.assertRaises(ValueError):
             experiment.mark(first, "lost")
         with self.assertRaises(LookupError):
             experiment.mark("ZZZ-99", "done")
+
+    def test_a_row_is_settled_from_its_runs_record_and_goes_on_with_what_is_missing(self):
+        experiment = Experiment.from_json(DESIGN)                     # two replicates each
+        code = experiment.code
+        first = f"{code}-01"
+        def record(state, *done):
+            return {"state": state, "events": [{"step_name": f"{first} rep{n:02d}", "outcome": "completed"} for n in done]
+                    + [{"step_name": f"{first} rep09", "outcome": "cancelled"}]}
+
+        experiment.mark(first, "running", "go_1")
+        run = experiment.settle(first, record("executing", 1))     # the app died mid-run
+        self.assertEqual((run.state, run.collected, run.remaining()), ("interrupted", [1], [2]))
+        self.assertEqual(experiment.next_to_run(), run)                # first in the table, not the next planned
+        steps = experiment.document(run, run.remaining())["steps"]
+        self.assertEqual([step["name"] for step in steps], [f"{first} rep02"])
+        self.assertIn(f"sample {first}-r2", steps[0]["confirm_message"])
+        experiment.mark(first, "running", "go_2")
+        self.assertEqual(experiment.settle(first, record("failed")).state, "failed")
+        self.assertEqual(experiment.next_to_run(), run)                # failed is taken up again too
+        experiment.mark(first, "running", "go_3")
+        run = experiment.settle(first, record("completed", 2))
+        self.assertEqual((run.state, run.collected, run.run_folders), ("done", [1, 2], ["go_1", "go_2", "go_3"]))
+        self.assertEqual(experiment.next_to_run().run_id(code), f"{code}-02")
+        second = experiment.settle(f"{code}-02", None)                 # never got a folder
+        self.assertEqual(second.state, "interrupted")
+        again = Experiment.from_json(json.loads(json.dumps(experiment.to_json())))
+        self.assertEqual(again.to_json(), experiment.to_json())
 
     def test_the_store_keeps_each_experiment_under_its_code(self):
         with tempfile.TemporaryDirectory() as tmp:

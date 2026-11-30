@@ -1428,7 +1428,10 @@ class ControlWindow(QMainWindow):
 
             self.action_panel.layout().itemAt(0).widget().setText("Experiment")
             if self._experiment is None:
-                self._experiment = ExperimentPanel(self.api, notify=lambda text, kind="primary": self._notify(text, kind))
+                self._experiment = ExperimentPanel(
+                    self.api, notify=lambda text, kind="primary": self._notify(text, kind),
+                    confirm=lambda text, then: self._confirm(text, then, confirm_label="Continue"),
+                    is_live=lambda run_id: bool(self._experiment_active and self._experiment_active["run_id"] == run_id))
                 self._experiment.run_requested.connect(self._run_experiment)
             else:
                 self._experiment.refresh()
@@ -1952,12 +1955,16 @@ class ControlWindow(QMainWindow):
             self._notify("A protocol is running; the next run starts after it.", "warning")
             return
         run_id = run.run_id(experiment.code)
+        left = run.remaining()
+        if not left:
+            self._notify(f"{run_id} has every replicate collected.", "success")
+            return
         from admet.ui.protocols import EXPERIMENT_RUN_STAGE
 
         index = next(i for i, stage in enumerate(self.workflow.stages) if stage.id == EXPERIMENT_RUN_STAGE)
         stage = self.workflow.stages[index]
         editor = self._protocol_editor(stage)
-        editor.set_document(experiment.document(run))
+        editor.set_document(experiment.document(run, left))
         self._experiment_identity = experiment.identity(run)
         self._select_stage(index)
         previous = (editor.plan or {}).get("plan_id")
@@ -1998,7 +2005,7 @@ class ControlWindow(QMainWindow):
             self._experiment_mark(active, "running", str(plan.get("run_id") or ""))
         if state in {"completed", "failed", "cancelled"}:
             self._experiment_active = None
-            self._experiment_mark(active, "done" if state == "completed" else "failed", str(plan.get("run_id") or ""))
+            self._experiment_settle(active, str(plan.get("run_id") or ""))
             self._experiment_offer_next(active["run_id"], state)
 
     def _experiment_mark(self, active: dict[str, Any], state: str, run_folder: str) -> None:
@@ -2011,18 +2018,38 @@ class ControlWindow(QMainWindow):
         experiment.mark(active["run_id"], state, run_folder)
         experiments.save(experiment)
 
+    def _experiment_settle(self, active: dict[str, Any], run_folder: str) -> None:
+        """A go of a row ended: the row takes the replicates its record says were collected."""
+        if self._experiment is not None and self._experiment.experiment is not None \
+                and self._experiment.experiment.code == active["code"]:
+            self._experiment.settle(active["run_id"], run_folder)
+            return
+        experiments = self.api.service.experiments
+        experiment = experiments.load(active["code"])
+        experiment.mark(active["run_id"], "running", run_folder)
+        try:
+            record = self.api.service.runs.open(run_folder).read() if run_folder else None
+        except (LookupError, ValueError):
+            record = None
+        experiment.settle(active["run_id"], record)
+        experiments.save(experiment)
+
     def _experiment_stopped(self, text: str) -> None:
         self._experiment_active = None
         self._notify(text, "warning", timeout_ms=0)
 
     def _experiment_offer_next(self, finished: str, state: str) -> None:
         panel = self._experiment
-        following = panel.experiment.next_planned() if panel is not None and panel.experiment is not None else None
+        following = panel.experiment.next_to_run() if panel is not None and panel.experiment is not None else None
         word = "finished" if state == "completed" else "stopped (" + state + ")"
         if following is None:
             self._notify(f"Run {finished} is {word}. Every run of the experiment has been run.", "success", timeout_ms=0)
             return
         next_id = following.run_id(panel.experiment.code)
+        if following.state != "planned" or following.collected:
+            self._notify(f"Run {finished} is {word}.", "warning" if state != "completed" else "success")
+            panel.run_next()                      # a partly run row asks for itself, naming what is left
+            return
         self._confirm(f"Run {finished} is {word}. Proceed to run {next_id}?", panel.run_next, confirm_label="Proceed")
 
     def _run_identity(self, editor, document) -> dict[str, str]:

@@ -45,7 +45,7 @@ An experiment is a table of runs designed before any of them is run, on the
 | **Replicates** | How many collections the run makes, one after another (1–20) |
 | **Video**, **Video s** | Whether each collection is filmed (`yes`/`no`), and for how long at most (100 s) |
 | **Condition** | What analyze groups the run's videos by; left empty it is the setpoints, `300/40/40` (shown grey) |
-| **Note**, **State**, **Run folder** | A note; planned, running, done or failed; where the run was kept |
+| **Note**, **State**, **Run folder** | A note; planned, running, interrupted, done or failed, with the replicates collected (`interrupted · 1/3`); where each go of the run was kept |
 
 A value is checked as you type it; one that cannot run is put back. A run that
 ran cannot be changed.
@@ -68,13 +68,20 @@ ran cannot be changed.
   `oil`, `cells`, `beads`, `stop_oil_ul`, `stop_total_ul`, `stop_s`,
   `replicates`, `video`, `video_s`, `condition`, `note`. An experiment whose
   `code` is already used gets a new one, and its runs new ids.
-- **Run next** runs the next planned row in the **Run** step that follows the
-  page. Before each collection control asks for a fresh tube (*Replicate 2 of 3,
+- **Run next** runs the first row in the table that is not done (planned,
+  interrupted or failed) in the **Run** step that follows the page; **Run
+  selected** runs the row you select, if it is not done. Before each collection control asks for a fresh tube (*Replicate 2 of 3,
   sample K7Q-03-r2: fresh collection in place?*); each collection ends on its
   first stop, and the record says which one. When the run finishes, its row
   says done (or failed) with its run folder, and control asks *Run K7Q-03 is
   finished. Proceed to run K7Q-04?*. A run whose plan has an unmet guard, such
   as video with a camera that is not live, is planned but not started.
+- **Recovery.** A row is settled from its run's record whenever the page is
+  shown: if control closed or died mid-run, the row is *interrupted* and keeps
+  the replicates already collected. Running it again asks first (*K7Q-01 was
+  interrupted with 1 of 3 replicates collected. Continue with replicates 2,
+  3?*) and collects only the missing ones, with the same sample ids, as a new
+  go in a folder of its own.
 
 Every experiment has a code of three characters with nothing to mistake when
 typed (no 0, O, 1, I or L), and each run a number in it: run 3 of experiment
