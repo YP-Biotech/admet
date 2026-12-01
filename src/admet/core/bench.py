@@ -3,6 +3,10 @@
 camera     the camera alone, one consumer added a stage at a time (see camera.bench)
 fluidics   the Fluigent alone, through the protocol engine: a profile of setpoints, then the run's
            timeline read back for gaps, response, accuracy and noise
+sync       both at once, as an experiment runs them: a protocol whose every step records, with the
+           live QC on; each step's video, frames and telemetry checked
+soak       sync set after set, unattended, for a while (15 minutes by default); every check summed over
+           the sets, and the program's memory, threads and the disk watched for creeping
 
 Every check says what was measured, the limit it is held to, and whether it passed. Nothing a bench
 records stays in the home's data: it runs in a home of its own, with the rig's settings copied in,
@@ -20,7 +24,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-TARGETS = ("camera", "fluidics")
+TARGETS = ("camera", "fluidics", "sync", "soak")
 POLL_GAP_S = 0.5                  # longest a reading may be missing from the timeline
 STEP_TIME_S = 0.25                # how far a step may end from its time stop
 
@@ -116,11 +120,12 @@ class FluidicsProfile:
         return 3.0 if self.mode == "pressure" else 10.0
 
 
-def bench_home(home: Any) -> Path:
-    """A home of the bench's own, with the rig's settings: nothing it records lands in the real data."""
+def bench_home(home: Any, parent: str | Path | None = None) -> Path:
+    """A home of the bench's own, with the rig's settings: nothing it records lands in the real data.
+    Under PARENT when given, so its recordings go to the disk recordings go to."""
     from admet.core.home import AdmetHome
 
-    root = Path(tempfile.mkdtemp(prefix="admet_bench_"))
+    root = Path(tempfile.mkdtemp(prefix="admet_bench_", dir=parent))
     bench = AdmetHome(root).ensure()
     if Path(home.rig_path).is_file():
         shutil.copy2(home.rig_path, bench.rig_path)
@@ -210,3 +215,212 @@ def fluidics_checks(record: dict[str, Any], rows: list[dict[str, str]], profile:
             checks.append(Check("fluidics", f"step {index + 1}: steadiness", f"±{noise:.1f} {unit}", f"≤ ±{limit:g} {unit}",
                                 noise <= limit, "standard deviation, worst channel"))
     return checks
+
+
+# -- sync and soak -------------------------------------------------------------------------------
+FRAME_LOSS = 0.005                # how far below the camera's rate a recording may deliver
+QC_EVERY_S = 2.0                  # a live QC row at least this often while recording
+
+
+@dataclass
+class SyncProfile:
+    steps: int = 3
+    step_s: float = 20.0
+    levels: tuple[float, ...] = (50.0, 100.0, 50.0)     # pressure, mbar, cycled over the steps
+    channels: tuple[int, ...] = (0, 1, 2)
+
+    def document(self) -> dict[str, Any]:
+        steps = []
+        for i in range(self.steps):
+            level = self.levels[i % len(self.levels)]
+            steps.append({"name": f"step {i + 1}: {level:g} mbar", "pressure_setpoints": {str(c): level for c in self.channels},
+                          "trigger_type": "time", "trigger_params": {"duration_s": self.step_s},
+                          "timeout_s": self.step_s + 60, "on_complete": "hold", "record": True,
+                          "record_max_s": min(self.step_s, 100.0)})
+        steps[-1]["on_complete"] = "zero"
+        return {"name": "bench_sync", "steps": steps}
+
+
+def connect_rig(service: Any, *, simulated: bool, camera_settings: dict[str, Any], model_fps: float = 0.0) -> float:
+    """Camera and Fluigent connected, corrections applied, the camera live; the camera's frame rate.
+    Refused at once when the video encoder is missing: every recording would wait to be encoded."""
+    if shutil.which("ffmpeg") is None:
+        raise RuntimeError("ffmpeg, the video encoder, is not on this computer's PATH: recordings cannot be encoded")
+    if model_fps:
+        from admet.engines.acquisition.camera.camera import Camera
+        from admet.engines.acquisition.camera.model import ModelCamera
+        from admet.engines.acquisition.camera.model_pylon import model_pylon
+
+        service.engine("acquisition").camera = Camera(pylon_module=model_pylon(ModelCamera(model_fps, 320, 60)))
+    connected = service.run("acquisition", "connect_camera", {"camera_index": 0, **camera_settings}).metadata
+    if not connected.get("camera_connect_ok"):
+        raise RuntimeError(f"the camera did not connect: {connected.get('camera_connect_message') or connected}")
+    service.run("acquisition", "start_camera_live", {})
+    service.do("connect_fluidics", {"simulated": simulated})
+    service.do("apply_corrections")
+    camera = service.engine("acquisition").camera
+    fps = float(camera.get_parameter("ResultingFrameRate", value_only=True).get("value") or model_fps or 0.0)
+    return fps
+
+
+def disconnect_rig(service: Any) -> None:
+    for action in ("stop_camera_live", "disconnect_camera"):
+        try:
+            service.run("acquisition", action, {})
+        except Exception:
+            pass
+    try:
+        service.do("disconnect_fluidics")
+    except Exception:
+        pass
+
+
+def run_set(service: Any, profile: SyncProfile, *, settle_s: float | None = None) -> tuple[dict[str, Any], list[dict[str, str]], Path]:
+    """One set: the profile run, its videos encoded; its record, timeline and folder. The wait for the
+    encodes ends at the first that failed, or after SETTLE_S (twice the recorded time, a minute at least)."""
+    import time
+
+    from admet.core import rundb
+    from admet.engines.acquisition.camera.video import wait_for_writers
+
+    plan = service.plan_protocol("run_json_protocol", {"protocol": profile.document()}, run={"name": "bench sync"})
+    if plan.get("unmet_guards"):
+        raise RuntimeError(f"cannot start: {', '.join(plan['unmet_guards'])}")
+    service.execute_protocol_plan(plan["plan_id"])
+    service.wait_for_protocol(timeout_s=profile.steps * (profile.step_s + 60) + 60)
+    run_id = service.planned_protocols(plan["plan_id"])["plans"][0]["run_id"]
+    run = service.runs.open(run_id)
+    settle_s = settle_s if settle_s is not None else max(60.0, 2 * profile.steps * profile.step_s)
+    wait_for_writers(settle_s)
+    deadline = time.monotonic() + settle_s
+    record = run.read()
+    while time.monotonic() < deadline:
+        videos = (record.get("artifacts") or {}).get("videos") or []
+        if len(videos) >= profile.steps and all(v.get("encoded") is not None for v in videos) \
+                or any(v.get("encoded") is False for v in videos):
+            break
+        time.sleep(0.5)
+        record = run.read()
+    return record, rundb.timeline_rows(run.ref), run.path
+
+
+def _video_frames(path: Path) -> int | None:
+    try:
+        import cv2
+    except ImportError:
+        return None
+    capture = cv2.VideoCapture(str(path))
+    try:
+        return int(capture.get(cv2.CAP_PROP_FRAME_COUNT)) if capture.isOpened() else None
+    finally:
+        capture.release()
+
+
+def sync_checks(record: dict[str, Any], rows: list[dict[str, str]], folder: Path, profile: SyncProfile,
+                camera_fps: float) -> list[Check]:
+    """Each step's recording against the camera, its video on the disk, and the telemetry around it."""
+    checks = [Check("sync", "protocol ran to the end", record.get("state", "?"), "completed",
+                    record.get("state") == "completed")]
+    readings = [r for r in rows if r.get(f"pressure_{profile.channels[0]}_mbar")]
+    times = [_seconds(r["timestamp"]) for r in readings]
+    events = record.get("events") or []
+    starts = {e["step_index"]: _seconds(e["at"]) for e in events
+              if e.get("outcome") == "running" and e.get("step_index", -1) >= 0 and not e.get("confirmation_message")}
+    ends = {e["step_index"]: _seconds(e["at"]) for e in events if e.get("outcome") in ("completed", "timed_out")}
+    if starts and ends:
+        first, last = min(starts.values()), max(ends.values())
+        inside = [t for t in times if first <= t <= last]
+        worst = max((b - a for a, b in zip([first, *inside], [*inside, last])), default=float("inf"))
+        checks.append(Check("sync", "telemetry gaps", f"{worst:.2f} s", f"≤ {POLL_GAP_S} s", worst <= POLL_GAP_S,
+                            f"{len(inside)} readings while the camera recorded"))
+    videos = {v.get("step"): v for v in (record.get("artifacts") or {}).get("videos") or []}
+    for index in range(profile.steps):
+        step = index + 1
+        if index in starts and index in ends:
+            length = ends[index] - starts[index]
+            checks.append(Check("sync", f"step {step}: length", f"{length:.2f} s", f"{profile.step_s:g} ± {STEP_TIME_S} s",
+                                abs(length - profile.step_s) <= STEP_TIME_S))
+        video = videos.get(step)
+        if not video:
+            checks.append(Check("sync", f"step {step}: recording", "none", "one per step", False))
+            continue
+        fps = float(video.get("acquisition_fps") or 0.0)
+        short = 1 - fps / camera_fps if camera_fps else 1.0
+        checks.append(Check("sync", f"step {step}: frames delivered", f"{fps:.0f} fps", f"≥ {camera_fps * (1 - FRAME_LOSS):.0f} fps",
+                            short <= FRAME_LOSS, f"{video.get('frames_recorded')} frames in {video.get('duration_s')} s"))
+        path = Path(folder) / Path(str(video.get("video_path") or "")).name
+        on_disk = _video_frames(path) if path.is_file() else None
+        recorded = int(video.get("frames_recorded") or 0)
+        checks.append(Check("sync", f"step {step}: video on disk", "missing" if not path.is_file() else
+                            (f"{on_disk} frames" if on_disk is not None else "present"),
+                            f"{recorded} frames", path.is_file() and video.get("encoded") is True
+                            and (on_disk is None or on_disk == recorded)))
+        qc = [r for r in rows if r.get("recording_id") == video.get("recording_id")]
+        enough = max(1, int(float(video.get("duration_s") or 0) / QC_EVERY_S))
+        checks.append(Check("sync", f"step {step}: live QC", f"{len(qc)} rows", f"≥ {enough}", len(qc) >= enough))
+    sealed = (Path(folder) / "run.db").is_file()
+    checks.append(Check("sync", "run sealed into its folder", "yes" if sealed else "no", "yes", sealed))
+    return checks
+
+
+def process_memory_mb() -> float:
+    """This program's resident memory, MB (its peak where the system tells no more)."""
+    import os
+    import sys
+
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        class Counters(ctypes.Structure):
+            _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                        ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                        ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
+
+        counters = Counters()
+        counters.cb = ctypes.sizeof(Counters)
+        process = ctypes.windll.kernel32.GetCurrentProcess()             # type: ignore[attr-defined]
+        ctypes.windll.psapi.GetProcessMemoryInfo(process, ctypes.byref(counters), counters.cb)  # type: ignore[attr-defined]
+        return counters.WorkingSetSize / 2**20
+    statm = Path("/proc/self/statm")
+    if statm.is_file():
+        return int(statm.read_text().split()[1]) * os.sysconf("SC_PAGE_SIZE") / 2**20
+    import resource
+
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return peak / 2**20 if sys.platform == "darwin" else peak / 2**10
+
+
+MEMORY_GROWTH_MB = 300.0          # how much the program may grow from the second set to the last
+THREAD_GROWTH = 3
+
+
+def soak_checks(sets: list[list[Check]], samples: list[tuple[float, int, float]], wanted_s: float,
+                elapsed_s: float) -> list[Check]:
+    """The sets' checks condensed, one line a check: how many sets failed it and the first that did;
+    then the program's memory and threads and the disk across the sets."""
+    out = [Check("soak", "sets run", f"{len(sets)} in {elapsed_s / 60:.1f} min", f"{wanted_s / 60:g} min",
+                 elapsed_s >= wanted_s * 0.95 and bool(sets))]
+    names: dict[str, list[tuple[int, Check]]] = {}
+    for n, checks in enumerate(sets, 1):
+        for check in checks:
+            names.setdefault(check.name, []).append((n, check))
+    for name, seen in names.items():
+        failed = [(n, c) for n, c in seen if not c.passed]
+        first = failed[0] if failed else None
+        out.append(Check("soak", name, f"{len(seen) - len(failed)}/{len(seen)} sets", "every set", not failed,
+                         f"set {first[0]}: {first[1].value}, limit {first[1].limit}" if first else ""))
+    if len(samples) >= 3:
+        memory = [m for m, _t, _d in samples]
+        grew = memory[-1] - memory[1]
+        out.append(Check("soak", "memory growth", f"{grew:+.0f} MB", f"≤ {MEMORY_GROWTH_MB:g} MB", grew <= MEMORY_GROWTH_MB,
+                         f"{memory[1]:.0f} → {memory[-1]:.0f} MB from set 2 to the last"))
+        threads = [t for _m, t, _d in samples]
+        out.append(Check("soak", "thread growth", f"{threads[-1] - threads[1]:+d}", f"≤ {THREAD_GROWTH}",
+                         threads[-1] - threads[1] <= THREAD_GROWTH, f"{threads[1]} → {threads[-1]} threads"))
+        disk = [d for _m, _t, d in samples]
+        out.append(Check("soak", "disk left", f"{disk[-1]:.1f} GB", "≥ 5 GB", disk[-1] >= 5.0,
+                         f"{disk[0] - disk[-1]:.1f} GB used by the sets"))
+    return out

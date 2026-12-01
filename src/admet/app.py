@@ -58,8 +58,11 @@ def build_parser() -> argparse.ArgumentParser:
     bench = sub.add_parser(
         "bench", help="put the rig through its paces and report each check as a pass or a fail",
         description="Targets: camera (frames lost at each hand-over, disk speed), fluidics (a profile of setpoints "
-                    "through the protocol engine: telemetry gaps, settling, accuracy, steadiness). Default: all.")
-    bench.add_argument("targets", nargs="*", default=[], metavar="TARGET", help="camera, fluidics or all (default all)")
+                    "through the protocol engine: telemetry gaps, settling, accuracy, steadiness), sync (both at once, "
+                    "every step recording: frames, videos, telemetry, live QC), soak (sync set after set for --minutes). "
+                    "Default: all.")
+    bench.add_argument("targets", nargs="*", default=[], metavar="TARGET",
+                       help="camera, fluidics, sync, soak or all (default all)")
     bench.add_argument("--home", help="the home whose rig settings the bench uses and where its report is kept")
     bench.add_argument("--yes", action="store_true", help="drive real hardware without asking first")
     fluid = bench.add_argument_group("fluidics")
@@ -69,6 +72,11 @@ def build_parser() -> argparse.ArgumentParser:
     fluid.add_argument("--levels", default="50,100,50",
                        help="the setpoints stepped through, mbar or µL/min, on every channel (default 50,100,50)")
     fluid.add_argument("--step-s", type=float, default=6.0, help="how long each level is held (default 6)")
+    both = bench.add_argument_group("sync and soak")
+    both.add_argument("--steps", type=int, default=3, help="recorded steps in a set (default 3)")
+    both.add_argument("--record-s", type=float, default=20.0, help="how long each step records (default 20, 100 at most)")
+    both.add_argument("--minutes", type=float, default=15.0, help="how long the soak goes on, sets back to back (default 15)")
+    both.add_argument("--keep", action="store_true", help="keep the bench's runs and videos instead of removing them")
     bench.add_argument("--seconds", type=float, default=10.0, help="how long each camera stage records (default 10)")
     bench.add_argument("--out", help="the folder to write the test recordings in, on the disk recordings go to "
                                      "(default: the system's temporary folder); they are removed after")
@@ -181,7 +189,8 @@ def run_bench(args: argparse.Namespace) -> int:
     except ValueError:
         print("--levels is numbers joined by commas, e.g. 50,100,50", file=sys.stderr)
         return 2
-    real = [t for t in targets if (t == "camera" and not args.model) or (t == "fluidics" and not args.simulated)]
+    real = [t for t in targets if (t == "camera" and not args.model) or (t == "fluidics" and not args.simulated)
+            or (t in ("sync", "soak") and not (args.model and args.simulated))]
     if real and not args.yes:
         plan = []
         if "camera" in real:
@@ -189,6 +198,9 @@ def run_bench(args: argparse.Namespace) -> int:
         if "fluidics" in real:
             plan.append(f"set {args.mode} to {args.levels} {'mbar' if args.mode == 'pressure' else 'µL/min'} "
                         f"on channels 0–2, {args.step_s:g} s each")
+        if {"sync", "soak"} & set(targets):
+            plan.append(f"record and set pressure {args.levels} mbar on channels 0–2, {args.steps} steps of "
+                        f"{args.record_s:g} s a set" + (f", sets back to back for {args.minutes:g} min" if "soak" in targets else ""))
         answer = input(f"The bench will {' and '.join(plan)}. Go on? [y/N] ")
         if answer.strip().lower() not in ("y", "yes"):
             return 1
@@ -217,12 +229,65 @@ def run_bench(args: argparse.Namespace) -> int:
             import shutil
 
             shutil.rmtree(root, ignore_errors=True)
+    for target in ("sync", "soak"):
+        if target in targets:
+            _sync_bench(args, home, report, levels, soak=target == "soak")
     saved = report.save(home.root / "bench")
     if args.json:
         _print(report.as_dict())
     else:
         print("\n".join([*report.lines(), f"report kept in {saved}"]))
     return 0 if report.passed else 1
+
+
+def _sync_bench(args: argparse.Namespace, home, report, levels: tuple[float, ...], *, soak: bool) -> None:
+    """Sync once, or sets back to back for --minutes, in a home of the bench's own."""
+    import shutil
+    import threading
+    import time
+
+    from admet.core import bench
+    from admet.core.service import Admet
+
+    target = "soak" if soak else "sync"
+    root = bench.bench_home(home, args.out)
+    service = Admet(home=root)
+    profile = bench.SyncProfile(steps=args.steps, step_s=min(args.record_s, 100.0), levels=levels)
+    camera = {"camera_width": args.width, "camera_height": args.height, "camera_offset_x": args.offset_x,
+              "camera_offset_y": args.offset_y, "camera_exposure_us": args.exposure, "camera_gain": args.gain,
+              "camera_framerate_enabled": args.fps > 0, "camera_framerate_hz": args.fps or 30.0}
+    sets, samples = [], []
+    started = time.monotonic()
+    try:
+        fps = bench.connect_rig(service, simulated=args.simulated, camera_settings=camera,
+                                model_fps=(args.fps or 4032.0) if args.model else 0.0)
+        while True:
+            record, rows, folder = bench.run_set(service, profile)
+            checks = bench.sync_checks(record, rows, folder, profile, fps)
+            sets.append(checks)
+            samples.append((bench.process_memory_mb(), threading.active_count(),
+                            shutil.disk_usage(root).free / 2**30))
+            if not args.keep:
+                shutil.rmtree(folder, ignore_errors=True)
+            if not soak or time.monotonic() - started >= args.minutes * 60:
+                break
+            print(f"set {len(sets)}: {sum(c.passed for c in checks)} of {len(checks)} checks passed", flush=True)
+    except Exception as exc:
+        report.add(bench.Check(target, "bench", "failed", "runs", False, f"{type(exc).__name__}: {exc}"))
+    finally:
+        bench.disconnect_rig(service)
+        if not args.keep:
+            shutil.rmtree(root, ignore_errors=True)
+    if soak:
+        report.add(*bench.soak_checks(sets, samples, args.minutes * 60, time.monotonic() - started))
+    elif sets:
+        report.add(*sets[0])
+    source = "modelled camera" if args.model else "the rig's camera"
+    fluigent = "a simulated" if args.simulated else "the rig's"
+    report.notes.append(f"{target}: {source} at {fps if sets else 0:.0f} fps, "
+                        f"{fluigent} Fluigent, {args.steps} steps of "
+                        f"{profile.step_s:g} s a set" + (f", {len(sets)} sets" if soak else "")
+                        + (f"; kept in {root}" if args.keep else ""))
 
 
 def _camera_bench(args: argparse.Namespace):
