@@ -55,6 +55,19 @@ def build_parser() -> argparse.ArgumentParser:
     sdk.add_argument("--version", help="an fgt-SDK release tag (default: the one ADMET is tested with)")
     sdk.add_argument("--force", action="store_true", help="replace an SDK already there")
 
+    agent = sub.add_parser(
+        "agent", help="run the rig from another computer on the local network: scripts sent over HTTP run here",
+        description="Serves the rig on the local network. Each job is a Python script run with the rig's ADMET "
+                    "service; every request needs the token. The agent counts the liquid each channel delivers and "
+                    "stops everything once a channel's budget is spent; each video a job records becomes a grid "
+                    "of 64 frames and is removed.")
+    agent.add_argument("--token", help="the token every request must carry (default: $ADMET_AGENT_TOKEN)")
+    agent.add_argument("--host", default="0.0.0.0", help="the interface to listen on (default: every one)")
+    agent.add_argument("--port", type=int, default=8765)
+    agent.add_argument("--home", help="the home the agent runs on (default: ~/.admet)")
+    agent.add_argument("--budget", default="", help="µL each channel may deliver, e.g. oil=4000,m1=700,m2=700 (the default)")
+    agent.add_argument("--keep-videos", action="store_true", help="keep each video beside its frame grid")
+
     bench = sub.add_parser(
         "bench", help="put the rig through its paces and report each check as a pass or a fail",
         description="Targets: camera (frames lost at each hand-over, disk speed), fluidics (a profile of setpoints "
@@ -168,8 +181,40 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "bench":
         return run_bench(args)
 
+    if args.command == "agent":
+        return run_agent(args)
+
     parser.error(f"unknown command {args.command!r}")
     return 2
+
+
+def run_agent(args: argparse.Namespace) -> int:
+    import os
+    import time
+
+    from admet.agent import Agent, parse_budget, serve
+    from admet.core.home import AdmetHome
+
+    token = args.token or os.environ.get("ADMET_AGENT_TOKEN", "")
+    try:
+        agent = Agent(AdmetHome.resolve(args.home).ensure(), token, parse_budget(args.budget),
+                      keep_videos=args.keep_videos)
+    except ValueError as exc:
+        print(f"Could not start the agent: {exc}", file=sys.stderr)
+        return 2
+    server = serve(agent, args.host, args.port)
+    limits = ", ".join(f"{name} {value:g} µL" for name, value in agent.budget.limits.items())
+    print(f"admet agent on {args.host}:{args.port}; liquid budget {limits}; Ctrl+C stops it")
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        agent.estop("the agent stopped")
+        agent.stop()
+        server.shutdown()
+    return 0
 
 
 def run_bench(args: argparse.Namespace) -> int:
