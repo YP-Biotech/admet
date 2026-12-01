@@ -1,5 +1,6 @@
 """admet bench: each check passes on a sound run and fails, named, on the fault it is for."""
 
+import shutil
 import tempfile
 import unittest
 from datetime import datetime, timedelta
@@ -156,6 +157,13 @@ class SyncCheckTests(unittest.TestCase):
             sub.unlink()
         self.assertEqual(failed(self.check(sealed=False)), ["run sealed into its folder"])
 
+    def test_a_rig_without_the_video_encoder_is_refused_at_once(self):
+        from unittest.mock import patch
+
+        with patch("admet.core.bench.shutil.which", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "ffmpeg"):
+                bench.connect_rig(object(), simulated=True, camera_settings={}, model_fps=4000.0)
+
     def test_a_soak_condenses_its_sets_and_watches_memory(self):
         sound = [bench.Check("sync", "frames", "ok", "x", True)]
         bad = [bench.Check("sync", "frames", "3900 fps", "≥ 3980 fps", False)]
@@ -184,6 +192,7 @@ class ModelPylonTests(unittest.TestCase):
         self.assertEqual(camera.get_parameter("ResultingFrameRate", value_only=True)["value"], 2000.0)
 
 
+@unittest.skipUnless(shutil.which("ffmpeg"), "the step videos are encoded with ffmpeg")
 class SyncOnSimulatedRigTests(unittest.TestCase):
     def test_a_short_sync_set_passes_on_the_modelled_camera_and_simulated_fluigent(self):
         from admet.core.service import Admet

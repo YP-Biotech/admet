@@ -242,7 +242,10 @@ class SyncProfile:
 
 
 def connect_rig(service: Any, *, simulated: bool, camera_settings: dict[str, Any], model_fps: float = 0.0) -> float:
-    """Camera and Fluigent connected, corrections applied, the camera live; the camera's frame rate."""
+    """Camera and Fluigent connected, corrections applied, the camera live; the camera's frame rate.
+    Refused at once when the video encoder is missing: every recording would wait to be encoded."""
+    if shutil.which("ffmpeg") is None:
+        raise RuntimeError("ffmpeg, the video encoder, is not on this computer's PATH: recordings cannot be encoded")
     if model_fps:
         from admet.engines.acquisition.camera.camera import Camera
         from admet.engines.acquisition.camera.model import ModelCamera
@@ -272,8 +275,9 @@ def disconnect_rig(service: Any) -> None:
         pass
 
 
-def run_set(service: Any, profile: SyncProfile, *, settle_s: float = 300.0) -> tuple[dict[str, Any], list[dict[str, str]], Path]:
-    """One set: the profile run, its videos encoded; its record, timeline and folder."""
+def run_set(service: Any, profile: SyncProfile, *, settle_s: float | None = None) -> tuple[dict[str, Any], list[dict[str, str]], Path]:
+    """One set: the profile run, its videos encoded; its record, timeline and folder. The wait for the
+    encodes ends at the first that failed, or after SETTLE_S (twice the recorded time, a minute at least)."""
     import time
 
     from admet.core import rundb
@@ -286,12 +290,14 @@ def run_set(service: Any, profile: SyncProfile, *, settle_s: float = 300.0) -> t
     service.wait_for_protocol(timeout_s=profile.steps * (profile.step_s + 60) + 60)
     run_id = service.planned_protocols(plan["plan_id"])["plans"][0]["run_id"]
     run = service.runs.open(run_id)
+    settle_s = settle_s if settle_s is not None else max(60.0, 2 * profile.steps * profile.step_s)
     wait_for_writers(settle_s)
     deadline = time.monotonic() + settle_s
     record = run.read()
     while time.monotonic() < deadline:
         videos = (record.get("artifacts") or {}).get("videos") or []
-        if len(videos) >= profile.steps and all(v.get("encoded") is not None for v in videos):
+        if len(videos) >= profile.steps and all(v.get("encoded") is not None for v in videos) \
+                or any(v.get("encoded") is False for v in videos):
             break
         time.sleep(0.5)
         record = run.read()
