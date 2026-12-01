@@ -164,6 +164,17 @@ class SyncCheckTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "ffmpeg"):
                 bench.connect_rig(object(), simulated=True, camera_settings={}, model_fps=4000.0)
 
+    def test_a_soak_by_sets_counts_them_and_memory_that_cannot_be_read_fails(self):
+        sound = [bench.Check("sync", "frames", "ok", "x", True)]
+        checks = {c.name: c for c in bench.soak_checks([sound] * 5, [(0.0, 5, 50.0)] * 5, 900.0, 600.0, 5)}
+        self.assertTrue(checks["sets run"].passed)                         # five sets, however long they took
+        self.assertEqual(checks["sets run"].limit, "5 sets")
+        self.assertEqual((checks["memory growth"].value, checks["memory growth"].passed), ("not measured", False))
+        self.assertFalse(bench.soak_checks([sound] * 4, [(1.0, 5, 50.0)] * 4, 900.0, 600.0, 5)[0].passed)
+
+    def test_this_programs_memory_is_read(self):
+        self.assertGreater(bench.process_memory_mb(), 0)
+
     def test_a_soak_condenses_its_sets_and_watches_memory(self):
         sound = [bench.Check("sync", "frames", "ok", "x", True)]
         bad = [bench.Check("sync", "frames", "3900 fps", "≥ 3980 fps", False)]
