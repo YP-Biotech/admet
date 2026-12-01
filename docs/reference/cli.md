@@ -9,6 +9,7 @@ admet rig      [--home PATH]
 admet export   --tar FILE [--run RUN_ID ...] [--home PATH]
 admet describe [TARGET]
 admet install-sdk [--version TAG] [--force]
+admet bench    [TARGET ...] [--simulated] [--model] [--yes] [--home PATH]
 ```
 
 ## admet control
@@ -68,6 +69,29 @@ Lists what the Python API offers: every operation, or one operation or engine.
 uv run admet describe              # everything
 uv run admet describe run_steps    # one operation: its settings and triggers
 uv run admet describe acquisition  # one engine
+```
+
+## admet bench
+
+Puts the rig through its paces and reports every check as PASS or FAIL against a stated
+limit; it exits non-zero when any check fails. No droplets are needed. Targets:
+
+| Target | What runs | What is checked |
+|---|---|---|
+| `camera` | the camera recording a few seconds a stage: grab alone, then to the disk, then with the preview and live QC | frames lost at each stage, time to hand over one frame, disk speed against what the camera needs |
+| `fluidics` | a profile of setpoints through the protocol engine, every channel at once (`--mode pressure`, the default, needs no liquid moving; `--mode flow` needs liquid flowing) | the run ending, gaps in the telemetry, each step's length against its time stop, how fast each channel settles, accuracy and steadiness at each level |
+
+With no target it runs them all. On real hardware it asks before driving it (`--yes`
+skips the question); `--model` runs the camera in software and `--simulated` the
+Fluigent, so the bench runs on any computer. The bench records in a home of its own,
+with the rig's settings copied in, so nothing lands in the real data; the report is
+kept in the home's `bench` folder.
+
+```bash
+uv run admet bench                                    # everything, on the rig
+uv run admet bench camera --out D:/rec --seconds 60   # the camera, recording to the recording drive
+uv run admet bench fluidics --levels 50,150,300 --step-s 10
+uv run admet bench --model --simulated --yes          # the whole bench without hardware
 ```
 
 ## admet install-sdk

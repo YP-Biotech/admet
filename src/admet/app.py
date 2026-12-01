@@ -56,9 +56,20 @@ def build_parser() -> argparse.ArgumentParser:
     sdk.add_argument("--force", action="store_true", help="replace an SDK already there")
 
     bench = sub.add_parser(
-        "camera-bench", help="record with the rig's camera for a few seconds a stage and count where frames are lost"
-    )
-    bench.add_argument("--seconds", type=float, default=10.0, help="how long each stage records (default 10)")
+        "bench", help="put the rig through its paces and report each check as a pass or a fail",
+        description="Targets: camera (frames lost at each hand-over, disk speed), fluidics (a profile of setpoints "
+                    "through the protocol engine: telemetry gaps, settling, accuracy, steadiness). Default: all.")
+    bench.add_argument("targets", nargs="*", default=[], metavar="TARGET", help="camera, fluidics or all (default all)")
+    bench.add_argument("--home", help="the home whose rig settings the bench uses and where its report is kept")
+    bench.add_argument("--yes", action="store_true", help="drive real hardware without asking first")
+    fluid = bench.add_argument_group("fluidics")
+    fluid.add_argument("--simulated", action="store_true", help="a simulated Fluigent instead of the real one")
+    fluid.add_argument("--mode", choices=("pressure", "flow"), default="pressure",
+                       help="pressure needs no liquid moving (default); flow needs liquid flowing")
+    fluid.add_argument("--levels", default="50,100,50",
+                       help="the setpoints stepped through, mbar or µL/min, on every channel (default 50,100,50)")
+    fluid.add_argument("--step-s", type=float, default=6.0, help="how long each level is held (default 6)")
+    bench.add_argument("--seconds", type=float, default=10.0, help="how long each camera stage records (default 10)")
     bench.add_argument("--out", help="the folder to write the test recordings in, on the disk recordings go to "
                                      "(default: the system's temporary folder); they are removed after")
     bench.add_argument("--stage", action="append", choices=("grab", "disk", "preview+qc"),
@@ -79,7 +90,7 @@ def build_parser() -> argparse.ArgumentParser:
     bench.add_argument("--model-video", help="frames for the modelled camera from this recording (default: drawn plugs)")
     bench.add_argument("--model-buffer", type=int, default=1000,
                        help="frames the modelled camera keeps for Python before it loses the oldest (default 1000)")
-    bench.add_argument("--json", action="store_true", help="print the counts as JSON")
+    bench.add_argument("--json", action="store_true", help="print the report as JSON")
 
     return parser
 
@@ -146,19 +157,79 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Fluigent SDK {version} installed in {path}")
         return 0
 
-    if args.command == "camera-bench":
-        return run_camera_bench(args)
+    if args.command == "bench":
+        return run_bench(args)
 
     parser.error(f"unknown command {args.command!r}")
     return 2
 
 
-def run_camera_bench(args: argparse.Namespace) -> int:
-    import tempfile
-    from dataclasses import asdict, replace
+def run_bench(args: argparse.Namespace) -> int:
+    from admet.core import bench
+    from admet.core.home import AdmetHome
 
-    from admet.engines.acquisition.camera.bench import (STAGES, as_dicts, bench, report_lines, system_check,
-                                                        system_lines)
+    unknown = sorted(set(args.targets) - {*bench.TARGETS, "all"})
+    if unknown:
+        print(f"No bench target {', '.join(unknown)}; the targets are {', '.join(bench.TARGETS)} and all", file=sys.stderr)
+        return 2
+    targets = list(bench.TARGETS) if not args.targets or "all" in args.targets else \
+        [t for t in bench.TARGETS if t in args.targets]
+    home = AdmetHome.resolve(args.home).ensure()
+    report = bench.Report()
+    try:
+        levels = tuple(float(v) for v in args.levels.split(","))
+    except ValueError:
+        print("--levels is numbers joined by commas, e.g. 50,100,50", file=sys.stderr)
+        return 2
+    real = [t for t in targets if (t == "camera" and not args.model) or (t == "fluidics" and not args.simulated)]
+    if real and not args.yes:
+        plan = []
+        if "camera" in real:
+            plan.append("record with the camera")
+        if "fluidics" in real:
+            plan.append(f"set {args.mode} to {args.levels} {'mbar' if args.mode == 'pressure' else 'µL/min'} "
+                        f"on channels 0–2, {args.step_s:g} s each")
+        answer = input(f"The bench will {' and '.join(plan)}. Go on? [y/N] ")
+        if answer.strip().lower() not in ("y", "yes"):
+            return 1
+    if "camera" in targets:
+        try:
+            results, check = _camera_bench(args)
+        except Exception as exc:
+            report.add(bench.Check("camera", "bench", "failed", "runs", False, str(exc)))
+        else:
+            report.add(*bench.camera_checks(results, check))
+            source = "modelled" if args.model else "the rig's"
+            report.notes.append(f"camera: {source}, {args.width}×{args.height}, {args.seconds:g} s a stage")
+    if "fluidics" in targets:
+        from admet.core.service import Admet
+
+        root = bench.bench_home(home)
+        profile = bench.FluidicsProfile(mode=args.mode, levels=levels, step_s=args.step_s)
+        try:
+            checks, run_id = bench.run_fluidics(Admet(home=root), profile, simulated=args.simulated)
+            report.add(*checks)
+            report.notes.append(f"fluidics: {'simulated' if args.simulated else 'the rig'}, {args.mode} "
+                                f"{args.levels} {profile.unit}, {args.step_s:g} s a level")
+        except Exception as exc:
+            report.add(bench.Check("fluidics", "bench", "failed", "runs", False, str(exc)))
+        finally:
+            import shutil
+
+            shutil.rmtree(root, ignore_errors=True)
+    saved = report.save(home.root / "bench")
+    if args.json:
+        _print(report.as_dict())
+    else:
+        print("\n".join([*report.lines(), f"report kept in {saved}"]))
+    return 0 if report.passed else 1
+
+
+def _camera_bench(args: argparse.Namespace):
+    import tempfile
+    from dataclasses import replace
+
+    from admet.engines.acquisition.camera.bench import STAGES, bench, system_check
 
     settings = {"camera_index": args.camera, "camera_width": args.width, "camera_height": args.height,
                 "camera_offset_x": args.offset_x, "camera_offset_y": args.offset_y,
@@ -168,34 +239,17 @@ def run_camera_bench(args: argparse.Namespace) -> int:
     if args.model:
         from admet.engines.acquisition.camera.model import ModelCamera, ModelController
 
-        try:
-            model = ModelCamera(args.fps or 4032.0, args.width, args.height, buffer_frames=args.model_buffer,
-                                video=args.model_video)
-        except ValueError as exc:
-            print(f"Camera bench failed: {exc}", file=sys.stderr)
-            return 1
+        model = ModelCamera(args.fps or 4032.0, args.width, args.height, buffer_frames=args.model_buffer,
+                            video=args.model_video)
         controller = ModelController(model)
         args.width, args.height = model.width, model.height
     frame_bytes = args.width * args.height
-    try:
-        # The disk first, while its cache holds nothing of the bench's own recordings.
-        check = system_check(args.out or tempfile.gettempdir(), frame_bytes, 0.0, disk_gb=args.disk_gb)
-        results = bench(settings, seconds=args.seconds, out_dir=args.out, stages=tuple(args.stage or STAGES),
-                        controller=controller)
-    except Exception as exc:
-        print(f"Camera bench failed: {exc}", file=sys.stderr)
-        return 1
+    # The disk first, while its cache holds nothing of the bench's own recordings.
+    check = system_check(args.out or tempfile.gettempdir(), frame_bytes, 0.0, disk_gb=args.disk_gb)
+    results = bench(settings, seconds=args.seconds, out_dir=args.out, stages=tuple(args.stage or STAGES),
+                    controller=controller)
     fps = max((result.camera_fps for result in results), default=0.0)
-    check = replace(check, needed_mb_s=round(frame_bytes * fps / 2**20, 1))
-    if args.json:
-        return _print({"system": {**asdict(check), "ram_seconds": check.ram_seconds, "behind_mb_s": check.behind_mb_s},
-                       "stages": as_dicts(results)})
-    lines = [*system_lines(check), "", *report_lines(results)]
-    if args.model:
-        lines.insert(0, f"a modelled camera at {args.fps or 4032.0:g} fps, a buffer of {args.model_buffer} frames, "
-                        f"frames {'from ' + args.model_video if args.model_video else 'drawn'}")
-    print("\n".join(lines))
-    return 0
+    return results, replace(check, needed_mb_s=round(frame_bytes * fps / 2**20, 1))
 
 
 def run_rig(*, home: str | None = None) -> int:
