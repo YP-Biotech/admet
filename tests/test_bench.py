@@ -106,3 +106,94 @@ class CommandTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def sync_run(tmp, *, fps=4000.0, video=True, qc_rows=10, sealed=True, steps=2, step_s=5.0):
+    """A sync set's record, timeline and folder as the engine leaves them, with a fault when asked."""
+    folder = Path(tmp)
+    if sealed:
+        (folder / "run.db").write_bytes(b"")
+    def stamp(t):
+        return (START + timedelta(seconds=t)).isoformat(timespec="milliseconds")
+
+    events, videos, rows = [], [], []
+    for i in range(steps):
+        a = i * step_s
+        events += [{"step_index": i, "outcome": "running", "at": stamp(a), "confirmation_message": ""},
+                   {"step_index": i, "outcome": "completed", "at": stamp(a + step_s)}]
+        videos.append({"step": i + 1, "recording_id": f"rec{i}", "video_path": f"rec{i}.avi", "encoded": True,
+                       "frames_recorded": int(fps * step_s), "duration_s": step_s, "acquisition_fps": fps})
+        rows += [{"timestamp": stamp(a + k * 0.5), "recording_id": f"rec{i}", "state": "STABLE"} for k in range(qc_rows)]
+    rows += [{"timestamp": stamp(k * 0.1), "pressure_0_mbar": "50"} for k in range(int(steps * step_s * 10) + 1)]
+    if video:
+        for v in videos:
+            (folder / v["video_path"]).write_bytes(b"x")
+    return {"state": "completed", "events": events, "artifacts": {"videos": videos}}, rows, folder
+
+
+class SyncCheckTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.profile = bench.SyncProfile(steps=2, step_s=5.0)
+
+    def check(self, **fault):
+        record, rows, folder = sync_run(self.tmp.name, **fault)
+        return bench.sync_checks(record, rows, folder, self.profile, 4000.0)
+
+    def test_a_sound_set_passes_and_each_fault_fails_its_own_check(self):
+        self.assertEqual(failed(self.check()), [])
+        for sub in Path(self.tmp.name).iterdir():
+            sub.unlink()
+        self.assertEqual(failed(self.check(fps=3900.0)), ["step 1: frames delivered", "step 2: frames delivered"])
+        for sub in Path(self.tmp.name).iterdir():
+            sub.unlink()
+        self.assertEqual(failed(self.check(video=False)), ["step 1: video on disk", "step 2: video on disk"])
+        for sub in Path(self.tmp.name).iterdir():
+            sub.unlink()
+        self.assertEqual(failed(self.check(qc_rows=1)), ["step 1: live QC", "step 2: live QC"])
+        for sub in Path(self.tmp.name).iterdir():
+            sub.unlink()
+        self.assertEqual(failed(self.check(sealed=False)), ["run sealed into its folder"])
+
+    def test_a_soak_condenses_its_sets_and_watches_memory(self):
+        sound = [bench.Check("sync", "frames", "ok", "x", True)]
+        bad = [bench.Check("sync", "frames", "3900 fps", "≥ 3980 fps", False)]
+        samples = [(100.0, 5, 50.0), (110.0, 5, 49.0), (500.0, 5, 48.0)]
+        checks = {c.name: c for c in bench.soak_checks([sound, bad, sound], samples, 60.0, 61.0)}
+        self.assertFalse(checks["frames"].passed)
+        self.assertEqual((checks["frames"].value, checks["frames"].detail), ("2/3 sets", "set 2: 3900 fps, limit ≥ 3980 fps"))
+        self.assertFalse(checks["memory growth"].passed)                  # +390 MB from set 2 on
+        self.assertTrue(checks["sets run"].passed and checks["thread growth"].passed)
+
+
+class ModelPylonTests(unittest.TestCase):
+    def test_the_camera_class_runs_the_modelled_camera_with_its_numbers_and_times(self):
+        from admet.engines.acquisition.camera.camera import Camera
+        from admet.engines.acquisition.camera.model import ModelCamera
+        from admet.engines.acquisition.camera.model_pylon import model_pylon
+
+        camera = Camera(pylon_module=model_pylon(ModelCamera(2000.0, 320, 60)))
+        self.assertEqual(camera.preflight().camera_count, 1)
+        self.assertTrue(camera.open(0))
+        camera.start_grabbing(latest_only=False)
+        grabbed = [camera.grab(50) for _ in range(5)]
+        camera.stop_grabbing()
+        numbers = [g[2] for g in grabbed if g]
+        self.assertEqual(numbers, list(range(numbers[0], numbers[0] + len(numbers))))
+        self.assertEqual(camera.get_parameter("ResultingFrameRate", value_only=True)["value"], 2000.0)
+
+
+class SyncOnSimulatedRigTests(unittest.TestCase):
+    def test_a_short_sync_set_passes_on_the_modelled_camera_and_simulated_fluigent(self):
+        from admet.core.service import Admet
+
+        with tempfile.TemporaryDirectory() as tmp:
+            service = Admet(home=tmp)
+            profile = bench.SyncProfile(steps=1, step_s=2.0)
+            try:
+                fps = bench.connect_rig(service, simulated=True, camera_settings={}, model_fps=4000.0)
+                record, rows, folder = bench.run_set(service, profile)
+            finally:
+                bench.disconnect_rig(service)
+            self.assertEqual(failed(bench.sync_checks(record, rows, folder, profile, fps)), [])

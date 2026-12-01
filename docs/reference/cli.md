@@ -9,7 +9,7 @@ admet rig      [--home PATH]
 admet export   --tar FILE [--run RUN_ID ...] [--home PATH]
 admet describe [TARGET]
 admet install-sdk [--version TAG] [--force]
-admet bench    [TARGET ...] [--simulated] [--model] [--yes] [--home PATH]
+admet bench    [TARGET ...] [--simulated] [--model] [--minutes M] [--yes] [--home PATH]
 ```
 
 ## admet control
@@ -80,17 +80,21 @@ limit; it exits non-zero when any check fails. No droplets are needed. Targets:
 |---|---|---|
 | `camera` | the camera recording a few seconds a stage: grab alone, then to the disk, then with the preview and live QC | frames lost at each stage, time to hand over one frame, disk speed against what the camera needs |
 | `fluidics` | a profile of setpoints through the protocol engine, every channel at once (`--mode pressure`, the default, needs no liquid moving; `--mode flow` needs liquid flowing) | the run ending, gaps in the telemetry, each step's length against its time stop, how fast each channel settles, accuracy and steadiness at each level |
+| `sync` | camera and Fluigent together as an experiment runs them: a protocol whose every step records (`--steps`, default 3, of `--record-s`, default 20 s), pressure stepping through `--levels`, the live QC on | the run ending, telemetry gaps while recording, each step's length, the frames each recording delivered against the camera's rate, its video on the disk with every frame, live QC rows, the run sealed |
+| `soak` | `sync` set after set, unattended, for `--minutes` (default 15) | every `sync` check over all the sets, with the first set that failed it; the program's memory and threads from the second set to the last; the disk left |
 
 With no target it runs them all. On real hardware it asks before driving it (`--yes`
 skips the question); `--model` runs the camera in software and `--simulated` the
-Fluigent, so the bench runs on any computer. The bench records in a home of its own,
-with the rig's settings copied in, so nothing lands in the real data; the report is
-kept in the home's `bench` folder.
+Fluigent, so the bench runs on any computer. The bench records in a home of its own
+(under `--out` when given, so sync and soak record to that disk), with the rig's
+settings copied in, so nothing lands in the real data; each set's videos are removed
+once checked unless `--keep`. The report is kept in the home's `bench` folder.
 
 ```bash
 uv run admet bench                                    # everything, on the rig
 uv run admet bench camera --out D:/rec --seconds 60   # the camera, recording to the recording drive
 uv run admet bench fluidics --levels 50,150,300 --step-s 10
+uv run admet bench soak --out D:/rec                 # 15 minutes of sets on the rig, recording to D:
 uv run admet bench --model --simulated --yes          # the whole bench without hardware
 ```
 
