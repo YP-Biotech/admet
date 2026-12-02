@@ -9,6 +9,7 @@ admet rig      [--home PATH]
 admet export   --tar FILE [--run RUN_ID ...] [--home PATH]
 admet describe [TARGET]
 admet install-sdk [--version TAG] [--force]
+admet agent    --token TOKEN [--port 8765] [--budget oil=4000,m1=700,m2=700] [--keep-videos]
 admet bench    [TARGET ...] [--simulated] [--model] [--minutes M] [--yes] [--home PATH]
 ```
 
@@ -98,6 +99,35 @@ uv run admet bench soak --out D:/rec                 # 15 minutes of sets on the
 uv run admet bench soak --out D:/rec --sets 5 --record-s 60   # 5 sets of 3 replicates of 60 s
 uv run admet bench --model --simulated --yes          # the whole bench without hardware
 ```
+
+## admet agent
+
+Serves the rig on the local network, so another computer can run scripts on it and read what
+they recorded. Run it instead of `admet control`: it owns the camera and the Fluigent.
+
+```bash
+uv run admet agent --token <secret>                       # every request must carry the token
+uv run admet agent --token <secret> --budget oil=4000,m1=700,m2=700
+```
+
+Each job is a Python script, run one at a time with the rig's ADMET service as `service`,
+a folder of its own as `out`, `check()` to stop when the job is cancelled, and `RESULT` for
+what it hands back; its printed lines and log come back with it, and the script is kept with
+the job under `agent/jobs/`. `tools/rig.py` sends one and follows it:
+
+```bash
+export ADMET_RIG_URL=http://<rig ip>:8765 ADMET_RIG_TOKEN=<secret>
+uv run python tools/rig.py run tools/newtest.py      # output as it comes, files into rig_jobs/<id>/
+uv run python tools/rig.py status                    # what runs, the liquid left
+uv run python tools/rig.py estop                     # zero every channel, stop the job
+```
+
+The **liquid budget** is the agent's own: it counts what each flow sensor delivers and, once a
+channel has given its share, zeroes every channel, stops the job and refuses any job after it
+until the agent is restarted with a new `--budget`. After each job every video the job recorded
+becomes a grid of 64 of its frames (`<video>.grid.png`) and the video is removed, unless
+`--keep-videos`; the run's record, timeline and the rest stay. A script runs as Python on the
+rig's computer: keep the token private and stop the agent when it is not in use.
 
 ## admet install-sdk
 
