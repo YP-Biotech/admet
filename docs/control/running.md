@@ -215,7 +215,3 @@ and stamped with the time its frames were taken, not the time the row was writte
 One file holds the whole run; nothing has to be lined up afterwards.
 The measurement runs in its own thread and drops a burst when it is still busy, so
 the recording never waits; **Live QC** in the camera settings switches it off.
-
-To check that a machine keeps up with the camera, run `uv run admet bench camera`
-with the camera connected and control closed (see [admet bench](../reference/cli#admet-bench)).
-It says whether every frame reached the disk and leaves no file behind.

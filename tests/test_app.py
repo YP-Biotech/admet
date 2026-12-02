@@ -21,9 +21,8 @@ def _commands() -> dict:
 
 
 class SurfaceTests(unittest.TestCase):
-    def test_the_command_line_is_control_analyze_describe_rig_export_run_install_sdk_and_camera_bench(self):
-        self.assertEqual(set(_commands()), {"control", "analyze", "describe", "rig", "export", "export-run", "install-sdk", "agent",
-                                             "bench"})
+    def test_the_command_line_is_control_analyze_describe_rig_export_run_install_sdk_and_agent(self):
+        self.assertEqual(set(_commands()), {"control", "analyze", "describe", "rig", "export", "export-run", "install-sdk", "agent"})
 
     def test_analyze_serves_on_every_interface_by_default(self):
         args = build_parser().parse_args(["analyze"])
