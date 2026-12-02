@@ -193,7 +193,7 @@ def run_agent(args: argparse.Namespace) -> int:
     import os
     import time
 
-    from admet.agent import Agent, parse_budget, serve
+    from admet.agent import Agent, parse_budget, quick_edit_off, serve
     from admet.core.home import AdmetHome
 
     token = args.token or os.environ.get("ADMET_AGENT_TOKEN", "")
@@ -203,6 +203,8 @@ def run_agent(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(f"Could not start the agent: {exc}", file=sys.stderr)
         return 2
+    if quick_edit_off():
+        print("QuickEdit is off in this console: a click in it no longer pauses the agent")
     server = serve(agent, args.host, args.port)
     limits = ", ".join(f"{name} {value:g} µL" for name, value in agent.budget.limits.items())
     print(f"admet agent on {args.host}:{args.port}; liquid budget {limits}; Ctrl+C stops it")

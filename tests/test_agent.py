@@ -1,9 +1,12 @@
 """admet agent: scripts run on the rig over HTTP, the liquid budget kept, videos turned into frame grids."""
 
+import csv
 import io
 import json
+import shutil
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -13,7 +16,8 @@ from unittest import mock
 
 import numpy as np
 
-from admet.agent import Agent, Budget, parse_budget, serve
+from admet import agent as agent_module
+from admet.agent import Agent, Budget, Console, parse_budget, quick_edit_off, serve
 from admet.core.home import AdmetHome
 
 TOKEN = "test-token-123"
@@ -123,13 +127,85 @@ writer.release()
 """
         job = self.wait(self.submit(script))
         folder = Path(self.home.data_dir) / "runs" / "20261201_120000_x"
-        self.assertEqual(job["thumbnails"], ["runs/20261201_120000_x/x_step01.grid.png"])
+        self.assertEqual(job["thumbnails"], ["grid.png"])
+        self.assertIn("grid.png", job["files"])
+        self.assertEqual(self.call("GET", f"/jobs/{job['id']}/files/grid.png")[1],
+                         (folder / "grid.png").read_bytes())
         self.assertFalse((folder / "x_step01.avi").exists())
         self.assertTrue((folder / "run.db").exists())
-        grid = cv2.imread(str(folder / "x_step01.grid.png"), cv2.IMREAD_GRAYSCALE)
+        grid = cv2.imread(str(folder / "grid.png"), cv2.IMREAD_GRAYSCALE)
         self.assertEqual(grid.shape, (12 * 8, 32 * 8))
         self.assertGreater(int(np.mean(grid[-12:, -32:])), int(np.mean(grid[:12, 32:64])))     # later frames brighter
         self.assertEqual(agent.jobs[job["id"]].state, "done")
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg is not installed")
+    def test_each_recorded_run_leaves_its_grid_and_its_data_with_video_frames_in_the_job(self):
+        self.start()
+        script = """
+from datetime import date
+from admet.core import rundb
+from tests.test_recording_tags import tagged_avi
+day = date.today().isoformat()
+for run_id in ("20261201_120000_a", "20261201_120100_b"):
+    folder = service.home.data_dir / "runs" / run_id
+    folder.mkdir(parents=True)
+    tagged_avi(folder / "a_step01.avi", {"recording_id": "a", "first_frame_at": day + "T12:00:02.000",
+               "acquisition_fps": 10.0, "frames_written": 100}, frames=100, width=32, height=12)
+    rows = [{"timestamp": f"12:00:{i / 2:06.3f}", "elapsed_s": i / 2, "pressure_0_mbar": 100, "flow_0_ul_min": 5,
+             "volume_0_ul": i} for i in range(30)]
+    rows += [{"timestamp": f"12:00:{i:06.3f}", "elapsed_s": i, "recording_id": "a", "count": 3, "state": "ok"}
+             for i in range(15)]
+    rundb.write_timeline(folder / "run.db", rows, 1, 1)
+"""
+        job = self.wait(self.submit(script))
+        self.assertEqual(job["state"], "done", job["error"])
+        names = ["20261201_120000_a.grid.png", "20261201_120100_b.grid.png"]
+        self.assertEqual(job["thumbnails"], names)
+        self.assertTrue({*names, "20261201_120000_a.data.csv", "20261201_120100_b.data.csv",
+                         "20261201_120000_a.report.png", "20261201_120100_b.report.png"} <= set(job["files"]))
+        run = Path(self.home.data_dir) / "runs" / "20261201_120000_a"
+        self.assertTrue(all((run / name).is_file() for name in ("grid.png", "data.csv", "report.png")))
+        status, body = self.call("GET", f"/jobs/{job['id']}/files/20261201_120000_a.data.csv")
+        self.assertEqual(status, 200)
+        rows = list(csv.DictReader(io.StringIO(body.decode())))
+        self.assertEqual({row["kind"] for row in rows}, {"fluidics", "qc"})
+        self.assertEqual(rows[0]["t_s"], "0.000")
+        self.assertIn("pressure_0_mbar", rows[0])
+        framed = [row for row in rows if row["frame"]]
+        self.assertTrue(framed and all(row["video"] == "a_step01.avi" for row in framed))
+        self.assertTrue(all(0 <= int(row["frame"]) < 100 for row in framed))
+        at = {(row["kind"], row["timestamp"]): row for row in rows}
+        self.assertEqual(at["qc", "12:00:05.000"]["frame"], "30")
+        self.assertEqual((at["fluidics", "12:00:01.000"]["frame"], at["qc", "12:00:13.000"]["frame"]), ("", ""))
+        self.assertFalse(list((Path(self.home.data_dir) / "runs").rglob("*.avi")))
+
+    def test_a_console_that_stops_taking_lines_never_stops_a_job_nor_the_status(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        class Stuck(io.StringIO):
+            def write(self, text):
+                release.wait()
+                return super().write(text)
+
+        stuck = Stuck()
+        with mock.patch.object(agent_module, "_CONSOLE", Console(stuck, size=5)):
+            self.start()
+            job = self.wait(self.submit("for i in range(50): print(i)"), seconds=10)
+            self.assertEqual(self.call("GET", "/status")[0], 200)
+        self.assertEqual(job["state"], "done")
+        self.assertEqual(job["output"], [str(i) for i in range(50)])
+        release.set()
+        end = time.monotonic() + 5
+        while "console lines dropped" not in stuck.getvalue() and time.monotonic() < end:
+            time.sleep(0.05)
+        self.assertIn("console lines dropped", stuck.getvalue())
+
+    def test_quick_edit_is_left_alone_off_windows_and_without_a_console(self):
+        with mock.patch.object(sys, "platform", "darwin"):
+            self.assertFalse(quick_edit_off())
+        with mock.patch.object(sys, "platform", "win32"):
+            self.assertFalse(quick_edit_off())                     # no kernel32 here: nothing, and no error
 
 
 class BudgetTests(unittest.TestCase):
