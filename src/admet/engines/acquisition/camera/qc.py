@@ -22,9 +22,9 @@ import numpy as np
 
 log = logging.getLogger(__name__)
 
-BURST_FRAMES = 8            # consecutive frames a burst holds
+BURST_FRAMES = 16           # consecutive frames a burst holds: about 20 droplets, a rate steady to ~1 %
 BURST_INTERVAL_S = 1.0      # one burst this often
-WINDOW_S = 10.0             # the summary looks back this far
+WINDOW_S = 5.0              # the summary looks back this far; a step shows in it within that
 BACKGROUND_FRAMES = 64      # frames the background is taken over
 BACKGROUND_EVERY = 4        # bursts between two takes of the background; it drifts slowly
 CV_LIMIT_PERCENT = 5.0      # the CV the state is judged against

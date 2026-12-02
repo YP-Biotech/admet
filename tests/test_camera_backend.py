@@ -326,6 +326,24 @@ class StatusReadTests(unittest.TestCase):
         controller._on_qc(summary)                                    # between recordings: no row written
         self.assertEqual(len(rows), 1)
 
+    def test_the_qc_burst_and_window_are_set_with_the_cameras_settings_and_reach_a_running_qc(self):
+        from types import SimpleNamespace
+
+        from admet.engines.acquisition.camera.controller import CameraController
+        from admet.engines.acquisition.camera.qc import BURST_FRAMES, WINDOW_S
+
+        controller = CameraController(CountingCamera())
+        self.assertEqual((controller.qc_burst_frames, controller.qc_window_s), (BURST_FRAMES, WINDOW_S))
+        controller._acquisition = SimpleNamespace(burst_frames=BURST_FRAMES, qc_sink=None)
+        controller._start_qc()
+        controller.set_qc_shape(24, 3.0)                              # while live: from the next burst on
+        self.assertEqual(controller._acquisition.burst_frames, 24)
+        self.assertEqual(controller._qc.qc.window_s, 3.0)
+        controller._stop_qc()
+        controller._start_qc()                                        # a QC started later keeps them
+        self.assertEqual(controller._qc.qc.window_s, 3.0)
+        controller._stop_qc()
+
 
 class VideoWorkerTests(unittest.TestCase):
     def test_writes_one_raw_file_and_encodes_it_once_every_frame_is_written(self):

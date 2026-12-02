@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from admet.core.engine import Param, ParamKind, ParamOption, ParamSchema
+from admet.engines.acquisition.camera.qc import BURST_FRAMES, WINDOW_S
 from admet.engines.acquisition.fluidics.config import (
     FLUIDIC_CHANNEL_UNITS,
     FLUIDIC_CHANNELS,
@@ -57,6 +58,10 @@ CAMERA_SETTINGS = ParamSchema(
               description="The frame's scale: measured with Measure µm/px, or typed; 0 means unknown"),
         Param("camera_live_qc", "Live QC", ParamKind.BOOLEAN, default=True,
               description="Rate, size and CV measured on bursts of frames while recording, on the preview and beside the video"),
+        Param("camera_qc_burst_frames", "QC burst frames", ParamKind.INTEGER, default=BURST_FRAMES, minimum=4, maximum=64,
+              description="Consecutive frames in each live-QC burst, one burst a second: more frames, more droplets each"),
+        Param("camera_qc_window_s", "QC window", ParamKind.FLOAT, default=WINDOW_S, minimum=1.0, maximum=60.0, step=0.5,
+              description="Seconds of bursts each live-QC reading summarises: shorter follows a change sooner"),
         Param("camera_nerd_mode", "Nerd mode", ParamKind.BOOLEAN, default=False,
               description="Pixel grid, mean level, size, exposure and data rate on the preview"),
         Param("camera_gain", "Gain", ParamKind.FLOAT, default=0.0, minimum=0.0),

@@ -151,6 +151,8 @@ def run_control_app(api: AdmetAPI, argv: list[str] | None = None) -> int:
 
 
 CAMERA_AUTO_APPLY_PARAMS = {
+    "camera_qc_burst_frames",
+    "camera_qc_window_s",
     "camera_width",
     "camera_height",
     "camera_offset_x",
