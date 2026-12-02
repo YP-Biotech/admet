@@ -364,7 +364,8 @@ def sync_checks(record: dict[str, Any], rows: list[dict[str, str]], folder: Path
 
 
 def process_memory_mb() -> float:
-    """This program's resident memory, MB (its peak where the system tells no more)."""
+    """This program's resident memory, MB (its peak where the system tells no more); 0 when it cannot
+    be read."""
     import os
     import sys
 
@@ -379,10 +380,16 @@ def process_memory_mb() -> float:
                         ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
                         ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
 
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)        # type: ignore[attr-defined]
+        # The process handle is 64 bits wide: without its types ctypes passes it as a 32-bit int and the
+        # call fails, leaving every counter at 0.
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
+        kernel32.K32GetProcessMemoryInfo.restype = wintypes.BOOL
         counters = Counters()
         counters.cb = ctypes.sizeof(Counters)
-        process = ctypes.windll.kernel32.GetCurrentProcess()             # type: ignore[attr-defined]
-        ctypes.windll.psapi.GetProcessMemoryInfo(process, ctypes.byref(counters), counters.cb)  # type: ignore[attr-defined]
+        if not kernel32.K32GetProcessMemoryInfo(kernel32.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
+            return 0.0
         return counters.WorkingSetSize / 2**20
     statm = Path("/proc/self/statm")
     if statm.is_file():
@@ -398,11 +405,16 @@ THREAD_GROWTH = 3
 
 
 def soak_checks(sets: list[list[Check]], samples: list[tuple[float, int, float]], wanted_s: float,
-                elapsed_s: float) -> list[Check]:
+                elapsed_s: float, wanted_sets: int | None = None) -> list[Check]:
     """The sets' checks condensed, one line a check: how many sets failed it and the first that did;
-    then the program's memory and threads and the disk across the sets."""
-    out = [Check("soak", "sets run", f"{len(sets)} in {elapsed_s / 60:.1f} min", f"{wanted_s / 60:g} min",
-                 elapsed_s >= wanted_s * 0.95 and bool(sets))]
+    then the program's memory and threads and the disk across the sets. WANTED_SETS, when given, is
+    what the soak was to run instead of a time."""
+    if wanted_sets:
+        out = [Check("soak", "sets run", f"{len(sets)} in {elapsed_s / 60:.1f} min", f"{wanted_sets} sets",
+                     len(sets) >= wanted_sets)]
+    else:
+        out = [Check("soak", "sets run", f"{len(sets)} in {elapsed_s / 60:.1f} min", f"{wanted_s / 60:g} min",
+                     elapsed_s >= wanted_s * 0.95 and bool(sets))]
     names: dict[str, list[tuple[int, Check]]] = {}
     for n, checks in enumerate(sets, 1):
         for check in checks:
@@ -415,8 +427,12 @@ def soak_checks(sets: list[list[Check]], samples: list[tuple[float, int, float]]
     if len(samples) >= 3:
         memory = [m for m, _t, _d in samples]
         grew = memory[-1] - memory[1]
-        out.append(Check("soak", "memory growth", f"{grew:+.0f} MB", f"≤ {MEMORY_GROWTH_MB:g} MB", grew <= MEMORY_GROWTH_MB,
-                         f"{memory[1]:.0f} → {memory[-1]:.0f} MB from set 2 to the last"))
+        if min(memory) <= 0:
+            out.append(Check("soak", "memory growth", "not measured", f"≤ {MEMORY_GROWTH_MB:g} MB", False,
+                             "this computer did not tell the program's memory"))
+        else:
+            out.append(Check("soak", "memory growth", f"{grew:+.0f} MB", f"≤ {MEMORY_GROWTH_MB:g} MB",
+                             grew <= MEMORY_GROWTH_MB, f"{memory[1]:.0f} → {memory[-1]:.0f} MB from set 2 to the last"))
         threads = [t for _m, t, _d in samples]
         out.append(Check("soak", "thread growth", f"{threads[-1] - threads[1]:+d}", f"≤ {THREAD_GROWTH}",
                          threads[-1] - threads[1] <= THREAD_GROWTH, f"{threads[1]} → {threads[-1]} threads"))

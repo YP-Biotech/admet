@@ -76,6 +76,7 @@ def build_parser() -> argparse.ArgumentParser:
     both.add_argument("--steps", type=int, default=3, help="recorded steps in a set (default 3)")
     both.add_argument("--record-s", type=float, default=20.0, help="how long each step records (default 20, 100 at most)")
     both.add_argument("--minutes", type=float, default=15.0, help="how long the soak goes on, sets back to back (default 15)")
+    both.add_argument("--sets", type=int, help="run the soak for this many sets instead of --minutes")
     both.add_argument("--keep", action="store_true", help="keep the bench's runs and videos instead of removing them")
     bench.add_argument("--seconds", type=float, default=10.0, help="how long each camera stage records (default 10)")
     bench.add_argument("--out", help="the folder to write the test recordings in, on the disk recordings go to "
@@ -200,7 +201,8 @@ def run_bench(args: argparse.Namespace) -> int:
                         f"on channels 0–2, {args.step_s:g} s each")
         if {"sync", "soak"} & set(targets):
             plan.append(f"record and set pressure {args.levels} mbar on channels 0–2, {args.steps} steps of "
-                        f"{args.record_s:g} s a set" + (f", sets back to back for {args.minutes:g} min" if "soak" in targets else ""))
+                        f"{args.record_s:g} s a set" + ((f", {args.sets} sets back to back" if args.sets else
+                                                          f", sets back to back for {args.minutes:g} min") if "soak" in targets else ""))
         answer = input(f"The bench will {' and '.join(plan)}. Go on? [y/N] ")
         if answer.strip().lower() not in ("y", "yes"):
             return 1
@@ -269,7 +271,7 @@ def _sync_bench(args: argparse.Namespace, home, report, levels: tuple[float, ...
                             shutil.disk_usage(root).free / 2**30))
             if not args.keep:
                 shutil.rmtree(folder, ignore_errors=True)
-            if not soak or time.monotonic() - started >= args.minutes * 60:
+            if not soak or (len(sets) >= args.sets if args.sets else time.monotonic() - started >= args.minutes * 60):
                 break
             print(f"set {len(sets)}: {sum(c.passed for c in checks)} of {len(checks)} checks passed", flush=True)
     except Exception as exc:
@@ -279,7 +281,7 @@ def _sync_bench(args: argparse.Namespace, home, report, levels: tuple[float, ...
         if not args.keep:
             shutil.rmtree(root, ignore_errors=True)
     if soak:
-        report.add(*bench.soak_checks(sets, samples, args.minutes * 60, time.monotonic() - started))
+        report.add(*bench.soak_checks(sets, samples, args.minutes * 60, time.monotonic() - started, args.sets))
     elif sets:
         report.add(*sets[0])
     source = "modelled camera" if args.model else "the rig's camera"
