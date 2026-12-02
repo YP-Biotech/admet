@@ -7,6 +7,10 @@ it in brightness before differencing, a closed rim is filled, and a rim left ope
 the light passed through is completed by its convex hull when that hull is the size and
 shape of a droplet. An opening the size of a satellite droplet then keeps satellites, wall
 lines and specks off the main droplets.
+
+When the background shows the channel's two walls, only the rows between them are looked at:
+a droplet that fills the channel touches the wall lines, and joined to them its outline would
+reach the frame's edge and be taken for one cut off. Between the walls nothing is cut off.
 """
 
 from __future__ import annotations
@@ -15,6 +19,8 @@ from typing import Any
 
 import cv2
 import numpy as np
+
+from admet.engines.opencv.scale import wall_rows
 
 DEFAULTS: dict[str, Any] = {
     "k_sigma": 4.0,          # threshold = k x the frame's noise
@@ -28,7 +34,10 @@ DEFAULTS: dict[str, Any] = {
     "skip_right_pct": 0.0,   # % of the width left out on the right (the outlet)
     "border": 3,             # px: a droplet this close to the top or bottom edge is cut off
     "blur": 3,
+    "between_walls": True,   # look only between the channel's walls when the background shows them
 }
+
+WALL_LINE_PX = 1             # rows either side of a wall's centre that are the wall line itself
 
 
 def percentile_background(frames: list[np.ndarray], percentile: float = 85) -> np.ndarray:
@@ -73,8 +82,15 @@ def detect(frame: np.ndarray, background: np.ndarray, config: dict[str, Any] | N
     blur = int(cfg["blur"])
     if blur > 1:
         darker = cv2.GaussianBlur(darker, (blur | 1, blur | 1), 0)
-    # Noise from the whole frame: droplets are a minority of pixels, so the MAD is the background's.
-    sigma = 1.4826 * float(np.median(np.abs(darker.astype(np.float32) - np.median(darker)))) + 0.5
+    walls = wall_rows(background) if cfg["between_walls"] else None
+    inside = darker
+    if walls is not None:
+        top, bottom = int(round(walls[0])) + WALL_LINE_PX, int(round(walls[1])) - WALL_LINE_PX
+        inside = darker[top + 1:bottom]
+        darker[:top + 1] = 0
+        darker[bottom:] = 0
+    # Noise from the channel: droplets are a minority of pixels, so the MAD is the background's.
+    sigma = 1.4826 * float(np.median(np.abs(inside.astype(np.float32) - np.median(inside)))) + 0.5
     threshold = max(float(cfg["min_threshold"]), float(cfg["k_sigma"]) * sigma)
     _, mask = cv2.threshold(darker, threshold, 255, cv2.THRESH_BINARY)
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, _ellipse(5))
@@ -94,7 +110,7 @@ def detect(frame: np.ndarray, background: np.ndarray, config: dict[str, Any] | N
     for contour in cv2.findContours(bodies, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
         props = properties(contour)
         x, y, w, h = props["bbox_x"], props["bbox_y"], props["bbox_width"], props["bbox_height"]
-        if not (x > low and x + w < high and y > border and y + h < height - border):
+        if not (x > low and x + w < high and (walls is not None or y > border and y + h < height - border)):
             props["why"] = "outside window"
         elif not float(cfg["min_area"]) <= props["area"] <= float(cfg["max_area"]):
             props["why"] = "size"
@@ -112,7 +128,7 @@ def detect(frame: np.ndarray, background: np.ndarray, config: dict[str, Any] | N
         if 15 <= area < float(cfg["min_area"]) and low < x and x + w < high:
             satellites.append({"area": area, "centroid_x": x + w / 2, "centroid_y": y + h / 2, "contour": contour})
     return {"properties": droplets, "contours": contours, "rejected": rejected, "satellites": satellites, "sigma": sigma,
-            "threshold": threshold, "window": (low, high), "completed": completed,
+            "threshold": threshold, "window": (low, high), "completed": completed, "walls": walls,
             "images": {"matched": matched, "darker": darker, "mask": mask, "bodies": bodies}}
 
 

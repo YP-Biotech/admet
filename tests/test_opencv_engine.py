@@ -196,6 +196,29 @@ class DetectionTests(unittest.TestCase):
         self.assertGreater(droplet["solidity"], 0.95)
         self.assertAlmostEqual(droplet["centroid_x"], 160, delta=3)   # the hull leans a little to the closed side
 
+    def test_a_droplet_filling_the_channel_is_kept_whole_between_the_walls(self):
+        """Wall to wall, its shadow past the bottom wall reaches the frame's edge; between the walls it is whole."""
+        from admet.engines.opencv.detection import detect
+
+        background = np.full((64, 320), 180, np.uint8)
+        background[5:7, :] = 100                                     # wall lines, 52 px apart
+        background[57:59, :] = 100
+        frame = background.copy()
+        cv2.ellipse(frame, (160, 32), (30, 25), 0, 0, 360, 120, -1)  # touches both walls
+        frame[59:, 140:180] = 130                                    # its shadow, down to the frame's edge
+
+        without = detect(frame, background, {"between_walls": False})
+        self.assertEqual(without["properties"], [])
+        self.assertEqual([r["why"] for r in without["rejected"]], ["outside window"])
+
+        found = detect(frame, background)
+        self.assertEqual(found["walls"], (5.5, 57.5))
+        self.assertEqual(len(found["properties"]), 1)
+        droplet = found["properties"][0]
+        self.assertAlmostEqual(droplet["bbox_width"], 60, delta=3)
+        self.assertAlmostEqual(droplet["bbox_height"], 48, delta=3)
+        self.assertAlmostEqual(droplet["centroid_y"], 32, delta=1)
+
     def test_faint_rims_over_a_quiet_background_are_found(self):
         """Four levels of contrast on half a level of noise: the floor of 6 levels used to hide it."""
         from admet.engines.opencv.detection import detect
