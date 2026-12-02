@@ -84,6 +84,35 @@ class TimelineTests(unittest.TestCase):
             finally:
                 writer.close()
 
+    def test_a_live_database_is_never_read_as_immutable_when_an_open_fails_once(self):
+        import sqlite3
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "run.db"
+            writer = rundb.TimelineWriter(path, 1, 1)
+            try:
+                writer.add_fluidics({"timestamp": "t", "elapsed_s": 0.0, "flow_0_ul_min": 300.0})
+                deadline = time.monotonic() + 10
+                while not path.with_name("run.db-wal").exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                real, failures = sqlite3.connect, []
+
+                def flaky(target, *args, **kwargs):
+                    if "mode=ro" in str(target) and "immutable" not in str(target) and not failures:
+                        failures.append(target)
+                        raise sqlite3.OperationalError("database is locked")
+                    if "immutable" in str(target):
+                        raise AssertionError("a live database was read as immutable")
+                    return real(target, *args, **kwargs)
+
+                with mock.patch("admet.core.rundb.sqlite3.connect", side_effect=flaky):
+                    connection = rundb.connect(path, readonly=True)
+                connection.close()
+                self.assertEqual(len(failures), 1)               # failed once, then opened properly
+            finally:
+                writer.close()
+
     def test_the_rows_handed_out_are_the_callers_own(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "run.db"
