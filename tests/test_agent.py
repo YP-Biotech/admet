@@ -13,7 +13,7 @@ from unittest import mock
 
 import numpy as np
 
-from admet.agent import Agent, Budget, parse_budget, serve
+from admet.agent import Agent, Budget, BudgetStore, parse_budget, serve
 from admet.core.home import AdmetHome
 
 TOKEN = "test-token-123"
@@ -144,6 +144,36 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual((budget.used["oil"], budget.used["m1"]), (11.0, 4.0))
         with self.assertRaisesRegex(ValueError, "names oil"):
             parse_budget("water=3")
+        self.assertIsNone(parse_budget(""))
+
+    def test_the_budget_outlives_the_agent_until_a_refill(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = AdmetHome(tmp.name).ensure()
+        source = object()
+
+        first = Agent(home, TOKEN, parse_budget("oil=100,m1=10,m2=10"))
+        first.budget.update(source, {0: 0.0, 1: 0.0, 2: 0.0})
+        first.budget.update(source, {0: 30.0, 1: 4.0, 2: 0.0})
+        first.stop()
+        self.assertTrue((Path(home.control_dir) / "agent.db").exists())
+
+        carried = Agent(home, TOKEN, parse_budget(""))
+        self.assertEqual(carried.budget.as_dict()["oil"], {"limit_ul": 100.0, "used_ul": 30.0, "left_ul": 70.0})
+        self.assertEqual(carried.budget.used["m1"], 4.0)
+        carried.budget.update(source, {0: 0.0, 1: 0.0, 2: 0.0})
+        carried.budget.update(source, {0: 0.0, 1: 7.0, 2: 0.0})          # m1 spent: written at once
+        self.assertEqual(BudgetStore(Path(home.control_dir) / "agent.db").load()[1]["m1"], 11.0)
+
+        spent = Agent(home, TOKEN)
+        self.assertEqual(spent.budget.tripped, ["m1"])
+        with self.assertRaisesRegex(RuntimeError, "spent on m1"):
+            spent.submit("print(1)")
+
+        refilled = Agent(home, TOKEN, parse_budget("oil=4000,m1=700,m2=700"))
+        self.assertEqual(refilled.budget.tripped, [])
+        self.assertEqual(refilled.budget.as_dict()["m1"]["used_ul"], 0.0)
+        self.assertEqual(Agent(home, TOKEN).budget.limits, {"oil": 4000.0, "m1": 700.0, "m2": 700.0})
 
 
 if __name__ == "__main__":

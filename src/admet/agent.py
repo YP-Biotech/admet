@@ -7,7 +7,8 @@ with it. Every request carries the agent's token; every job is kept with its scr
 
 The liquid budget is the agent's, not the script's: it counts what the flow sensors deliver on each
 channel and, once a channel has given its share, zeroes every channel, stops the job and refuses
-any job after it. After each job every video the job recorded becomes a grid of 64 of its frames
+any job after it. The budget outlives the agent: it is kept in agent.db beside control.db, and an
+agent started without --budget carries on from it; --budget is a refill and starts the count over. After each job every video the job recorded becomes a grid of 64 of its frames
 and the video is removed (unless the agent keeps videos); everything else the run wrote stays.
 """
 
@@ -17,6 +18,7 @@ import contextlib
 import io
 import json
 import logging
+import sqlite3
 import sys
 import threading
 import time
@@ -34,22 +36,64 @@ log = logging.getLogger(__name__)
 CHANNELS = {0: "oil", 1: "m1", 2: "m2"}          # sensor index -> its name in --budget
 DEFAULT_BUDGET = {"oil": 4000.0, "m1": 700.0, "m2": 700.0}
 OUTPUT_LINES = 2000                               # lines of a job's output kept
+SAVE_EVERY_S = 1.0                                # the budget is written at most this often while liquid moves
 
 
 class Cancelled(Exception):
     """The job was asked to stop."""
 
 
+class BudgetStore:
+    """The budget kept between agents: each channel's limit and what it has delivered, µL."""
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self._connect() as connection:
+            connection.execute("CREATE TABLE IF NOT EXISTS budget (channel TEXT PRIMARY KEY, limit_ul REAL NOT NULL, "
+                               "used_ul REAL NOT NULL, updated_at TEXT NOT NULL)")
+
+    def _connect(self) -> sqlite3.Connection:
+        return sqlite3.connect(self.path, timeout=5)
+
+    def load(self) -> tuple[dict[str, float], dict[str, float]] | None:
+        with self._connect() as connection:
+            rows = connection.execute("SELECT channel, limit_ul, used_ul FROM budget").fetchall()
+        if not rows:
+            return None
+        return {c: float(limit) for c, limit, _ in rows}, {c: float(used) for c, _, used in rows}
+
+    def save(self, limits: dict[str, float], used: dict[str, float]) -> None:
+        stamp = datetime.now().isoformat(timespec="seconds")
+        with self._connect() as connection:
+            connection.executemany("INSERT OR REPLACE INTO budget VALUES (?, ?, ?, ?)",
+                                   [(name, limits[name], used.get(name, 0.0), stamp) for name in limits])
+
+
 class Budget:
     """What each channel may still deliver, µL, counted from the sensors' volumes as they rise."""
 
-    def __init__(self, limits: dict[str, float]) -> None:
+    def __init__(self, limits: dict[str, float], used: dict[str, float] | None = None,
+                 store: BudgetStore | None = None) -> None:
         self.limits = dict(limits)
-        self.used = {name: 0.0 for name in limits}
+        self.used = {name: float((used or {}).get(name, 0.0)) for name in limits}
         self._last: dict[int, float] = {}
         self._source: Any = None
-        self.tripped: list[str] = []
+        self.tripped = [name for name in self.limits if self.used[name] >= self.limits[name]]
         self.lock = threading.Lock()
+        self.store = store
+        self._saved_at = 0.0
+        self._dirty = False
+        if store is not None:
+            store.save(self.limits, self.used)
+
+    def save(self) -> None:
+        """What has been counted, kept for the next agent."""
+        with self.lock:
+            limits, used, self._dirty = dict(self.limits), dict(self.used), False
+        if self.store is not None:
+            self.store.save(limits, used)
+            self._saved_at = time.monotonic()
 
     def update(self, source: Any, volumes: dict[int, float]) -> list[str]:
         """Add what each sensor delivered since the last reading; the channels now over their share.
@@ -64,11 +108,14 @@ class Budget:
                 self._last[index] = volume
                 if name in self.used and volume > previous:
                     self.used[name] += volume - previous
+                    self._dirty = True
             over = [name for name in self.limits if self.used[name] >= self.limits[name]]
-            for name in over:
-                if name not in self.tripped:
-                    self.tripped.append(name)
-            return list(self.tripped)
+            newly = [name for name in over if name not in self.tripped]
+            self.tripped.extend(newly)
+            tripped, due = list(self.tripped), self._dirty and (newly or time.monotonic() - self._saved_at >= SAVE_EVERY_S)
+        if due:
+            self.save()
+        return tripped
 
     def as_dict(self) -> dict[str, Any]:
         with self.lock:
@@ -143,7 +190,12 @@ class Agent:
             raise ValueError("the agent needs a token of 8 characters at least")
         self.home, self.token, self.keep_videos = home, token, keep_videos
         self.service = Admet(home=home.root)
-        self.budget = Budget(budget or DEFAULT_BUDGET)
+        store = BudgetStore(Path(home.control_dir) / "agent.db")
+        if budget is not None:
+            self.budget = Budget(budget, store=store)                     # a refill: the count starts over
+        else:
+            limits, used = store.load() or (DEFAULT_BUDGET, None)
+            self.budget = Budget(limits, used, store=store)
         self.jobs: dict[str, Job] = {}
         self.jobs_dir = Path(home.root) / "agent" / "jobs"
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
@@ -293,6 +345,7 @@ class Agent:
 
     def stop(self) -> None:
         self._stop.set()
+        self.budget.save()
         with self._wake:
             self._wake.notify_all()
 
@@ -402,8 +455,11 @@ def serve(agent: Agent, host: str = "0.0.0.0", port: int = 8765) -> ThreadingHTT
     return server
 
 
-def parse_budget(text: str) -> dict[str, float]:
-    """oil=4000,m1=700,m2=700 as limits, µL; a name left out keeps its default."""
+def parse_budget(text: str) -> dict[str, float] | None:
+    """oil=4000,m1=700,m2=700 as limits, µL; a name left out keeps its default. None for no text:
+    the agent then carries on from the budget it kept."""
+    if not str(text or "").strip():
+        return None
     limits = dict(DEFAULT_BUDGET)
     for part in filter(None, (p.strip() for p in str(text or "").split(","))):
         name, _, value = part.partition("=")

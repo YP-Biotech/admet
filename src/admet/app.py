@@ -65,7 +65,8 @@ def build_parser() -> argparse.ArgumentParser:
     agent.add_argument("--host", default="0.0.0.0", help="the interface to listen on (default: every one)")
     agent.add_argument("--port", type=int, default=8765)
     agent.add_argument("--home", help="the home the agent runs on (default: ~/.admet)")
-    agent.add_argument("--budget", default="", help="µL each channel may deliver, e.g. oil=4000,m1=700,m2=700 (the default)")
+    agent.add_argument("--budget", default="", help="the reservoirs as refilled, µL each channel may deliver, e.g. oil=4000,m1=700,m2=700; "
+                            "starts the count over. Left out, the agent carries on from the budget it kept")
     agent.add_argument("--keep-videos", action="store_true", help="keep each video beside its frame grid")
 
     bench = sub.add_parser(
@@ -204,7 +205,8 @@ def run_agent(args: argparse.Namespace) -> int:
         print(f"Could not start the agent: {exc}", file=sys.stderr)
         return 2
     server = serve(agent, args.host, args.port)
-    limits = ", ".join(f"{name} {value:g} µL" for name, value in agent.budget.limits.items())
+    limits = ", ".join(f"{name} {spent['left_ul']:g} of {spent['limit_ul']:g} µL left"
+                       for name, spent in agent.budget.as_dict().items() if name != "tripped")
     print(f"admet agent on {args.host}:{args.port}; liquid budget {limits}; Ctrl+C stops it")
     try:
         while True:
