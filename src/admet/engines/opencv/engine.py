@@ -213,6 +213,7 @@ def pipeline_config(settings: dict[str, Any], *, cache_dir: Path | None = None) 
     config: dict[str, Any] = {
         "background": {"sample_frames": 120, "percentile": 85},
         "detection": {
+            "method": str(settings.get("detection_method") or "outline"),
             "k_sigma": float(settings.get("k_sigma") or 4.0),
             "satellite": int(settings.get("satellite_px") or 13),
             "min_area": float(settings.get("min_area") or 800.0),

@@ -336,12 +336,14 @@ class StatusReadTests(unittest.TestCase):
         self.assertEqual((controller.qc_burst_frames, controller.qc_window_s), (BURST_FRAMES, WINDOW_S))
         controller._acquisition = SimpleNamespace(burst_frames=BURST_FRAMES, qc_sink=None)
         controller._start_qc()
-        controller.set_qc_shape(24, 3.0)                              # while live: from the next burst on
+        controller.set_qc_shape(24, 3.0, "caps")                      # while live: from the next burst on
         self.assertEqual(controller._acquisition.burst_frames, 24)
         self.assertEqual(controller._qc.qc.window_s, 3.0)
+        self.assertEqual(controller._qc.qc.detection["method"], "caps")
         controller._stop_qc()
         controller._start_qc()                                        # a QC started later keeps them
         self.assertEqual(controller._qc.qc.window_s, 3.0)
+        self.assertEqual(controller._qc.qc.detection["method"], "caps")
         controller._stop_qc()
 
 

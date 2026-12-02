@@ -114,6 +114,7 @@ CAMERA_CONFIGURATION_PARAMS = (
     "camera_live_qc",
     "camera_qc_burst_frames",
     "camera_qc_window_s",
+    "camera_qc_method",
 )
 
 ACQUISITION_ACTIONS = (

@@ -78,7 +78,7 @@ class OpenCVEngineTests(unittest.TestCase):
         self.assertEqual(config["video"]["end_frame"], 90)
         self.assertEqual(config["video"]["roi"], (12, 18, 320, 80))
         self.assertEqual(config["analysis"]["fps"], 100.0)
-        self.assertEqual(config["detection"], {"k_sigma": 5.0, "satellite": 9, "min_area": 80.0, "skip_left_pct": 0.0,
+        self.assertEqual(config["detection"], {"method": "outline", "k_sigma": 5.0, "satellite": 9, "min_area": 80.0, "skip_left_pct": 0.0,
                                                "skip_right_pct": 0.0, "gate_pct": 60.0})   # the window is read-time
 
     def test_engine_writes_raw_rows_to_job_sink(self):
@@ -148,6 +148,22 @@ class OpenCVEngineTests(unittest.TestCase):
         self.assertAlmostEqual(result.metadata["total_droplets"], generation["crossings"], delta=6)
 
 
+def channel_with_plugs(plugs, *, width=320, height=80, walls=(10, 60), seed=0):
+    """Background and frame of a channel holding plugs given as (rear x, front x): a dark front cap ")",
+    a faint bright rear cap "(" and a middle as grey as the oil, as the rig's camera shows them."""
+    rng = np.random.default_rng(seed)
+    background = np.full((height, width), 170, np.uint8)
+    for wall in walls:
+        background[wall - 1:wall + 1, :] = 100
+    frame = background.copy()
+    centre, half = (walls[0] + walls[1]) // 2, (walls[1] - walls[0]) // 2 - 2
+    for rear, front in plugs:
+        cv2.ellipse(frame, (front - 18, centre), (18, half), 0, -90, 90, 95, 4)
+        cv2.ellipse(frame, (rear + 18, centre), (18, half), 0, 90, 270, 200, 3)
+    noisy = lambda image: np.clip(image + rng.normal(0, 1.5, image.shape), 0, 255).astype(np.uint8)
+    return background, noisy(frame.astype(np.float32))
+
+
 @unittest.skipIf(cv2 is None, "OpenCV is not installed")
 class DetectionTests(unittest.TestCase):
     def test_a_frame_darker_from_a_dimmed_lamp_is_matched_before_differencing(self):
@@ -165,6 +181,13 @@ class DetectionTests(unittest.TestCase):
         self.assertEqual(len(found["properties"]), 1)
         self.assertAlmostEqual(found["properties"][0]["equivalent_diameter"], 20, delta=1.5)
         self.assertEqual(found["properties"][0]["solidity"] > 0.9, True)
+
+    def test_the_detection_method_is_chosen_in_the_settings_and_reaches_the_pipeline(self):
+        from admet.engines.opencv.engine import pipeline_config
+
+        self.assertEqual(OPENCV_SETTINGS.defaults()["detection_method"], "outline")
+        self.assertEqual(pipeline_config({})["detection"]["method"], "outline")
+        self.assertEqual(pipeline_config({"detection_method": "caps"})["detection"]["method"], "caps")
 
     def test_the_smallest_droplet_kept_defaults_to_800_px2(self):
         from admet.engines.opencv.detection import DEFAULTS
@@ -218,6 +241,35 @@ class DetectionTests(unittest.TestCase):
         self.assertAlmostEqual(droplet["bbox_width"], 60, delta=3)
         self.assertAlmostEqual(droplet["bbox_height"], 48, delta=3)
         self.assertAlmostEqual(droplet["centroid_y"], 32, delta=1)
+
+    def test_plugs_are_found_by_their_caps_and_measured_between_them(self):
+        """Plugs 2.5 channels long: the outline method finds nothing, the caps method each plug and its length."""
+        from admet.engines.opencv.detection import detect
+
+        background, frame = channel_with_plugs([(60, 185)])
+        self.assertEqual(detect(frame, background)["properties"], [])
+
+        found = detect(frame, background, {"method": "caps"})
+        self.assertEqual(found["method"], "caps")
+        self.assertEqual(len(found["fronts"]), 1)
+        self.assertAlmostEqual(found["fronts"][0], 187, delta=4)              # the front cap's outer edge
+        plug = found["properties"][0]
+        self.assertAlmostEqual(plug["length"], 133, delta=4)                  # outer edge of one rim to the other
+        width = 50.0
+        volume = np.pi / 6 * width ** 3 + 0.89 * width ** 2 * (plug["length"] - width)
+        self.assertAlmostEqual(plug["volume_px3"], volume, delta=volume * 0.01)
+        with self.assertRaisesRegex(ValueError, "not one of outline, caps"):
+            detect(frame, background, {"method": "blobs"})
+
+    def test_the_caps_method_needs_the_walls_and_falls_back_to_outlines_without_them(self):
+        from admet.engines.opencv.detection import detect
+
+        background = np.full((60, 320), 180, np.uint8)
+        frame = background.copy()
+        cv2.circle(frame, (160, 30), 20, 90, 3)
+        found = detect(frame, background, {"method": "caps", "min_area": 600, "satellite": 9})
+        self.assertEqual(found["method"], "outline")
+        self.assertEqual(len(found["properties"]), 1)
 
     def test_faint_rims_over_a_quiet_background_are_found(self):
         """Four levels of contrast on half a level of noise: the floor of 6 levels used to hide it."""
