@@ -112,6 +112,8 @@ CAMERA_CONFIGURATION_PARAMS = (
     "camera_throughput_enabled",
     "camera_throughput_mbps",
     "camera_live_qc",
+    "camera_qc_burst_frames",
+    "camera_qc_window_s",
 )
 
 ACQUISITION_ACTIONS = (

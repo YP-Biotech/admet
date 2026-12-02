@@ -12,7 +12,7 @@ import numpy as np
 
 from .acquisition import CameraAcquisitionThread
 from .camera import Camera
-from .qc import BurstQC, QCSummary, QCWorker, qc_as_dict
+from .qc import BURST_FRAMES, WINDOW_S, BurstQC, QCSummary, QCWorker, qc_as_dict
 
 
 log = logging.getLogger(__name__)
@@ -41,6 +41,8 @@ class CameraController:
         self._parameters_read_at = 0.0
         # Live QC: a worker per live view, measuring bursts the acquisition thread hands over.
         self.qc_enabled = True
+        self.qc_burst_frames = BURST_FRAMES
+        self.qc_window_s = WINDOW_S
         self.microns_per_pixel = 0.0
         self._qc: QCWorker | None = None
         self._qc_summary: QCSummary | None = None
@@ -145,6 +147,7 @@ class CameraController:
             stats_callback=self._on_stats,
         )
         self._acquisition.frame_rate_hint = self._resulting_fps
+        self._acquisition.burst_frames = self.qc_burst_frames
         self._acquisition.on_recording_started = self._recording_started
         self._acquisition.on_recording_stopped = self._recording_stopped
         if self.qc_enabled:
@@ -167,13 +170,22 @@ class CameraController:
         elif not self.qc_enabled:
             self._stop_qc()
 
+    def set_qc_shape(self, burst_frames: int, window_s: float) -> None:
+        """Frames in each live-QC burst and the seconds a reading summarises, from the next burst on."""
+        self.qc_burst_frames, self.qc_window_s = max(2, int(burst_frames)), max(0.5, float(window_s))
+        if self._acquisition is not None:
+            self._acquisition.burst_frames = self.qc_burst_frames
+        if self._qc is not None:
+            self._qc.qc.window_s = self.qc_window_s
+
     @property
     def qc_summary(self) -> QCSummary | None:
         with self._lock:
             return self._qc_summary
 
     def _start_qc(self) -> None:
-        self._qc = QCWorker(BurstQC(microns_per_pixel=self.microns_per_pixel), on_summary=self._on_qc)
+        self._qc = QCWorker(BurstQC(microns_per_pixel=self.microns_per_pixel, window_s=self.qc_window_s),
+                            on_summary=self._on_qc)
         if self._acquisition is not None:
             self._acquisition.qc_sink = self._qc.offer
 
@@ -213,6 +225,8 @@ class CameraController:
 
     def apply_configuration(self, settings: dict[str, Any]) -> None:
         self.qc_enabled = bool(settings.get("camera_live_qc", True))
+        self.set_qc_shape(settings.get("camera_qc_burst_frames", self.qc_burst_frames),
+                          settings.get("camera_qc_window_s", self.qc_window_s))
         offset_x = _snap_offset(settings["camera_offset_x"])
         offset_y = _snap_offset(settings["camera_offset_y"])
         if offset_x != 0 or offset_y != 0:

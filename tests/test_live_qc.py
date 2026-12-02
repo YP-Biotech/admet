@@ -100,6 +100,21 @@ class BurstMeasurementTests(unittest.TestCase):
         self.assertGreater(summary.n, 30)
         self.assertAlmostEqual(summary.count, summary.rate_hz * 7, delta=summary.rate_hz * 0.5)
 
+    def test_a_step_in_the_train_shows_once_the_window_has_passed(self):
+        from admet.engines.acquisition.camera.qc import BURST_FRAMES, WINDOW_S
+
+        qc = BurstQC({"min_area": 800}, microns_per_pixel=2.5)
+        fps = 4000.0
+        for k in range(8):
+            qc.analyse(train_burst(k * 4000, frames=BURST_FRAMES), fps, at=float(k))
+        for k in range(8, 8 + int(WINDOW_S) + 1):                             # half the speed from 8 s on
+            qc.analyse(train_burst(k * 4000, frames=BURST_FRAMES, speed=24.0), fps, at=float(k))
+        summary = qc.summary(at=8.0 + WINDOW_S)
+
+        self.assertEqual((BURST_FRAMES, WINDOW_S), (16, 5.0))
+        self.assertAlmostEqual(summary.rate_hz, 24 / 128 * fps, delta=20)          # 750 a second, the old train gone
+        self.assertLess(summary.rate_half, 20)
+
     def test_the_first_bursts_are_settling_and_the_count_restarts_with_the_log(self):
         qc = BurstQC({"min_area": 800})
         qc.analyse(train_burst(0), 4000.0, at=0.0)
