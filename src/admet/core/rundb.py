@@ -37,6 +37,8 @@ CONTROL_DB = "control.db"
 SCHEMA_VERSION = 2
 BUSY_TIMEOUT_S = 10.0
 COMMIT_INTERVAL_S = 1.0
+READONLY_ATTEMPTS = 20            # tries at a read-only open of a database being written
+READONLY_RETRY_S = 0.05
 TEXT_QC_COLUMNS = {"timestamp", "recording_id", "step", "part", "diameter_unit", "state"}
 
 _SCHEMA = """
@@ -69,12 +71,21 @@ def connect(path: str | Path, *, readonly: bool = False) -> sqlite3.Connection:
     path = Path(path)
     if readonly:
         uri = f"file:{path.resolve().as_posix()}?mode=ro"
-        try:
-            connection = sqlite3.connect(uri, uri=True, timeout=BUSY_TIMEOUT_S)
-            connection.execute("SELECT 1 FROM sqlite_master LIMIT 1")
-            return connection
-        except sqlite3.OperationalError:
-            return sqlite3.connect(uri + "&immutable=1", uri=True)
+        # A database being written has a WAL beside it. Read as immutable it would show none of the
+        # WAL's rows, so a failed open of a live one is tried again, never read as it stands.
+        live = path.with_name(path.name + "-wal").exists()
+        attempts = READONLY_ATTEMPTS if live else 1
+        for attempt in range(attempts):
+            try:
+                connection = sqlite3.connect(uri, uri=True, timeout=BUSY_TIMEOUT_S)
+                connection.execute("SELECT 1 FROM sqlite_master LIMIT 1")
+                return connection
+            except sqlite3.OperationalError:
+                if attempt + 1 < attempts:
+                    time.sleep(READONLY_RETRY_S)
+                elif live:
+                    raise
+        return sqlite3.connect(uri + "&immutable=1", uri=True)
     connection = sqlite3.connect(path, timeout=BUSY_TIMEOUT_S)
     connection.executescript(_SCHEMA)
     connection.execute("INSERT OR IGNORE INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
