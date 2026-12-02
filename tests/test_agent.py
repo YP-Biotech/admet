@@ -1,12 +1,15 @@
 """admet agent: scripts run on the rig over HTTP, the liquid budget kept, videos turned into frame grids."""
 
+import io
 import json
+import sys
 import tempfile
 import time
 import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -52,6 +55,24 @@ class AgentTests(unittest.TestCase):
         status, body = self.call("POST", "/jobs", {"script": script, "name": "t"})
         self.assertEqual(status, 201, body)
         return json.loads(body)["id"]
+
+    def test_the_agent_console_shows_each_job_its_lines_and_how_it_ended(self):
+        console = io.StringIO()
+        with mock.patch.object(sys, "__stdout__", console):
+            self.start()
+            self.wait(self.submit('"""Lag check."""\nprint("step 1")'))
+            self.wait(self.submit("raise ValueError('no flow')"))
+            end = time.monotonic() + 5
+            while "job t failed" not in console.getvalue() and time.monotonic() < end:
+                time.sleep(0.05)
+        text = console.getvalue()
+        self.assertIn("job t (", text)
+        self.assertIn("received: Lag check.", text)
+        self.assertIn("  t | step 1", text)
+        self.assertIn("job t done after", text)
+        self.assertIn("job t failed after", text)
+        self.assertIn("ValueError: no flow", text)
+        self.assertIn("oil 0/", text)
 
     def test_a_script_runs_with_the_service_and_its_output_and_result_come_back(self):
         self.start()
