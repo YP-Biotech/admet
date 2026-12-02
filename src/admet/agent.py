@@ -17,6 +17,7 @@ import contextlib
 import io
 import json
 import logging
+import sys
 import threading
 import time
 import traceback
@@ -99,8 +100,16 @@ class Job:
                 "result": self.result, "output": self.output[-lines:], "files": files, "thumbnails": self.thumbnails}
 
 
+def say(text: str) -> None:
+    """A line on the agent's own console, for whoever stands at the rig."""
+    console = sys.__stdout__
+    if console is not None:
+        console.write(f"[{datetime.now():%H:%M:%S}] {text}\n")
+        console.flush()
+
+
 class _Lines(io.TextIOBase):
-    """A stream that appends whole lines to a job's output."""
+    """A stream that appends whole lines to a job's output, each echoed on the agent's console."""
 
     def __init__(self, job: Job) -> None:
         self.job, self._partial = job, ""
@@ -110,6 +119,8 @@ class _Lines(io.TextIOBase):
         *done, self._partial = self._partial.split("\n")
         self.job.output.extend(done)
         del self.job.output[:-OUTPUT_LINES]
+        for line in done:
+            say(f"  {self.job.name} | {line}")
         return len(text)
 
 
@@ -151,6 +162,7 @@ class Agent:
         job.folder.mkdir(parents=True)
         (job.folder / "script.py").write_text(script, encoding="utf-8")
         self.jobs[job_id] = job
+        say(f"job {job.name} ({job_id}) received: {_headline(script)}")
         with self._wake:
             self._queue.append(job)
             self._wake.notify()
@@ -175,6 +187,7 @@ class Agent:
     def _run(self, job: Job) -> None:
         job.state, job.started_at = "running", datetime.now().isoformat(timespec="seconds")
         started = time.time()
+        say(f"job {job.name} started")
         runs_before = self._run_folders()
 
         def check() -> None:
@@ -205,6 +218,10 @@ class Agent:
                 log.exception("videos of job %s could not be settled", job.id)
             (job.folder / "job.json").write_text(json.dumps(job.summary(lines=OUTPUT_LINES), indent=1, default=str),
                                                  encoding="utf-8")
+            used = ", ".join(f"{name} {spent['used_ul']:g}/{spent['limit_ul']:g} uL"
+                             for name, spent in self.budget.as_dict().items() if name != "tripped")
+            reason = f": {job.error.strip().splitlines()[-1]}" if job.error else ""
+            say(f"job {job.name} {job.state} after {time.time() - started:.1f} s{reason}; liquid used {used}")
 
     def _run_folders(self) -> set[str]:
         runs = Path(self.home.data_dir) / "runs"
@@ -278,6 +295,15 @@ class Agent:
         self._stop.set()
         with self._wake:
             self._wake.notify_all()
+
+
+def _headline(script: str) -> str:
+    """The first line of a script's docstring, else its first line of code."""
+    for line in script.splitlines():
+        line = line.strip().strip('"').strip("'").strip()
+        if line and not line.startswith(("#", "from ", "import ")):
+            return line[:120]
+    return ""
 
 
 def _plain(value: Any) -> Any:
