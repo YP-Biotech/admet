@@ -215,6 +215,7 @@ class CameraAcquisitionThread(Thread):
         self.last_stats_time = 0.0
         self.max_frames: int | None = None
         self.max_time: float | None = None
+        self.stopped_by = ""
         self.preview_enabled = True
         # Live QC, while recording: every burst_interval_s the next burst_frames consecutive frames go to the sink.
         self.qc_sink: Callable[[list[np.ndarray], float, float], Any] | None = None
@@ -282,7 +283,10 @@ class CameraAcquisitionThread(Thread):
         if self._recording_event.is_set() and not self._recording_paused.is_set() and self.writer:
             if self.writer.write(frame):
                 self.frame_count += 1
-                if self._check_limits():
+                limit = self._check_limits()
+                if limit:
+                    log.warning("recording stopped at its %s after %d frames", limit.replace("_", " "), self.frame_count)
+                    self.stopped_by = limit
                     self.stop_recording(notify_complete=True)
 
         if self.preview_enabled and not self._frame_pending.is_set() and self.preview_callback:
@@ -338,6 +342,7 @@ class CameraAcquisitionThread(Thread):
         self.writer = writer
         self.max_frames = max_frames
         self.max_time = max_time
+        self.stopped_by = ""
         self.frame_count = 0
         self.start_time = time.time()
         self._recording_paused.clear()
@@ -358,6 +363,7 @@ class CameraAcquisitionThread(Thread):
 
     def stop_recording(self, *, notify_complete: bool = False) -> int:
         frames = self.frame_count
+        self.stopped_by = self.stopped_by or "stop"
         self._recording_event.clear()
         self._recording_paused.clear()
         if self.writer:
@@ -365,6 +371,7 @@ class CameraAcquisitionThread(Thread):
             record = getattr(self.writer, "record", None)
             if isinstance(record, dict):
                 record.update(self.clock.facts())     # the camera's own time, into the recording's record
+                record["stopped_by"] = self.stopped_by
             self.writer.stop()
             self.writer = None
         self.last_recording_frames = frames
@@ -400,9 +407,9 @@ class CameraAcquisitionThread(Thread):
     def frame_processed(self) -> None:
         self._frame_pending.clear()
 
-    def _check_limits(self) -> bool:
+    def _check_limits(self) -> str:
         if self.max_frames and self.frame_count >= self.max_frames:
-            return True
+            return "frame_limit"
         if self.max_time and time.time() - self.start_time >= self.max_time:
-            return True
-        return False
+            return "time_limit"
+        return ""
