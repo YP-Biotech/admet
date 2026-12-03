@@ -130,7 +130,9 @@ becomes a grid of 64 of its frames (`<video>.grid.png`). While no job runs, the 
 measures each such video in full, every frame, as `admet analyze` does; a job that starts pauses
 it and it goes on after. It leaves `report2.png` (droplets per second, diameter and CV against the
 live QC, a diameter histogram and the steady window's summary with the volume per droplet from the
-water sensors), `tracks.csv` and `analysis.json` in the run's folder and the job's, and the video
+water sensors; and the size sequence: the droplets' size groups S/M/L found from their lengths, the
+order they come in, and the alternation index, the share of droplets in an S-L pair, per second),
+`tracks.csv` and `analysis.json` in the run's folder and the job's, and the video
 is then removed, unless `--keep-videos` (a video whose analysis fails stays). `status` shows the
 queue; `tools/rig.py fetch <job> --wait-analysis` downloads the job's files once it is done. A
 video left unmeasured when the agent stopped is measured after it starts again. The run's record,

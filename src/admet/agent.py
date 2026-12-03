@@ -632,12 +632,13 @@ class Agent:
         self._save(item.job)
         steady = info["steady"]
         say(f"analysis of {item.name} done in {info['analysis_s']:.1f} s: {info['total_droplets']} droplets, "
-            f"{steady['rate_hz'] or 0:g} Hz, {steady['diameter_median_um'] or 0:g} um in the steady window")
+            f"{steady['rate_hz'] or 0:g} Hz, {steady['diameter_median_um'] or 0:g} um in the steady window; "
+            f"{len(info['sequence']['groups'])} size groups, alternation {info['sequence'].get('alternation_index') or 0:g}")
 
     def _write_analysis(self, item: Analysis, result: dict[str, Any], seconds: float) -> dict[str, Any]:
         """report2.png, tracks.csv and analysis.json (the last, as the mark the video is measured) in
         the run's folder, each copied to the job's; the summary."""
-        from admet.core.full_analysis import read_rows, summarise, write_tracks
+        from admet.core.full_analysis import read_rows, sequence_analysis, summarise, write_tracks
         from admet.core.run_report import draw_analysis_report
 
         tracks, fps, frames = list(result.get("tracks") or []), float(result["fps"]), int(result.get("frames") or 0)
@@ -647,13 +648,13 @@ class Agent:
                 "fps": fps, "microns_per_pixel": scale, "scale_source": result.get("scale_source", ""),
                 **{key: result[key] for key in ("wall_px", "channel_width_um") if key in result},
                 "analysis_s": round(seconds, 2), "pipeline_frequency_hz": result.get("frequency_hz"),
-                **summarise(tracks, rows, fps, frames)}
+                **summarise(tracks, rows, fps, frames), "sequence": sequence_analysis(tracks, fps, frames, scale or 1.0)}
         notes = [f"scale {scale:.4g} um/px from {info['scale_source']}",
                  f"{frames} frames at {fps:g} fps, analysed in {seconds:.1f} s"]
         written = [write_tracks(tracks, fps, item.folder / f"{item.stem}tracks.csv"),
                    draw_analysis_report(tracks, rows, fps, item.folder / f"{item.stem}report2.png",
                                         title=f"{item.run}  {item.video.name}  full analysis", frames=frames,
-                                        notes=notes)]
+                                        notes=notes, microns_per_pixel=scale or 1.0)]
         summary = item.folder / f"{item.stem}analysis.json"
         summary.write_text(json.dumps(info, indent=1, default=str), encoding="utf-8")
         if item.job is not None:
@@ -671,7 +672,7 @@ class Agent:
     def _recover_analyses(self) -> None:
         """Queue each recorded video an earlier agent left unmeasured: a run's .avi without its
         analysis.json. The job that recorded it, from the job.json files, gets its outputs; a video
-        no job recorded is measured into its run's folder only, and kept."""
+        no job recorded is measured into its run's folder only; either goes once measured."""
         from admet.core.runs import RUN_ID
 
         runs = Path(self.home.data_dir) / "runs"
@@ -707,7 +708,7 @@ class Agent:
                     job = self.jobs.get(job_id)
                     prefix = "" if job is None or len(job.runs) <= 1 else f"{folder.name}."
                 self._queue_analysis(Analysis(folder.name, folder, video, stem, job, prefix,
-                                              self.keep_videos or job is None))
+                                              self.keep_videos))
                 say(f"analysis of {folder.name}/{video.name} queued: left unmeasured when the agent last stopped")
 
     def watch_budget(self) -> None:
