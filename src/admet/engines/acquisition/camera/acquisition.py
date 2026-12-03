@@ -320,12 +320,11 @@ class CameraAcquisitionThread(Thread):
         if self._burst is None:
             if now - self._last_burst_at < self.burst_interval_s:
                 return
-            self._burst = []
+            self._burst, self._last_burst_at = [], now          # one burst begins every burst_interval_s
         self._burst.append(frame)
         if len(self._burst) < self.burst_frames:
             return
         burst, self._burst = self._burst, None
-        self._last_burst_at = now
         taken = self.clock.time_of(self._last_ticks) if self._last_ticks else None
         try:
             self.qc_sink(burst, self.frame_rate_hint, taken if taken is not None else now)

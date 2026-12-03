@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from admet.core.engine import Param, ParamKind, ParamOption, ParamSchema
-from admet.engines.acquisition.camera.qc import BURST_FRAMES, WINDOW_S
+from admet.engines.acquisition.camera.qc import BURST_FRAMES, BURST_INTERVAL_S, WINDOW_S
 from admet.engines.acquisition.fluidics.config import (
     FLUIDIC_CHANNEL_UNITS,
     FLUIDIC_CHANNELS,
@@ -59,7 +59,11 @@ CAMERA_SETTINGS = ParamSchema(
         Param("camera_live_qc", "Live QC", ParamKind.BOOLEAN, default=True,
               description="Rate, size and CV measured on bursts of frames while recording, on the preview and beside the video"),
         Param("camera_qc_burst_frames", "QC burst frames", ParamKind.INTEGER, default=BURST_FRAMES, minimum=4, maximum=64,
-              description="Consecutive frames in each live-QC burst, one burst a second: more frames, more droplets each"),
+              description="Consecutive frames in each live-QC burst: more frames, more droplets each"),
+        Param("camera_qc_burst_interval_s", "QC burst every", ParamKind.FLOAT, default=BURST_INTERVAL_S, minimum=0.05,
+              maximum=10.0, step=0.05,
+              description="Seconds from one live-QC burst to the next: more bursts a second measure more droplets "
+                          "and follow a change sooner, at more CPU"),
         Param("camera_qc_method", "QC detection", ParamKind.CHOICE, default="outline",
               options=(ParamOption("outline", "Outline"), ParamOption("caps", "Caps (plugs)")),
               description="How live QC finds droplets: outlines, or caps along the channel for plugs"),

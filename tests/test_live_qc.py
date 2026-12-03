@@ -178,7 +178,7 @@ class WorkerTests(unittest.TestCase):
             self.assertTrue(worker.offer([np.zeros((2, 2), np.uint8)], 100.0, at=12.5))
             time.sleep(0.1)                                             # the worker is inside analyse now
             self.assertFalse(worker.offer([np.zeros((2, 2), np.uint8)], 100.0, at=13.5))
-            self.assertEqual(worker.dropped, 1)
+            self.assertEqual((worker.offered, worker.dropped), (2, 1))
             slow.release.set()
             for _ in range(50):
                 if seen:
@@ -186,8 +186,11 @@ class WorkerTests(unittest.TestCase):
                 time.sleep(0.02)
             self.assertEqual(len(seen), 1)
             self.assertEqual((slow.calls, seen[0].at), ([12.5], 12.5))          # the burst's own time, kept
+            self.assertEqual((seen[0].bursts_offered, seen[0].bursts_dropped), (2, 1))   # it says it fell behind
             worker.stop_recording()
             self.assertIsNone(worker.summary)                               # nothing shown between recordings
+            worker.start_recording()
+            self.assertEqual((worker.offered, worker.dropped), (0, 0))      # counted per recording
         finally:
             worker.stop()
 

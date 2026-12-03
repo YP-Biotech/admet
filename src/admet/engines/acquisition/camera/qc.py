@@ -14,7 +14,7 @@ import math
 import threading
 import time
 from collections import deque
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from statistics import mean, median, pstdev
 from typing import Any, Callable
 
@@ -58,6 +58,8 @@ class QCSummary:
     speed_px_frame: float
     spacing_px: float
     state: str                             # STABLE, UNSTABLE or SETTLING
+    bursts_offered: int = 0                # bursts the camera handed over since the recording started
+    bursts_dropped: int = 0                # of those, the ones skipped because the last was still measured
 
 
 def interval(values: list[float]) -> tuple[float, float]:
@@ -215,7 +217,7 @@ class BurstQC:
 # The columns a QC row carries, in the run's timeline CSV after the fluidics columns.
 QC_COLUMNS = ("timestamp", "elapsed_s", "recording_id", "step", "part", "rate_hz", "rate_half", "count", "diameter",
               "diameter_unit", "diameter_half", "cv_percent", "cv_half", "n", "bursts", "speed_px_frame", "spacing_px",
-              "state")
+              "state", "bursts_offered", "bursts_dropped")
 
 
 def _below_normal_priority() -> None:
@@ -250,6 +252,7 @@ class QCWorker:
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._busy = False
+        self.offered = 0
         self.dropped = 0
         self.summary: QCSummary | None = None
         self._thread = threading.Thread(target=self._run, name="LiveQC", daemon=True)
@@ -258,6 +261,7 @@ class QCWorker:
     def offer(self, frames: list[np.ndarray], fps: float, at: float | None = None) -> bool:
         """A burst, and the monotonic time its last frame was taken."""
         with self._lock:
+            self.offered += 1
             if self._pending is not None or self._busy:
                 self.dropped += 1
                 return False
@@ -266,9 +270,10 @@ class QCWorker:
         return True
 
     def start_recording(self) -> None:
-        """A recording starts: the measurements start over."""
+        """A recording starts: the measurements and the burst counts start over."""
         with self._lock:
             self._pending = None
+            self.offered = self.dropped = 0
             self.qc.reset()
             self.summary = None
 
@@ -304,8 +309,10 @@ class QCWorker:
             finally:
                 with self._lock:
                     self._busy = False
+                    offered, dropped = self.offered, self.dropped
             if summary is None:
                 continue
+            summary = replace(summary, bursts_offered=offered, bursts_dropped=dropped)
             self.summary = summary
             if self.on_summary is not None:
                 try:

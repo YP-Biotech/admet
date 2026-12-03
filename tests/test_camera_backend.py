@@ -346,6 +346,28 @@ class StatusReadTests(unittest.TestCase):
         self.assertEqual(controller._qc.qc.detection["method"], "caps")
         controller._stop_qc()
 
+    def test_the_qc_burst_interval_is_set_with_the_cameras_settings_and_reaches_a_running_acquisition(self):
+        from types import SimpleNamespace
+
+        from admet.engines.acquisition.camera.controller import CameraController
+        from admet.engines.acquisition.camera.qc import BURST_INTERVAL_S
+        from admet.engines.acquisition.settings import CAMERA_SETTINGS
+
+        self.assertEqual(CAMERA_SETTINGS.defaults()["camera_qc_burst_interval_s"], BURST_INTERVAL_S)
+        controller = CameraController(CountingCamera())
+        self.assertEqual(controller.qc_burst_interval_s, BURST_INTERVAL_S)
+        controller._acquisition = SimpleNamespace(burst_frames=16, burst_interval_s=BURST_INTERVAL_S, qc_sink=None)
+        controller.set_qc_shape(16, 5.0, burst_interval_s=0.1)       # while live: from the next burst on
+        self.assertEqual(controller._acquisition.burst_interval_s, 0.1)
+        controller.set_qc_shape(16, 5.0)                              # the other settings leave it as it is
+        self.assertEqual(controller.qc_burst_interval_s, 0.1)
+        controller._acquisition = None
+        with patch("admet.engines.acquisition.camera.controller.CameraAcquisitionThread",
+                   lambda *args, **kwargs: SimpleNamespace(start=lambda: None, stop=lambda: None, is_alive=lambda: False)):
+            controller.start_live()                                   # a live view started later takes it
+        self.assertEqual(controller.acquisition.burst_interval_s, 0.1)
+        controller.stop_live()
+
 
 class VideoWorkerTests(unittest.TestCase):
     def test_writes_one_raw_file_and_encodes_it_once_every_frame_is_written(self):
@@ -559,6 +581,20 @@ class CameraAcquisitionThreadTests(unittest.TestCase):
         for value in range(3):
             acquisition.process_frame(np.full((2, 2), value, dtype=np.uint8))
         self.assertEqual(len(bursts), 2)
+
+    def test_a_short_burst_interval_takes_that_many_bursts_a_second(self):
+        acquisition = CameraAcquisitionThread(FakeRecordingCamera(), preview_callback=lambda frame: None)
+        bursts = []
+        acquisition.qc_sink = lambda frames, fps, at: bursts.append(at)
+        acquisition.burst_frames, acquisition.burst_interval_s = 4, 0.1
+        self.assertTrue(acquisition.start_recording(FakeWriter(), max_frames=100_000))
+        frame = np.zeros((2, 2), dtype=np.uint8)
+        end = time.monotonic() + 1.0
+        while time.monotonic() < end:
+            acquisition.process_frame(frame)
+            time.sleep(0.002)
+        acquisition.stop_recording()
+        self.assertIn(len(bursts), range(9, 12))
 
     def test_the_camera_clock_is_measured_from_consecutive_frames_and_counts_the_skipped(self):
         from admet.engines.acquisition.camera.acquisition import CLOCK_SAMPLES, FrameClock

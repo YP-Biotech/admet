@@ -12,7 +12,7 @@ import numpy as np
 
 from .acquisition import CameraAcquisitionThread
 from .camera import Camera
-from .qc import BURST_FRAMES, WINDOW_S, BurstQC, QCSummary, QCWorker, qc_as_dict
+from .qc import BURST_FRAMES, BURST_INTERVAL_S, WINDOW_S, BurstQC, QCSummary, QCWorker, qc_as_dict
 
 
 log = logging.getLogger(__name__)
@@ -42,6 +42,7 @@ class CameraController:
         # Live QC: a worker per live view, measuring bursts the acquisition thread hands over.
         self.qc_enabled = True
         self.qc_burst_frames = BURST_FRAMES
+        self.qc_burst_interval_s = BURST_INTERVAL_S
         self.qc_window_s = WINDOW_S
         self.qc_method = "outline"
         self.microns_per_pixel = 0.0
@@ -149,6 +150,7 @@ class CameraController:
         )
         self._acquisition.frame_rate_hint = self._resulting_fps
         self._acquisition.burst_frames = self.qc_burst_frames
+        self._acquisition.burst_interval_s = self.qc_burst_interval_s
         self._acquisition.on_recording_started = self._recording_started
         self._acquisition.on_recording_stopped = self._recording_stopped
         if self.qc_enabled:
@@ -171,13 +173,17 @@ class CameraController:
         elif not self.qc_enabled:
             self._stop_qc()
 
-    def set_qc_shape(self, burst_frames: int, window_s: float, method: str | None = None) -> None:
-        """Frames in each live-QC burst, the seconds a reading summarises and how droplets are found,
-        from the next burst on."""
+    def set_qc_shape(self, burst_frames: int, window_s: float, method: str | None = None,
+                     burst_interval_s: float | None = None) -> None:
+        """Frames in each live-QC burst, the seconds a reading summarises, how droplets are found and
+        how often a burst is taken, from the next burst on."""
         self.qc_burst_frames, self.qc_window_s = max(2, int(burst_frames)), max(0.5, float(window_s))
         self.qc_method = str(method or self.qc_method)
+        if burst_interval_s is not None:
+            self.qc_burst_interval_s = max(0.05, float(burst_interval_s))
         if self._acquisition is not None:
             self._acquisition.burst_frames = self.qc_burst_frames
+            self._acquisition.burst_interval_s = self.qc_burst_interval_s
         if self._qc is not None:
             self._qc.qc.window_s = self.qc_window_s
             self._qc.qc.detection = {**(self._qc.qc.detection or {}), "method": self.qc_method}
@@ -231,7 +237,8 @@ class CameraController:
         self.qc_enabled = bool(settings.get("camera_live_qc", True))
         self.set_qc_shape(settings.get("camera_qc_burst_frames", self.qc_burst_frames),
                           settings.get("camera_qc_window_s", self.qc_window_s),
-                          settings.get("camera_qc_method", self.qc_method))
+                          settings.get("camera_qc_method", self.qc_method),
+                          settings.get("camera_qc_burst_interval_s", self.qc_burst_interval_s))
         offset_x = _snap_offset(settings["camera_offset_x"])
         offset_y = _snap_offset(settings["camera_offset_y"])
         if offset_x != 0 or offset_y != 0:
