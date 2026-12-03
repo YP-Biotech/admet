@@ -7,8 +7,9 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from admet.core.full_analysis import summarise
-from admet.core.run_report import FULL_COLOUR, HEIGHT, QC_COLOUR, WIDTH, draw_analysis_report, draw_run_report
+from admet.core.full_analysis import sequence_analysis, summarise
+from admet.core.run_report import (ANALYSIS_HEIGHT, FULL_COLOUR, GROUP_COLOURS, HEIGHT, QC_COLOUR, WIDTH,
+                                   draw_analysis_report, draw_run_report)
 
 
 def fluidics(count):
@@ -58,7 +59,7 @@ class AnalysisReportTests(unittest.TestCase):
                  "cv_percent": "3"} for f in range(0, 10000, 500)]
         rows += [{"kind": "fluidics", "frame": str(f), "flow_1_ul_min": "2", "flow_2_ul_min": "2"} for f in range(0, 10000, 100)]
         image = self.draw(rows)
-        self.assertEqual(image.shape, (HEIGHT, WIDTH, 3))
+        self.assertEqual(image.shape, (ANALYSIS_HEIGHT, WIDTH, 3))
         for colour in (FULL_COLOUR, QC_COLOUR):
             drawn = np.all(np.abs(image.astype(int) - colour) < 40, axis=2)
             self.assertGreater(int(drawn.sum()), 100)
@@ -69,9 +70,76 @@ class AnalysisReportTests(unittest.TestCase):
         self.assertEqual(steady["live_qc"]["rate_hz"], 118.0)
 
     def test_a_recording_without_live_qc_or_droplets_still_has_its_report(self):
-        self.assertEqual(self.draw([]).shape, (HEIGHT, WIDTH, 3))
-        self.assertEqual(self.draw([], found=[]).shape, (HEIGHT, WIDTH, 3))
+        self.assertEqual(self.draw([]).shape, (ANALYSIS_HEIGHT, WIDTH, 3))
+        self.assertEqual(self.draw([], found=[]).shape, (ANALYSIS_HEIGHT, WIDTH, 3))
         self.assertFalse(summarise([], [], 1000.0, 10000)["steady"]["found"])
+
+
+LENGTHS = {"S": 58.0, "M": 62.0, "L": 67.0}
+
+
+def sized(sequence, noise=0.6, seed=1):
+    """Tracks at 100 Hz whose lengths follow SEQUENCE (S, M, L), height 47 px throughout."""
+    rng = np.random.default_rng(seed)
+    return [{"droplet_id": i + 1, "first_frame": 10 * i, "last_frame": 10 * i + 5, "height_px": 47.0,
+             "length_px": LENGTHS[name] + rng.normal(0, noise), "speed_mm_s": {"S": 488, "M": 472, "L": 462}[name],
+             "mean_diameter_um": 60.0} for i, name in enumerate(sequence)]
+
+
+def rig_like(count=3000, seed=2):
+    """Runs of M between runs of S-L pairs, as the junction switches between its two breakups."""
+    rng, sequence = np.random.default_rng(seed), []
+    while len(sequence) < count:
+        sequence += ["M"] * int(rng.integers(2, 6)) if rng.random() < 0.5 else ["S", "L"] * int(rng.integers(1, 5))
+    return sequence[:count]
+
+
+def alternation(sequence):
+    marks = np.zeros(len(sequence))
+    for i in range(len(sequence) - 1):
+        if {sequence[i], sequence[i + 1]} == {"S", "L"}:
+            marks[i] = marks[i + 1] = 1
+    return float(marks.mean())
+
+
+class SequenceTests(unittest.TestCase):
+    def test_one_size_is_one_group_and_no_alternation(self):
+        found = sequence_analysis(sized(["M"] * 2000), 1000.0, 20000)
+        self.assertEqual((len(found["groups"]), found["uniform"]), (1, True))
+        self.assertEqual(found["groups"][0]["share"], 1.0)
+        self.assertEqual(found["alternation_index"], 0.0)
+
+    def test_strict_alternation_is_two_groups_each_followed_by_the_other(self):
+        found = sequence_analysis(sized(["S", "L"] * 1000), 1000.0, 20000)
+        self.assertEqual([g["name"] for g in found["groups"]], ["S", "L"])
+        self.assertAlmostEqual(found["groups"][0]["length_px"], 58.0, delta=0.2)
+        self.assertEqual(found["transitions"]["from_to"]["S"]["L"], 1.0)
+        self.assertEqual(found["alternation_index"], 1.0)
+        self.assertEqual({t["sequence"] for t in found["top_sequences"]}, {"SLSL", "LSLS"})
+        self.assertTrue(all(b["index"] == 1.0 for b in found["alternation_per_second"]))
+
+    def test_the_rig_s_mixture_is_three_groups_in_their_order(self):
+        sequence = rig_like()
+        found = sequence_analysis(sized(sequence), 1000.0, 10 * len(sequence), microns_per_pixel=2.0)
+        self.assertEqual([g["name"] for g in found["groups"]], ["S", "M", "L"])
+        self.assertEqual([g["length_px"] for g in found["groups"]], sorted(g["length_px"] for g in found["groups"]))
+        self.assertAlmostEqual(found["alternation_index"], alternation(sequence), delta=0.01)
+        self.assertAlmostEqual(found["transitions"]["from_to"]["S"]["L"], 1.0, delta=0.02)
+        self.assertGreater(found["transitions"]["chi_square"], 100)                    # far from random order
+        self.assertAlmostEqual(found["s_plus_l_over_2m"]["volume"], 1.0, delta=0.03)
+        self.assertGreater(found["groups"][0]["speed_mm_s"], found["groups"][2]["speed_mm_s"])
+        self.assertEqual(len(found["strip"]), 200)
+
+    def test_the_report_shows_the_groups_their_lengths_and_the_strip(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        sequence = rig_like(1500)
+        out = draw_analysis_report(sized(sequence), [], 1000.0, Path(tmp.name) / "report2.png", "x",
+                                   frames=10 * len(sequence))
+        image = cv2.imread(str(out)).astype(int)
+        self.assertEqual(image.shape, (ANALYSIS_HEIGHT, WIDTH, 3))
+        for colour in GROUP_COLOURS.values():
+            self.assertGreater(int(np.all(np.abs(image - colour) < 30, axis=2).sum()), 500)
 
 
 if __name__ == "__main__":

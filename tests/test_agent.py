@@ -460,7 +460,10 @@ class FullAnalysisTests(AgentCase):
         while not (runs / "20261201_130000_b" / "analysis.json").exists() and time.monotonic() < end:
             time.sleep(0.05)
         self.assertTrue((runs / "20261201_130000_b" / "report2.png").is_file())
-        self.assertTrue((runs / "20261201_130000_b" / "b_step01.avi").exists())         # no job's: kept
+        end = time.monotonic() + 5                                                       # no job's: goes too
+        while (runs / "20261201_130000_b" / "b_step01.avi").exists() and time.monotonic() < end:
+            time.sleep(0.05)
+        self.assertFalse((runs / "20261201_130000_b" / "b_step01.avi").exists())
         self.assertFalse((runs / "20261201_140000_c" / "report2.png").exists())
 
     def test_a_failed_analysis_keeps_the_video_and_says_so(self):
