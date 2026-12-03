@@ -1,4 +1,5 @@
-"""A run at a glance as one PNG: pressures, flows and the live QC on one time axis, drawn with OpenCV."""
+"""A run at a glance as one PNG: pressures, flows and the live QC on one time axis, drawn with OpenCV;
+and a recording measured in full set against its live QC (report2.png)."""
 
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ LEFT, RIGHT, TOP, BOTTOM, GAP = 80, 70, 64, 45, 30
 CHANNELS = (("oil", (0, 138, 208)), ("M1", (185, 122, 42)), ("M2", (74, 154, 58)))     # BGR
 QC_COLOUR = (176, 79, 122)
 CV_COLOUR = (140, 140, 140)
+FULL_COLOUR = (160, 90, 20)
 INK, FAINT, GRID_LINE = (40, 40, 40), (110, 110, 110), (232, 232, 232)
 FONT = 0                                                                                 # cv2.FONT_HERSHEY_SIMPLEX
 
@@ -50,6 +52,112 @@ def draw_run_report(rows: Iterable[dict[str, Any]], out_path: str | Path, *, tit
     out = Path(out_path)
     cv2.imwrite(str(out), image)
     return out
+
+
+def draw_analysis_report(tracks: list[dict[str, Any]], rows: Iterable[dict[str, Any]], fps: float,
+                         out_path: str | Path, title: str = "", *, frames: int = 0, notes: Iterable[str] = ()) -> Path:
+    """A recording measured in full against its live QC, over the seconds of video: the rate per
+    second, the diameter and the CV of both, the full analysis' diameters as a histogram of 1 um
+    bins, and the steady window's summary with NOTES under it. TRACKS are the pipeline's, ROWS the
+    run's data.csv rows of this video (their frame puts them on the video's clock); the PNG, its path."""
+    import cv2
+
+    from admet.core.full_analysis import duration_s, per_second, qc_points, summarise
+
+    rows = list(rows)
+    bins = per_second(tracks, fps, frames)
+    qc = qc_points(rows, fps)
+    summary = summarise(tracks, rows, fps, frames)
+    span = max(duration_s(tracks, fps, frames), max((p["t"] for p in qc), default=0.0), 1.0)
+    unit = next((p["unit"] for p in qc), "px")
+
+    image = np.full((HEIGHT, WIDTH, 3), 255, np.uint8)
+    _text(image, title, (LEFT, 30), 0.65, INK, 2)
+    height = 170
+    boxes = [(TOP + i * (height + GAP), height) for i in range(3)]
+    middles = [(b["start"] + b["end"]) / 2 for b in bins]
+
+    def full(key: str) -> dict[str, Any] | None:
+        points = [(t, b[key]) for t, b in zip(middles, bins) if b[key] is not None]
+        return {"t": np.array([p[0] for p in points]), "y": np.array([p[1] for p in points]), "label": "full",
+                "colour": FULL_COLOUR, "half": None} if points else None
+
+    def live(key: str) -> dict[str, Any] | None:
+        points = [(p["t"], p[key]) for p in qc if p[key] is not None and (key != "rate" or p[key] > 0)]
+        return {"t": np.array([p[0] for p in points]), "y": np.array([p[1] for p in points]), "label": "live QC",
+                "colour": QC_COLOUR, "half": None} if points else None
+
+    in_um = unit == "um"
+    _panel(image, boxes[0], span, "(a) droplets per second, Hz", [full("rate"), live("rate")])
+    _panel(image, boxes[1], span, "(b) diameter, um" + ("" if in_um or not qc else f" (live QC in {unit}: not shown)"),
+           [full("diameter"), live("diameter") if in_um else None])
+    _panel(image, boxes[2], span, "(c) CV, %", [full("cv"), live("cv")])
+    _x_axis(image, boxes[-1], span)
+    steady = summary["steady"]
+    if steady["found"]:
+        overlay = image.copy()
+        for top, box_height in boxes:
+            cv2.rectangle(overlay, (_x(steady["start_s"], span), top + 1),
+                          (_x(steady["end_s"], span), top + box_height - 1), (90, 200, 90), -1)
+        cv2.addWeighted(overlay, 0.1, image, 0.9, 0, dst=image)
+    hist_top = boxes[-1][0] + boxes[-1][1] + 75
+    _histogram(image, (LEFT, hist_top, WIDTH // 2 - 30, HEIGHT - BOTTOM),
+               [float(t.get("mean_diameter_um") or 0.0) for t in tracks])
+    _summary_text(image, (WIDTH // 2 + 20, hist_top - 8), summary, list(notes))
+    out = Path(out_path)
+    cv2.imwrite(str(out), image)
+    return out
+
+
+def _histogram(image, box, values: list[float]) -> None:
+    import cv2
+
+    x0, top, x1, y1 = box
+    _text(image, "(d) diameter, full analysis (1 um bins)", (x0, top - 8), 0.5, INK, 1)
+    cv2.rectangle(image, (x0, top), (x1, y1), FAINT, 1)
+    values = [v for v in values if v > 0 and math.isfinite(v)]
+    if not values:
+        _text(image, "no droplets", ((x0 + x1) // 2 - 40, (top + y1) // 2), 0.5, FAINT, 1)
+        return
+    low = math.floor(float(np.percentile(values, 0.5)))
+    high = max(math.ceil(float(np.percentile(values, 99.5))), low + 1)
+    counts, edges = np.histogram(values, bins=np.arange(low, high + 1))
+    peak = max(int(counts.max()), 1)
+    width = (x1 - x0) / len(counts)
+    for i, count in enumerate(counts):
+        if count:
+            left, right = int(round(x0 + i * width)) + 1, int(round(x0 + (i + 1) * width)) - 1
+            cv2.rectangle(image, (left, int(round(y1 - (y1 - top - 4) * count / peak))), (max(left, right), y1 - 1),
+                          FULL_COLOUR, -1)
+    step = max(1, math.ceil(len(counts) / 8))
+    for i in range(0, len(edges), step):
+        _text(image, f"{edges[i]:g}", (int(x0 + i * width) - 6, y1 + 16), 0.4, FAINT, 1)
+    _text(image, f"max {peak}", (x1 - 70, top + 16), 0.4, FAINT, 1)
+
+
+def _summary_text(image, origin, summary: dict[str, Any], notes: list[str]) -> None:
+    steady = summary["steady"]
+    qc = steady["live_qc"]
+
+    def value(number: Any, digits: int = 1) -> str:
+        return "-" if number is None else f"{number:.{digits}f}"
+
+    lines = [(f"steady window {steady['start_s']:g}-{steady['end_s']:g} s (rate within "
+              f"{steady['tolerance_percent']:g}% of its median)") if steady["found"]
+             else "no steady window: the whole recording", ""]
+    lines += [f"full: {steady['droplets']} droplets, {value(steady['rate_hz'])} Hz",
+              f"  diameter {value(steady['diameter_median_um'])} um median, {value(steady['diameter_mean_um'])} um mean",
+              f"  CV {value(steady['cv_percent'], 2)} %",
+              f"live QC: {qc['rows']} rows, {value(qc['rate_hz'])} Hz",
+              f"  diameter {value(qc['diameter'])} {qc['diameter_unit'] or 'px'}, CV {value(qc['cv_percent'], 2)} %",
+              f"water (M1+M2): {value(steady['water_flow_ul_min'], 2)} uL/min",
+              f"volume per droplet: {value(steady['volume_per_droplet_nl'], 4)} nL from the sensors",
+              f"  vs {value(steady['sphere_volume_nl'], 4)} nL, a sphere of the median diameter", ""]
+    lines += [f"whole: {summary['droplets']} droplets in {summary['duration_s']:g} s, {value(summary['rate_hz'])} Hz,"
+              f" CV {value(summary['cv_percent'], 2)} %", *notes]
+    x, y = origin
+    for i, line in enumerate(lines):
+        _text(image, line, (x, y + 18 * i), 0.45, INK, 1)
 
 
 def _number(value: Any) -> float | None:

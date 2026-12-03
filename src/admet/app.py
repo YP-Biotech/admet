@@ -66,7 +66,7 @@ def build_parser() -> argparse.ArgumentParser:
     agent.add_argument("--port", type=int, default=8765)
     agent.add_argument("--home", help="the home the agent runs on (default: ~/.admet)")
     agent.add_argument("--budget", default="", help="µL each channel may deliver, e.g. oil=4000,m1=700,m2=700 (the default)")
-    agent.add_argument("--keep-videos", action="store_true", help="keep each video beside its frame grid")
+    agent.add_argument("--keep-videos", action="store_true", help="keep each video after its frame grid and full analysis")
 
     return parser
 

@@ -24,14 +24,16 @@ from admet.core.home import AdmetHome
 TOKEN = "test-token-123"
 
 
-class AgentTests(unittest.TestCase):
+class AgentCase(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.home = AdmetHome(tmp.name).ensure()
 
-    def start(self, budget=None):
+    def start(self, budget=None, analyse=None):
         agent = Agent(self.home, TOKEN, budget)
+        if analyse is not None:
+            agent.analyse = analyse
         server = serve(agent, "127.0.0.1", 0)
         self.addCleanup(lambda: (agent.stop(), server.shutdown()))
         self.url = f"http://127.0.0.1:{server.server_address[1]}"
@@ -56,11 +58,23 @@ class AgentTests(unittest.TestCase):
             time.sleep(0.1)
         self.fail("the job did not end")
 
+    def analysed(self, job_id, seconds=20):
+        """The job once each video it recorded is measured in full, or its analysis failed."""
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            job = json.loads(self.call("GET", f"/jobs/{job_id}")[1])
+            if job["analysis"] and all(a["state"] in ("done", "failed") for a in job["analysis"].values()):
+                return job
+            time.sleep(0.05)
+        self.fail("the analysis did not end")
+
     def submit(self, script):
         status, body = self.call("POST", "/jobs", {"script": script, "name": "t"})
         self.assertEqual(status, 201, body)
         return json.loads(body)["id"]
 
+
+class AgentTests(AgentCase):
     def test_the_agent_console_shows_each_job_its_lines_and_how_it_ended(self):
         console = io.StringIO()
         with mock.patch.object(sys, "__stdout__", console):
@@ -135,6 +149,8 @@ writer.release()
         self.assertIn("grid.png", job["files"])
         self.assertEqual(self.call("GET", f"/jobs/{job['id']}/files/grid.png")[1],
                          (folder / "grid.png").read_bytes())
+        job = self.analysed(job["id"])
+        self.assertEqual(job["analysis"]["20261201_120000_x"]["state"], "done")
         self.assertFalse((folder / "x_step01.avi").exists())
         self.assertTrue((folder / "run.db").exists())
         grid = cv2.imread(str(folder / "grid.png"), cv2.IMREAD_GRAYSCALE)
@@ -170,6 +186,7 @@ threading.Thread(target=encode).start()
         self.assertEqual((job["thumbnails"], job["warnings"]), (["grid.png"], []))
         self.assertTrue((folder / "grid.png").is_file())
         self.assertEqual(self.call("GET", f"/jobs/{job['id']}/files/grid.png")[1], (folder / "grid.png").read_bytes())
+        self.analysed(job["id"])
         self.assertFalse((folder / "x_step01.avi").exists())
 
     def test_a_video_that_never_becomes_readable_is_kept_and_said(self):
@@ -237,6 +254,10 @@ for run_id in ("20261201_120000_a", "20261201_120100_b"):
         framed = [row for row in rows if row["frame"]]
         self.assertTrue(framed and all(row["video"] == "a_step01.avi" for row in framed))
         self.assertTrue(all(0 <= int(row["frame"]) < 100 for row in framed))
+        job = self.analysed(job["id"])
+        self.assertEqual({entry["state"] for entry in job["analysis"].values()}, {"done"})
+        self.assertTrue({f"{run}.{name}" for run in ("20261201_120000_a", "20261201_120100_b")
+                         for name in ("report2.png", "tracks.csv", "analysis.json")} <= set(job["files"]))
         at = {(row["kind"], row["timestamp"]): row for row in rows}
         self.assertEqual(at["qc", "12:00:05.000"]["frame"], "30")
         self.assertEqual((at["fluidics", "12:00:01.000"]["frame"], at["qc", "12:00:13.000"]["frame"]), ("", ""))
@@ -328,6 +349,151 @@ for run_id in ("20261201_120000_a", "20261201_120100_b"):
             self.assertFalse(quick_edit_off())
         with mock.patch.object(sys, "platform", "win32"):
             self.assertFalse(quick_edit_off())                     # no kernel32 here: nothing, and no error
+
+
+RECORD = """
+import cv2, numpy as np
+folder = service.home.data_dir / "runs" / "20261201_120000_x"
+folder.mkdir(parents=True)
+writer = cv2.VideoWriter(str(folder / "x_step01.avi"), cv2.VideoWriter_fourcc(*"MJPG"), 30, (32, 12), False)
+for i in range(20):
+    writer.write(np.full((12, 32), i, np.uint8))
+writer.release()
+"""
+
+
+def write_video(path, frames=20):
+    import cv2
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"MJPG"), 30, (32, 12), False)
+    for i in range(frames):
+        writer.write(np.full((12, 32), i, np.uint8))
+    writer.release()
+
+
+def fake_analyser(frames=10, delay=0.0, log=None, fail=None):
+    """An analysis of FRAMES frames, DELAY s each, each frame's start and end in LOG; FAIL raised."""
+    def analyse(video, fps, optics, wait, progress):
+        for i in range(frames):
+            wait()
+            start = time.monotonic()
+            time.sleep(delay)
+            if log is not None:
+                log.append((start, time.monotonic()))
+            progress(100 * (i + 1) / frames)
+        if fail:
+            raise RuntimeError(fail)
+        tracks = [{"droplet_id": i + 1, "first_frame": 10 * i, "last_frame": 10 * i + 5, "mean_diameter_um": 40.0 + i % 3,
+                   "length_px": 20.0, "height_px": 18.0, "speed_mm_s": 3.0} for i in range(300)]
+        return {"tracks": tracks, "frames": 3000, "fps": 1000.0, "microns_per_pixel": 2.0, "scale_source": "optics"}
+    return analyse
+
+
+class FullAnalysisTests(AgentCase):
+    def test_a_recorded_video_is_measured_after_the_job_its_files_kept_and_the_video_removed(self):
+        console = io.StringIO()
+        with mock.patch.object(agent_module, "_CONSOLE", Console(console)):
+            self.start(analyse=fake_analyser())
+            job = self.analysed(self.wait(self.submit(RECORD))["id"])
+        folder = Path(self.home.data_dir) / "runs" / "20261201_120000_x"
+        entry = job["analysis"]["20261201_120000_x"]
+        self.assertEqual((entry["state"], entry["progress"], entry["droplets"]), ("done", 100.0, 300))
+        for name in ("report2.png", "tracks.csv", "analysis.json"):
+            self.assertTrue((folder / name).is_file(), name)
+            self.assertIn(name, job["files"])
+            self.assertEqual(self.call("GET", f"/jobs/{job['id']}/files/{name}")[1], (folder / name).read_bytes())
+        self.assertFalse((folder / "x_step01.avi").exists())
+        summary = json.loads((folder / "analysis.json").read_text())
+        self.assertEqual((summary["total_droplets"], summary["microns_per_pixel"], summary["scale_source"]),
+                         (300, 2.0, "optics"))
+        self.assertEqual(summary["steady"]["rate_hz"], 100.0)
+        rows = list(csv.DictReader(io.StringIO((folder / "tracks.csv").read_text())))
+        self.assertEqual((len(rows), rows[1]["t_s"]), (300, "0.0100"))
+        saved = json.loads((Path(self.home.root) / "agent" / "jobs" / job["id"] / "job.json").read_text())
+        self.assertEqual(saved["analysis"]["20261201_120000_x"]["state"], "done")
+        self.assertEqual(json.loads(self.call("GET", "/status")[1])["analysis"],
+                         {"queued": 0, "pending": [], "current": None})
+        end = time.monotonic() + 5
+        while "done in" not in console.getvalue() and time.monotonic() < end:
+            time.sleep(0.05)
+        self.assertIn("analysis of 20261201_120000_x/x_step01.avi started", console.getvalue())
+        self.assertIn("300 droplets", console.getvalue())
+
+    def test_the_analysis_pauses_while_a_job_runs_and_goes_on_after_it(self):
+        frames = []
+        console = io.StringIO()
+        with mock.patch.object(agent_module, "_CONSOLE", Console(console)):
+            agent = self.start(analyse=fake_analyser(frames=60, delay=0.01, log=frames))
+            first = self.wait(self.submit(RECORD))["id"]
+            end = time.monotonic() + 10
+            while len(frames) < 5 and time.monotonic() < end:
+                time.sleep(0.01)
+            second = self.wait(self.submit("import time\nstart = time.monotonic()\ntime.sleep(0.4)\n"
+                                           "RESULT = [start, time.monotonic()]"))
+            job = self.analysed(first)
+        start, stop = second["result"]
+        self.assertEqual(job["analysis"]["20261201_120000_x"]["state"], "done")
+        self.assertEqual(len(frames), 60)
+        self.assertFalse([f for f in frames if f[0] < stop and f[1] > start])           # never a frame while it ran
+        self.assertTrue(any(f[0] > stop for f in frames))                                # and it went on after
+        self.assertIn("paused for job t", console.getvalue())
+        self.assertIn("resumed at", console.getvalue())
+        self.assertIsNone(agent.analysing)
+
+    def test_a_video_left_unmeasured_is_measured_when_the_agent_starts(self):
+        runs = Path(self.home.data_dir) / "runs"
+        write_video(runs / "20261201_120000_a" / "a_step01.avi")
+        write_video(runs / "20261201_130000_b" / "b_step01.avi")                         # no job recorded it
+        write_video(runs / "20261201_140000_c" / "c_step01.avi")
+        (runs / "20261201_140000_c" / "analysis.json").write_text("{}")                  # measured already
+        jobs = Path(self.home.root) / "agent" / "jobs" / "20261201_120000_abcdef"
+        jobs.mkdir(parents=True)
+        (jobs / "job.json").write_text(json.dumps({"id": jobs.name, "name": "old", "state": "done",
+                                                   "runs": ["20261201_120000_a"], "thumbnails": ["grid.png"]}))
+        self.start(analyse=fake_analyser())
+        job = self.analysed(jobs.name)
+        self.assertEqual(job["analysis"]["20261201_120000_a"]["state"], "done")
+        self.assertTrue({"report2.png", "tracks.csv", "analysis.json"} <= set(job["files"]))
+        self.assertFalse((runs / "20261201_120000_a" / "a_step01.avi").exists())
+        end = time.monotonic() + 10
+        while not (runs / "20261201_130000_b" / "analysis.json").exists() and time.monotonic() < end:
+            time.sleep(0.05)
+        self.assertTrue((runs / "20261201_130000_b" / "report2.png").is_file())
+        self.assertTrue((runs / "20261201_130000_b" / "b_step01.avi").exists())         # no job's: kept
+        self.assertFalse((runs / "20261201_140000_c" / "report2.png").exists())
+
+    def test_a_failed_analysis_keeps_the_video_and_says_so(self):
+        self.start(analyse=fake_analyser(fail="no background"))
+        job = self.analysed(self.wait(self.submit(RECORD))["id"])
+        folder = Path(self.home.data_dir) / "runs" / "20261201_120000_x"
+        entry = job["analysis"]["20261201_120000_x"]
+        self.assertEqual((entry["state"], entry["error"]), ("failed", "no background"))
+        self.assertTrue((folder / "x_step01.avi").exists())
+        self.assertFalse((folder / "analysis.json").exists())
+        self.assertTrue(any("full analysis" in w and "no background" in w for w in job["warnings"]))
+
+    def test_the_walls_on_the_background_give_the_scale_when_the_optics_know_the_channel(self):
+        import cv2
+
+        from admet.core.full_analysis import analyse_video
+
+        with tempfile.TemporaryDirectory() as tmp:
+            video = Path(tmp) / "walls.avi"
+            writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"MJPG"), 30, (64, 40), False)
+            frame = np.full((40, 64), 200, np.uint8)
+            frame[[4, 34], :] = 40
+            for _ in range(30):
+                writer.write(frame)
+            writer.release()
+            held = []
+            walls = analyse_video(video, 100.0, {"microns_per_pixel": 1.5, "channel_width_um": 120.0},
+                                  lambda: held.append(1), lambda percent: None)
+            optics = analyse_video(video, 100.0, {"microns_per_pixel": 1.5}, lambda: None, lambda percent: None)
+        self.assertEqual(walls["scale_source"], "walls")
+        self.assertAlmostEqual(walls["microns_per_pixel"], 4.0, delta=0.2)
+        self.assertEqual((optics["scale_source"], optics["microns_per_pixel"], optics["fps"]), ("optics", 1.5, 100.0))
+        self.assertGreaterEqual(len(held), 30)                                           # asked before each frame
 
 
 class BudgetTests(unittest.TestCase):

@@ -10,10 +10,17 @@ with it. Every request carries the agent's token; every job is kept with its scr
 The liquid budget is the agent's, not the script's: it counts what the flow sensors deliver on each
 channel and, once a channel has given its share, zeroes every channel, stops the job and refuses
 any job after it. After each job every video the job recorded, once encoded, becomes a grid of 64
-of its frames and the video is removed (unless the agent keeps videos); a video that gives no grid
-stays, and the job's warnings say so. Everything else the run wrote stays. Each
-run the job recorded leaves, in its folder and copied to the job's, its grid, data.csv (its timeline
-with the video frame of each row) and report.png (pressures, flows and live QC over time).
+of its frames; a video that gives no grid stays, and the job's warnings say so. Everything else the
+run wrote stays. Each run the job recorded leaves, in its folder and copied to the job's, its grid,
+data.csv (its timeline with the video frame of each row) and report.png (pressures, flows and live
+QC over time).
+
+Each video with a grid is then measured in full, every frame, by a thread of its own at a lower
+priority and only while no job runs: a job that starts pauses it within a frame, and it goes on once
+the job has ended. It leaves report2.png (the full analysis against the live QC), tracks.csv and
+analysis.json beside the run's other files, and the video is removed (unless the agent keeps
+videos); a video whose analysis fails stays. A video left unmeasured when the agent stopped is
+measured once it starts again.
 """
 
 from __future__ import annotations
@@ -48,10 +55,16 @@ ENABLE_QUICK_EDIT_MODE = 0x40
 ENABLE_EXTENDED_FLAGS = 0x80
 ENCODE_WAIT_S = 600.0                             # the least time a run's recordings get to finish encoding
 ENCODE_BYTES_PER_S = 10e6                         # a slow encode, for the wait a large recording gets
+ANALYSIS_YIELD_S = 30.0                           # the longest a starting job waits for the analysis to pause
 
 
 class Cancelled(Exception):
     """The job was asked to stop."""
+
+
+class AnalysisStopped(BaseException):
+    """The agent is stopping: the analysis under way is left for its next start (no Exception, so
+    nothing in the pipeline takes it for a failure)."""
 
 
 class Budget:
@@ -122,6 +135,8 @@ class Job:
     warnings: list[str] = field(default_factory=list)
     waiting: str = ""                             # what the job waits for the person at the rig to do
     proceed: threading.Event = field(default_factory=threading.Event)
+    runs: list[str] = field(default_factory=list)                     # the runs it recorded
+    analysis: dict[str, dict[str, Any]] = field(default_factory=dict)  # each video's full analysis, by run
 
     def summary(self, *, lines: int = 200) -> dict[str, Any]:
         files = sorted(p.name for p in self.folder.iterdir() if p.is_file()) if self.folder.is_dir() else []
@@ -129,13 +144,50 @@ class Job:
                 "submitted_at": self.submitted_at,
                 "started_at": self.started_at, "ended_at": self.ended_at, "error": self.error,
                 "result": self.result, "output": self.output[-lines:], "files": files, "thumbnails": self.thumbnails,
-                "warnings": self.warnings}
+                "warnings": self.warnings, "runs": self.runs,
+                "analysis": {key: dict(entry) for key, entry in list(self.analysis.items())}}
+
+    @classmethod
+    def saved(cls, folder: Path) -> Job:
+        """The job kept in FOLDER by an earlier agent, from its job.json."""
+        data = json.loads((folder / "job.json").read_text(encoding="utf-8"))
+        script = folder / "script.py"
+        return cls(str(data.get("id") or folder.name), str(data.get("name") or folder.name),
+                   script.read_text(encoding="utf-8") if script.is_file() else "", folder,
+                   state=str(data.get("state") or "done"), output=list(data.get("output") or []),
+                   result=data.get("result"), error=str(data.get("error") or ""),
+                   submitted_at=str(data.get("submitted_at") or ""), started_at=str(data.get("started_at") or ""),
+                   ended_at=str(data.get("ended_at") or ""), thumbnails=list(data.get("thumbnails") or []),
+                   warnings=list(data.get("warnings") or []), runs=list(data.get("runs") or []),
+                   analysis=dict(data.get("analysis") or {}))
+
+    def save(self) -> None:
+        (self.folder / "job.json").write_text(json.dumps(self.summary(lines=OUTPUT_LINES), indent=1, default=str),
+                                              encoding="utf-8")
 
     def warn(self, text: str) -> None:
         """A warning kept with the job, in its output and on the agent's console."""
         self.warnings.append(text)
         self.output.append(f"warning: {text}")
         say(f"  {self.name} | warning: {text}")
+
+
+@dataclass
+class Analysis:
+    """A recorded video waiting for, or under, its full analysis."""
+    run: str
+    folder: Path                                   # the run's
+    video: Path
+    stem: str                                      # before each output's name in the run's folder
+    job: Job | None                                # the job that recorded it, when known
+    prefix: str = ""                               # before each output's name in the job's folder
+    keep_video: bool = False
+    entry: dict[str, Any] = field(default_factory=dict)
+    paused_s: float = 0.0
+
+    @property
+    def name(self) -> str:
+        return f"{self.run}/{self.video.name}"
 
 
 class Console:
@@ -262,6 +314,15 @@ class Agent:
         self._wake = threading.Condition()
         self._stop = threading.Event()
         self.current: Job | None = None
+        from admet.core.full_analysis import analyse_video
+
+        self.analyse = analyse_video                  # (video, fps, optics, wait, progress) -> its tracks and scale
+        self._analyses: list[Analysis] = []
+        self._gate = threading.Condition()            # a job running and the analysis under way, kept apart
+        self._job_active = False
+        self._working = False                         # the analysis thread is measuring, not held
+        self.analysing: Analysis | None = None
+        self._recover_analyses()
 
     # -- jobs ------------------------------------------------------------------------------------
     def submit(self, script: str, name: str = "") -> Job:
@@ -370,8 +431,7 @@ class Agent:
                 log.exception("videos of job %s could not be settled", job.id)
                 job.warn(f"the recorded runs could not be settled: {exc}")
             job.state = state
-            (job.folder / "job.json").write_text(json.dumps(job.summary(lines=OUTPUT_LINES), indent=1, default=str),
-                                                 encoding="utf-8")
+            job.save()
             used = ", ".join(f"{name} {spent['used_ul']:g}/{spent['limit_ul']:g} uL"
                              for name, spent in self.budget.as_dict().items() if name != "tripped")
             reason = f": {job.error.strip().splitlines()[-1]}" if job.error else ""
@@ -398,13 +458,14 @@ class Agent:
                    if folder.is_dir() and RUN_ID.fullmatch(folder.name)
                    and not (folder.name in before and folder.stat().st_mtime < started)]
         made = []
+        job.runs = [folder.name for folder in folders]
         for folder in folders:
             prefix = "" if len(folders) == 1 else f"{folder.name}."
             unfinished = self._wait_for_encodes(folder)
             for name, why in unfinished.items():
                 job.warn(f"no frame grid for {folder.name}/{name}: {why}; what it recorded is kept")
             videos = [video for video in sorted(folder.glob("*.avi")) if video.stat().st_mtime >= started]
-            spans, grids = [], []
+            spans, grids, measured = [], [], []
             for video in videos:
                 spans.append(_video_span(video, read_recording_tag(video)))
                 if video.name in unfinished:
@@ -414,8 +475,7 @@ class Agent:
                 except Exception as exc:
                     job.warn(f"no frame grid for {folder.name}/{video.name}, the video is kept: {exc}")
                     continue
-                if not self.keep_videos:
-                    video.unlink(missing_ok=True)
+                measured.append(video)
             reviews = []
             try:
                 timeline = self._timeline_of(folder)
@@ -428,6 +488,9 @@ class Agent:
             for path in grids + reviews:
                 shutil.copyfile(path, job.folder / f"{prefix}{path.name}")
             made += [f"{prefix}{grid.name}" for grid in grids]
+            for video in measured:
+                self._queue_analysis(Analysis(folder.name, folder, video, "" if len(videos) == 1 else f"{video.stem}.",
+                                              job, prefix, self.keep_videos))
         return made
 
     def _wait_for_encodes(self, folder: Path) -> dict[str, str]:
@@ -462,8 +525,190 @@ class Agent:
             if job.state == "cancelled":
                 continue
             self.current = job
-            self._run(job)
-            self.current = None
+            with self._gate:
+                self._job_active = True
+                if not self._gate.wait_for(lambda: not self._working, timeout=ANALYSIS_YIELD_S):
+                    log.warning("the analysis did not pause within %g s; job %s starts anyway", ANALYSIS_YIELD_S, job.id)
+            try:
+                self._run(job)
+            finally:
+                self.current = None
+                with self._gate:
+                    self._job_active = False
+                    self._gate.notify_all()
+
+    # -- full analysis -----------------------------------------------------------------------------
+    def _queue_analysis(self, item: Analysis) -> None:
+        item.entry = {"run": item.run, "video": item.video.name, "state": "pending", "progress": 0.0, "paused": False,
+                      "droplets": None, "seconds": None, "error": ""}     # every key now: read while it changes
+        if item.job is not None:
+            item.job.analysis[item.run if not item.stem else f"{item.run}/{item.video.name}"] = item.entry
+        with self._gate:
+            self._analyses.append(item)
+            self._gate.notify_all()
+
+    def analyser(self) -> None:
+        """Measure each queued video in full, one at a time, while no job runs or waits."""
+        from admet.engines.acquisition.camera.qc import _below_normal_priority
+
+        _below_normal_priority()                    # the camera, the writer and the fluidics come first
+        while not self._stop.is_set():
+            with self._gate:
+                while not self._stop.is_set() and (not self._analyses or self._job_active or self._queue):
+                    self._gate.wait(0.5)
+                if self._stop.is_set():
+                    return
+                item = self._analyses.pop(0)
+                self.analysing, self._working = item, True
+            try:
+                self._analyse(item)
+            except Exception:
+                log.exception("the analysis of %s failed", item.name)
+            finally:
+                with self._gate:
+                    self.analysing, self._working = None, False
+                    self._gate.notify_all()
+
+    def _hold(self) -> None:
+        """Called by the analysis before each frame: wait here while a job runs; stop when the agent does."""
+        if not self._job_active and not self._stop.is_set():
+            return
+        with self._gate:
+            if self._stop.is_set():
+                raise AnalysisStopped()
+            if not self._job_active:
+                return
+            item, paused = self.analysing, time.monotonic()
+            self._working = False
+            self._gate.notify_all()
+            if item is not None:
+                item.entry["paused"] = True
+                say(f"analysis of {item.name} paused for job {self.current.name if self.current else ''}".rstrip())
+            while self._job_active and not self._stop.is_set():
+                self._gate.wait(0.5)
+            if self._stop.is_set():
+                raise AnalysisStopped()
+            self._working = True
+            if item is not None:
+                item.paused_s += time.monotonic() - paused
+                item.entry["paused"] = False
+                say(f"analysis of {item.name} resumed at {item.entry.get('progress', 0):g}%")
+
+    def _analyse(self, item: Analysis) -> None:
+        from admet.engines.acquisition.camera.tags import read_recording_tag
+
+        entry = item.entry
+        tag = read_recording_tag(item.video) or {}
+        fps = float(tag.get("acquisition_fps") or 0.0)
+        optics = dict(self.service.rig().get("optics") or {})
+        entry.update(state="running", progress=0.0, paused=False)
+        self._save(item.job)
+        size = item.video.stat().st_size / 1e6 if item.video.is_file() else 0.0
+        say(f"analysis of {item.name} started ({size:.0f} MB)")
+        started = time.monotonic()
+        try:
+            result = self.analyse(item.video, fps, optics, self._hold,
+                                  lambda percent: entry.__setitem__("progress", round(float(percent), 1)))
+            self._hold()
+            info = self._write_analysis(item, result, time.monotonic() - started - item.paused_s)
+        except AnalysisStopped:
+            entry.update(state="pending", progress=0.0, paused=False)
+            self._save(item.job)
+            return
+        except Exception as exc:
+            log.exception("the analysis of %s failed", item.name)
+            entry.update(state="failed", error=str(exc), paused=False)
+            text = f"the full analysis of {item.name} failed, the video is kept: {exc}"
+            if item.job is not None:
+                item.job.warn(text)
+            else:
+                say(f"warning: {text}")
+            self._save(item.job)
+            return
+        if not item.keep_video:
+            item.video.unlink(missing_ok=True)
+        entry.update(state="done", progress=100.0, paused=False, droplets=info["total_droplets"],
+                     seconds=info["analysis_s"])
+        self._save(item.job)
+        steady = info["steady"]
+        say(f"analysis of {item.name} done in {info['analysis_s']:.1f} s: {info['total_droplets']} droplets, "
+            f"{steady['rate_hz'] or 0:g} Hz, {steady['diameter_median_um'] or 0:g} um in the steady window")
+
+    def _write_analysis(self, item: Analysis, result: dict[str, Any], seconds: float) -> dict[str, Any]:
+        """report2.png, tracks.csv and analysis.json (the last, as the mark the video is measured) in
+        the run's folder, each copied to the job's; the summary."""
+        from admet.core.full_analysis import read_rows, summarise, write_tracks
+        from admet.core.run_report import draw_analysis_report
+
+        tracks, fps, frames = list(result.get("tracks") or []), float(result["fps"]), int(result.get("frames") or 0)
+        rows = [row for row in read_rows(item.folder / "data.csv") if row.get("video") == item.video.name]
+        scale = float(result.get("microns_per_pixel") or 0.0)
+        info = {"run": item.run, "video": item.video.name, "total_droplets": len(tracks), "frames": frames,
+                "fps": fps, "microns_per_pixel": scale, "scale_source": result.get("scale_source", ""),
+                **{key: result[key] for key in ("wall_px", "channel_width_um") if key in result},
+                "analysis_s": round(seconds, 2), "pipeline_frequency_hz": result.get("frequency_hz"),
+                **summarise(tracks, rows, fps, frames)}
+        notes = [f"scale {scale:.4g} um/px from {info['scale_source']}",
+                 f"{frames} frames at {fps:g} fps, analysed in {seconds:.1f} s"]
+        written = [write_tracks(tracks, fps, item.folder / f"{item.stem}tracks.csv"),
+                   draw_analysis_report(tracks, rows, fps, item.folder / f"{item.stem}report2.png",
+                                        title=f"{item.run}  {item.video.name}  full analysis", frames=frames,
+                                        notes=notes)]
+        summary = item.folder / f"{item.stem}analysis.json"
+        summary.write_text(json.dumps(info, indent=1, default=str), encoding="utf-8")
+        if item.job is not None:
+            for path in written + [summary]:
+                shutil.copyfile(path, item.job.folder / f"{item.prefix}{path.name}")
+        return info
+
+    def _save(self, job: Job | None) -> None:
+        if job is not None and job.folder.is_dir():
+            try:
+                job.save()
+            except OSError:
+                log.warning("job.json of %s could not be written", job.id, exc_info=True)
+
+    def _recover_analyses(self) -> None:
+        """Queue each recorded video an earlier agent left unmeasured: a run's .avi without its
+        analysis.json. The job that recorded it, from the job.json files, gets its outputs; a video
+        no job recorded is measured into its run's folder only, and kept."""
+        from admet.core.runs import RUN_ID
+
+        runs = Path(self.home.data_dir) / "runs"
+        if not runs.is_dir():
+            return
+        owners: dict[str, Path] = {}
+        for path in sorted(self.jobs_dir.glob("*/job.json")):
+            try:
+                saved = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            named = [str(t).split(".", 1)[0] for t in saved.get("thumbnails") or []]
+            for run in list(saved.get("runs") or []) + [r for r in named if RUN_ID.fullmatch(r)]:
+                owners[run] = path.parent
+        for folder in sorted(runs.iterdir()):
+            if not folder.is_dir() or not RUN_ID.fullmatch(folder.name):
+                continue
+            videos = [v for v in sorted(folder.glob("*.avi")) if not v.name.endswith(".part.avi")]
+            encoding = set(_encodes(folder))
+            several = len(videos) > 1 or any(folder.glob("*.analysis.json"))     # a sibling measured and gone
+            for video in videos:
+                stem = f"{video.stem}." if several else ""
+                if video.name in encoding or (folder / f"{stem}analysis.json").exists():
+                    continue
+                job, prefix = None, ""
+                if folder.name in owners:
+                    job_id = owners[folder.name].name
+                    if job_id not in self.jobs:
+                        try:
+                            self.jobs[job_id] = Job.saved(owners[folder.name])
+                        except (OSError, ValueError):
+                            log.warning("job %s could not be read back", job_id, exc_info=True)
+                    job = self.jobs.get(job_id)
+                    prefix = "" if job is None or len(job.runs) <= 1 else f"{folder.name}."
+                self._queue_analysis(Analysis(folder.name, folder, video, stem, job, prefix,
+                                              self.keep_videos or job is None))
+                say(f"analysis of {folder.name}/{video.name} queued: left unmeasured when the agent last stopped")
 
     def watch_budget(self) -> None:
         """Read the sensors' volumes a few times a second; a channel over its share stops everything."""
@@ -492,12 +737,25 @@ class Agent:
         return {"budget": self.budget.as_dict() | {"paused": self.budget.on_hold},
                 "current": current.id if current else None, "waiting": current.waiting if current else "",
                 "queued": [j.id for j in self._queue], "state": _plain(state),
+                "analysis": self.analysis_status(),
                 "jobs": [{"id": j.id, "name": j.name, "state": j.state} for j in list(self.jobs.values())[-20:]]}
+
+    def analysis_status(self) -> dict[str, Any]:
+        """How many videos wait for their full analysis, and the one under way."""
+        with self._gate:
+            queued, item = list(self._analyses), self.analysing
+        current = None
+        if item is not None:
+            current = {"job": item.job.id if item.job else None, "run": item.run, "video": item.video.name,
+                       "progress": item.entry.get("progress", 0.0), "paused": bool(item.entry.get("paused"))}
+        return {"queued": len(queued), "pending": [i.name for i in queued], "current": current}
 
     def stop(self) -> None:
         self._stop.set()
         with self._wake:
             self._wake.notify_all()
+        with self._gate:
+            self._gate.notify_all()
 
 
 def _encodes(folder: Path) -> dict[str, dict[str, Any]]:
@@ -678,10 +936,10 @@ def handler_for(agent: Agent) -> type[BaseHTTPRequestHandler]:
 
 
 def serve(agent: Agent, host: str = "0.0.0.0", port: int = 8765) -> ThreadingHTTPServer:
-    """The agent's server, its worker and its budget watch started; the server, for shutting down."""
+    """The agent's server, its worker, its budget watch and its analysis started; the server, for shutting down."""
     server = ThreadingHTTPServer((host, port), handler_for(agent))
     for target, name in ((agent.worker, "AgentWorker"), (agent.watch_budget, "AgentBudget"),
-                         (server.serve_forever, "AgentHTTP")):
+                         (agent.analyser, "AgentAnalysis"), (server.serve_forever, "AgentHTTP")):
         threading.Thread(target=target, name=name, daemon=True).start()
     return server
 
