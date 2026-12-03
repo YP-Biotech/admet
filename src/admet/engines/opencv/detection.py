@@ -6,7 +6,8 @@ The background is the bright side of each pixel over the video, each frame is ma
 it in brightness before differencing, a closed rim is filled, and a rim left open where
 the light passed through is completed by its convex hull when that hull is the size and
 shape of a droplet. An opening the size of a satellite droplet then keeps satellites, wall
-lines and specks off the main droplets.
+lines and specks off the main droplets. A kept droplet's size is then read to a fraction of a pixel
+where the darker image crosses the threshold, between pixels, not from its outline's whole pixels.
 
 When the background shows the channel's two walls, only the rows between them are looked at:
 a droplet that fills the channel touches the wall lines, and joined to them its outline would
@@ -45,6 +46,9 @@ DEFAULTS: dict[str, Any] = {
 METHODS = ("outline", "caps")
 
 WALL_LINE_PX = 1             # rows either side of a wall's centre that are the wall line itself
+SUBPIXEL_SCALE = 2           # lines across a droplet per pixel row, when its size is measured
+SUBPIXEL_MARGIN = 3          # px around the outline's box that its size is measured in
+SPAN_PX = 4                  # px of rows either side a length or height is averaged over
 
 
 def percentile_background(frames: list[np.ndarray], percentile: float = 85) -> np.ndarray:
@@ -135,6 +139,8 @@ def detect(frame: np.ndarray, background: np.ndarray, config: dict[str, Any] | N
             props["contour_points"] = contour.reshape(-1, 2).astype(np.int16)
             droplets.append(props)
             contours.append(contour)
+    for props, size in zip(droplets, subpixel_sizes(contours, darker, threshold)):
+        props.update(size)
     for contour in cv2.findContours(crumbs, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
         area = cv2.contourArea(contour)
         x, y, w, h = cv2.boundingRect(contour)
@@ -211,6 +217,74 @@ def properties(contour) -> dict[str, Any]:
         "solidity": area / hull if hull else 0.0,
         "equivalent_diameter": float(np.sqrt(4 * area / np.pi)),
     }
+
+
+def subpixel_sizes(contours: list, darker: np.ndarray, threshold: float,
+                   scale: int = SUBPIXEL_SCALE) -> list[dict[str, float]]:
+    """Each kept droplet's area, diameter, length and height to a fraction of a pixel.
+
+    The outline's pixels are whole, so its area moves in steps of a pixel row along each edge. Here every
+    line along and across a droplet, upsampled SCALE times between pixel rows, runs between its outermost
+    crossings of the frame's threshold, interpolated between pixels, so a rim's inside counts as the filled
+    mask's did. Lines keep to the outline grown by two pixels, as the mask's opening kept neighbours off,
+    and reach at least the outline shrunk by one, where a rim is open. The area is the lines' sum, the mean
+    of along and across; length and height are the longest line, averaged over SPAN_PX either side.
+    All droplets of a frame are measured in one pass, their patches stacked.
+    """
+    if not len(contours):
+        return []
+    boxes = [cv2.boundingRect(contour) for contour in contours]
+    side = max(max(w, h) for _, _, w, h in boxes) + 2 * SUBPIXEL_MARGIN
+    count = len(contours)
+    patches = np.zeros((count, side, side), np.float32)
+    bodies = np.zeros((count * side, side), np.uint8)
+    for i, (contour, (x, y, w, h)) in enumerate(zip(contours, boxes)):
+        x0, y0 = max(x - SUBPIXEL_MARGIN, 0), max(y - SUBPIXEL_MARGIN, 0)
+        x1, y1 = min(x0 + side, darker.shape[1]), min(y0 + side, darker.shape[0])
+        patches[i, :y1 - y0, :x1 - x0] = darker[y0:y1, x0:x1]
+        cv2.drawContours(bodies, [contour], -1, 255, -1, offset=(-x0, i * side - y0))
+    # Each patch's rows, then its columns, one under the other: every measurement below is along a row.
+    near, inner = (_rows_and_columns(m.reshape(count, side, side)) > 0
+                   for m in (cv2.dilate(bodies, _ellipse(5)), cv2.erode(bodies, np.ones((3, 3), np.uint8))))
+    rows = _rows_and_columns(patches) * near
+    values = cv2.resize(rows, (side, len(rows) * scale), interpolation=cv2.INTER_LINEAR)
+    above = values > threshold
+    first, last = _ends(above)
+    flat, offsets = values.ravel(), np.arange(len(values)) * side
+    crossed, has_inner = above.ravel()[offsets + first], inner.any(axis=1).repeat(scale)
+    start, end = (edge.repeat(scale) for edge in _ends(inner))
+    start = np.minimum(np.where(has_inner, start - 0.5, np.inf),
+                       np.where(crossed, first - _beyond(flat, offsets, first, -1, side, threshold), np.inf))
+    end = np.maximum(np.where(has_inner, end + 0.5, -np.inf),
+                     np.where(crossed, last + _beyond(flat, offsets, last, 1, side, threshold), -np.inf))
+    lines = np.where(crossed | has_inner, end - start, 0.0).reshape(count, 2, -1)
+    areas = lines.sum(axis=(1, 2)) / (2 * scale)
+    window = min(2 * SPAN_PX * scale + 1, lines.shape[2])
+    sums = np.cumsum(lines, axis=2)
+    sums[:, :, window:] -= sums[:, :, :-window].copy()
+    longest = sums[:, :, window - 1:].max(axis=2) / window
+    return [{"area": float(area), "equivalent_diameter": float(np.sqrt(4 * area / np.pi)),
+             "length_subpx": float(length), "height_subpx": float(height)}
+            for area, (length, height) in zip(areas, longest)]
+
+
+def _rows_and_columns(patches: np.ndarray) -> np.ndarray:
+    """Each patch's rows followed by its columns, as rows of one image."""
+    return np.concatenate([patches, patches.transpose(0, 2, 1)], axis=1).reshape(-1, patches.shape[2])
+
+
+def _ends(on: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Each row's first and last set column."""
+    return on.argmax(axis=1), on.shape[1] - 1 - on[:, ::-1].argmax(axis=1)
+
+
+def _beyond(flat: np.ndarray, offsets: np.ndarray, edge: np.ndarray, step: int, width: int,
+            threshold: float) -> np.ndarray:
+    """How far past each row's edge column, toward its neighbour, the values fall to the threshold."""
+    inside = flat[offsets + edge]
+    outside = flat[offsets + np.minimum(np.maximum(edge + step, 0), width - 1)]
+    drop = inside - outside
+    return (inside - threshold) / np.where(drop > 0, drop, np.inf) * (outside <= threshold)
 
 
 def _ellipse(size: int) -> np.ndarray:

@@ -113,7 +113,7 @@ class OpenCVEngineTests(unittest.TestCase):
             detections = [row["values"] for row in rows if row["kind"] == "detection"]
             self.assertTrue(detections)
             self.assertTrue(all(d["contour_path"] and d["droplet_id"] == 1 for d in detections))   # one droplet, one id
-            self.assertAlmostEqual(detections[0]["equivalent_diameter"], 18, delta=2)
+            self.assertAlmostEqual(detections[0]["equivalent_diameter"], 20, delta=2)
             context = next(row["values"] for row in rows if row["kind"] == "run_context")
             self.assertIn("generation", context)
             self.assertEqual(result.metadata["total_droplets"], 1)
@@ -179,7 +179,7 @@ class DetectionTests(unittest.TestCase):
         self.assertLessEqual(residual.max(), 5)
         found = detect(frame, background, {"satellite": 5, "min_area": 50})
         self.assertEqual(len(found["properties"]), 1)
-        self.assertAlmostEqual(found["properties"][0]["equivalent_diameter"], 20, delta=1.5)
+        self.assertAlmostEqual(found["properties"][0]["equivalent_diameter"], 21, delta=2)
         self.assertEqual(found["properties"][0]["solidity"] > 0.9, True)
 
     def test_the_detection_method_is_chosen_in_the_settings_and_reaches_the_pipeline(self):
@@ -215,7 +215,7 @@ class DetectionTests(unittest.TestCase):
         self.assertEqual(found["completed"], 1)
         self.assertEqual(len(found["properties"]), 1)
         droplet = found["properties"][0]
-        self.assertAlmostEqual(droplet["equivalent_diameter"], 46, delta=3)
+        self.assertAlmostEqual(droplet["equivalent_diameter"], 48, delta=3)
         self.assertGreater(droplet["solidity"], 0.95)
         self.assertAlmostEqual(droplet["centroid_x"], 160, delta=3)   # the hull leans a little to the closed side
 
@@ -287,7 +287,7 @@ class DetectionTests(unittest.TestCase):
 
         self.assertLess(found["threshold"], 4)
         self.assertEqual(len(found["properties"]), 1)
-        self.assertAlmostEqual(found["properties"][0]["equivalent_diameter"], 46, delta=3)
+        self.assertAlmostEqual(found["properties"][0]["equivalent_diameter"], 48, delta=3)
         self.assertEqual(detect(frame, background, {"satellite": 9, "min_area": 600, "min_threshold": 6})
                          ["properties"], [])
 
@@ -305,6 +305,76 @@ class DetectionTests(unittest.TestCase):
         self.assertEqual(len(found["satellites"]), 1)
         self.assertEqual([r["why"] for r in found["rejected"]], ["outside window"])
         self.assertEqual(found["window"], (30, 200))
+
+
+def drawn_droplets(droplets, *, rim=True, size=(80, 320), seed=0):
+    """Background and frame of droplets (x, y, radius) drawn to a fraction of a pixel: each pixel darkened by
+    the share of it a droplet covers, then blurred as the optics blur, with a level of noise. cv2.circle, even
+    with shift and LINE_AA, covers a disk in uneven steps of a pixel row, so it cannot show a size's fraction."""
+    rng = np.random.default_rng(seed)
+    rows, columns = np.mgrid[0:size[0], 0:size[1]].astype(np.float32)
+    frame = np.full(size, 170, np.float32)
+    for x, y, radius in droplets:
+        distance = np.hypot(columns - x, rows - y)
+        disk, inside_rim = (np.clip(r + 0.5 - distance, 0, 1) for r in (radius, radius - 3))
+        frame -= 30 * disk + 50 * (disk - inside_rim) if rim else 50 * disk
+    frame = cv2.GaussianBlur(frame, (0, 0), 1.0) + rng.normal(0, 1.0, size)
+    return np.full(size, 170, np.uint8), np.clip(frame, 0, 255).astype(np.uint8)
+
+
+@unittest.skipIf(cv2 is None, "OpenCV is not installed")
+class SubpixelSizeTests(unittest.TestCase):
+    def test_a_droplet_grown_a_tenth_of_a_pixel_at_a_time_measures_every_step(self):
+        """The outline's area moves in whole pixel rows and its box in whole pixels; the size does not."""
+        from admet.engines.opencv.detection import detect
+
+        radii = np.round(np.arange(20.0, 26.01, 0.1), 1)
+        for rim in (True, False):
+            sizes, outlines, lengths, boxes = [], [], [], []
+            for seed, radius in enumerate(radii):
+                background, frame = drawn_droplets([(160.0, 40.0, radius)], rim=rim, seed=seed)
+                found = detect(frame, background)
+                self.assertEqual(len(found["properties"]), 1)
+                droplet = found["properties"][0]
+                sizes.append(droplet["equivalent_diameter"])
+                outlines.append(np.sqrt(4 * cv2.contourArea(found["contours"][0]) / np.pi))
+                lengths.append(droplet["length_subpx"])
+                boxes.append(droplet["bbox_width"])
+            error, outline_error = np.array(sizes) - 2 * radii, np.array(outlines) - 2 * radii
+            offset = float(np.mean(error))
+
+            self.assertTrue(np.all(np.diff(sizes) > 0), "a larger droplet always measures larger")
+            # The threshold line sits outside the drawn edge, in its blur: +4.5 px across a disk, +5 a rim.
+            self.assertAlmostEqual(offset, 5.0 if rim else 4.5, delta=0.3)
+            self.assertLess(np.abs(error - offset).max(), 0.15)
+            self.assertGreater(np.abs(outline_error - outline_error.mean()).max(), 0.2)
+            self.assertLess(np.std(error), np.std(outline_error) / 1.5)
+            self.assertEqual(len(np.unique(np.round(lengths, 6))), len(radii))
+            self.assertLess(len(set(boxes)), 15)                     # whole pixels: ~12 lengths for 61 sizes
+            length_error = np.array(lengths) - 2 * radii
+            self.assertLess(np.abs(length_error - length_error.mean()).max(), 0.5)
+
+    def test_a_spread_of_sizes_is_measured_as_one_smooth_peak(self):
+        """500 droplets of 55 ± 1 px: the measured spread is the true one, with no comb at whole pixels."""
+        from admet.engines.opencv.detection import detect
+
+        rng = np.random.default_rng(7)
+        true = rng.normal(55.0, 1.0, 500)
+        measured = []
+        for start in range(0, len(true), 4):
+            droplets = [(50 + 75 * i + rng.uniform(0, 1), 40 + rng.uniform(-0.5, 0.5), d / 2)
+                        for i, d in enumerate(true[start:start + 4])]
+            background, frame = drawn_droplets(droplets, size=(80, 320), seed=start)
+            found = sorted(detect(frame, background)["properties"], key=lambda p: p["centroid_x"])
+            self.assertEqual(len(found), len(droplets))
+            measured += [p["equivalent_diameter"] for p in found]
+        error = np.array(measured) - true
+
+        self.assertLess(np.std(error), 0.05)
+        self.assertAlmostEqual(np.std(measured) / np.std(true), 1.0, delta=0.2)
+        bins = np.arange(50.0, 60.01, 0.25)                       # quarter pixels: a comb at whole pixels would show
+        seen = np.histogram(np.array(measured) - np.median(error), bins)[0]
+        self.assertLess(np.abs(seen - np.histogram(true, bins)[0]).sum(), 0.1 * len(true))
 
 
 @unittest.skipIf(cv2 is None, "OpenCV is not installed")

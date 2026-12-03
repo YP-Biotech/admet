@@ -352,8 +352,8 @@ class DropletPipeline:
                 "mean_area_px": float(np.median(areas)), "mean_area_um2": float(np.median(areas) * scale * scale),
                 "mean_perimeter_um": float(np.median([p["perimeter"] for p in props]) * scale),
                 "mean_diameter_um": float(np.median([p["equivalent_diameter"] for p in props]) * scale),
-                "length_px": float(np.median([p["bbox_width"] for p in props])),
-                "height_px": float(np.median([p["bbox_height"] for p in props])),
+                "length_px": float(np.median([p.get("length_subpx", p["bbox_width"]) for p in props])),
+                "height_px": float(np.median([p.get("height_subpx", p["bbox_height"]) for p in props])),
                 "speed_um_s": speed_um_s, "speed_mm_s": speed_um_s / 1000.0,
                 "orientation_deg": float(np.degrees(np.arctan2(dy, dx))),
             })
@@ -387,8 +387,8 @@ class DropletPipeline:
                     continue
                 centroids.append((prop.get("centroid_x", 0.0), prop.get("centroid_y", 0.0)))
                 entry = per_droplet.setdefault(int(did), {"w": [], "h": []})
-                entry["w"].append(prop.get("bbox_width", 0.0))
-                entry["h"].append(prop.get("bbox_height", 0.0))
+                entry["w"].append(prop.get("length_subpx", prop.get("bbox_width", 0.0)))
+                entry["h"].append(prop.get("height_subpx", prop.get("bbox_height", 0.0)))
         if len(centroids) < 2 or not per_droplet:
             return {}, {}
         pts = np.asarray(centroids, dtype=np.float64)
