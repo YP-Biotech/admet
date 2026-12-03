@@ -157,6 +157,10 @@ def run_agent(args: argparse.Namespace) -> int:
     if quick_edit_off():
         print("QuickEdit is off in this console: a click in it no longer pauses the agent")
     server = serve(agent, args.host, args.port)
+    if sys.stdin is not None and sys.stdin.isatty():
+        import threading
+
+        threading.Thread(target=agent.read_console, args=(sys.stdin.readline,), name="AgentStdin", daemon=True).start()
     limits = ", ".join(f"{name} {value:g} µL" for name, value in agent.budget.limits.items())
     print(f"admet agent on {args.host}:{args.port}; liquid budget {limits}; Ctrl+C stops it")
     try:

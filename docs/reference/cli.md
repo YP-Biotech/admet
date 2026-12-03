@@ -93,6 +93,35 @@ uv run python tools/rig.py status                    # what runs, the liquid lef
 uv run python tools/rig.py estop                     # zero every channel, stop the job
 ```
 
+The rig's usual jobs are built in: a job script sees them as `rig`, so a job is one line
+(`RESULT = rig.stepped(steps=[(790, 410, 520), (790, 360, 470)], hold_s=10)`), and `tools/rig.py`
+has a command for each:
+
+```bash
+uv run python tools/rig.py stepped --pressures "790,410,520;790,360,470" --hold 10
+uv run python tools/rig.py stepped --flows "300,40,40;300,60,60" --hold 30 --method outline
+uv run python tools/rig.py wash                      # --ipa 300,80,80 --ipa-s 60 --dry 2000,2000,2000 --dry-s 120
+uv run python tools/rig.py setup --minutes 3 --method caps
+uv run python tools/rig.py continue <job>            # the person at the rig has done what the job waits for
+```
+
+- **stepped** connects the camera (the rig's saved settings at 320×80, live QC by `caps` or
+  `outline`) and the fluidics on the rig's calibration, records one video from a second before the
+  first step to a few seconds after rest, holds each step's three pressures (mbar) or flows
+  (µL/min) for `--hold` s, and prints each step's mean pressures and flows over its last 5 s. It
+  always ends at rest, 37/25/40 mbar oil/M1/M2, even when cancelled or failing.
+- **wash** pauses the liquid budget, runs IPA (every channel on the IPA table) at 300/80/80 µL/min
+  for 60 s, zeroes the flows and waits for the person at the rig to put each channel on an empty
+  tube, dries at 2000 mbar for 120 s, then sets every channel to 0 and releases the fluidics.
+- **setup** puts the chip at rest, says whether the pressures hold there, and opens a live window
+  on the rig's screen for `--minutes`: the frame, the walls, what the QC method finds, droplets per
+  frame and a rough rate. Esc or closing the window ends it; the last frame and 64 consecutive
+  frames (`setup_burst.npy`) come back with the job.
+
+A job waits for the person at the rig with `wait_for_user(message)`: the message shows on the
+agent's console and as `waiting` in `status`, and the job goes on when Enter is pressed in the
+agent's console or `tools/rig.py continue <job>` is sent; cancelling the job ends the wait.
+
 The **liquid budget** is the agent's own: it counts what each flow sensor delivers and, once a
 channel has given its share, zeroes every channel, stops the job and refuses any job after it
 until the agent is restarted with a new `--budget`. After each job every video the job recorded
