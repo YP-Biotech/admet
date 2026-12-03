@@ -108,6 +108,9 @@ while True:
         self.assertIn("m1", job["error"])
         self.assertEqual(agent.budget.tripped, ["m1"])
         self.assertEqual(self.call("POST", "/jobs", {"script": "pass"})[0], 409)          # refused from now on
+        end = time.monotonic() + 10                   # the stop lands on the protocol's own thread
+        while agent.service.state()["running"] and time.monotonic() < end:
+            time.sleep(0.05)
         self.assertFalse(agent.service.state()["running"])
         agent.service.do("disconnect_fluidics")
 
