@@ -7,8 +7,9 @@ with it. Every request carries the agent's token; every job is kept with its scr
 
 The liquid budget is the agent's, not the script's: it counts what the flow sensors deliver on each
 channel and, once a channel has given its share, zeroes every channel, stops the job and refuses
-any job after it. After each job every video the job recorded becomes a grid of 64 of its frames
-and the video is removed (unless the agent keeps videos); everything else the run wrote stays. Each
+any job after it. After each job every video the job recorded, once encoded, becomes a grid of 64
+of its frames and the video is removed (unless the agent keeps videos); a video that gives no grid
+stays, and the job's warnings say so. Everything else the run wrote stays. Each
 run the job recorded leaves, in its folder and copied to the job's, its grid, data.csv (its timeline
 with the video frame of each row) and report.png (pressures, flows and live QC over time).
 """
@@ -43,6 +44,8 @@ CONSOLE_LINES = 1000                              # lines waiting for the consol
 STD_INPUT_HANDLE = -10
 ENABLE_QUICK_EDIT_MODE = 0x40
 ENABLE_EXTENDED_FLAGS = 0x80
+ENCODE_WAIT_S = 600.0                             # the least time a run's recordings get to finish encoding
+ENCODE_BYTES_PER_S = 10e6                         # a slow encode, for the wait a large recording gets
 
 
 class Cancelled(Exception):
@@ -101,12 +104,20 @@ class Job:
     ended_at: str = ""
     cancel: threading.Event = field(default_factory=threading.Event)
     thumbnails: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
 
     def summary(self, *, lines: int = 200) -> dict[str, Any]:
         files = sorted(p.name for p in self.folder.iterdir() if p.is_file()) if self.folder.is_dir() else []
         return {"id": self.id, "name": self.name, "state": self.state, "submitted_at": self.submitted_at,
                 "started_at": self.started_at, "ended_at": self.ended_at, "error": self.error,
-                "result": self.result, "output": self.output[-lines:], "files": files, "thumbnails": self.thumbnails}
+                "result": self.result, "output": self.output[-lines:], "files": files, "thumbnails": self.thumbnails,
+                "warnings": self.warnings}
+
+    def warn(self, text: str) -> None:
+        """A warning kept with the job, in its output and on the agent's console."""
+        self.warnings.append(text)
+        self.output.append(f"warning: {text}")
+        say(f"  {self.name} | warning: {text}")
 
 
 class Console:
@@ -223,6 +234,7 @@ class Agent:
         if not token or len(token) < 8:
             raise ValueError("the agent needs a token of 8 characters at least")
         self.home, self.token, self.keep_videos = home, token, keep_videos
+        self.encode_wait = ENCODE_WAIT_S
         self.service = Admet(home=home.root)
         self.budget = Budget(budget or DEFAULT_BUDGET)
         self.jobs: dict[str, Job] = {}
@@ -281,22 +293,25 @@ class Agent:
                      "budget": self.budget, "RESULT": None}
         handler = _LogLines(job)
         logging.getLogger("admet").addHandler(handler)
+        state = "failed"                                   # the job ends once its recordings are settled
         try:
             with contextlib.redirect_stdout(_Lines(job)):
                 exec(compile(job.script, f"{job.name}.py", "exec"), namespace)
-            job.result, job.state = _plain(namespace.get("RESULT")), "done"
+            job.result, state = _plain(namespace.get("RESULT")), "done"
         except Cancelled as exc:
-            job.state, job.error = "cancelled", str(exc)
+            state, job.error = "cancelled", str(exc)
         except BaseException as exc:                       # a script's SystemExit too: the agent stays up
-            job.state, job.error = "failed", "".join(traceback.format_exception(exc))[-4000:]
+            job.error = "".join(traceback.format_exception(exc))[-4000:]
             job.output.append(job.error)
         finally:
             logging.getLogger("admet").removeHandler(handler)
             job.ended_at = datetime.now().isoformat(timespec="seconds")
             try:
                 job.thumbnails = self._settle_videos(job, runs_before, started)
-            except Exception:
+            except Exception as exc:
                 log.exception("videos of job %s could not be settled", job.id)
+                job.warn(f"the recorded runs could not be settled: {exc}")
+            job.state = state
             (job.folder / "job.json").write_text(json.dumps(job.summary(lines=OUTPUT_LINES), indent=1, default=str),
                                                  encoding="utf-8")
             used = ", ".join(f"{name} {spent['used_ul']:g}/{spent['limit_ul']:g} uL"
@@ -327,14 +342,19 @@ class Agent:
         made = []
         for folder in folders:
             prefix = "" if len(folders) == 1 else f"{folder.name}."
+            unfinished = self._wait_for_encodes(folder)
+            for name, why in unfinished.items():
+                job.warn(f"no frame grid for {folder.name}/{name}: {why}; what it recorded is kept")
             videos = [video for video in sorted(folder.glob("*.avi")) if video.stat().st_mtime >= started]
             spans, grids = [], []
             for video in videos:
                 spans.append(_video_span(video, read_recording_tag(video)))
+                if video.name in unfinished:
+                    continue
                 try:
                     grids.append(frame_grid(video, folder / "grid.png" if len(videos) == 1 else None))
                 except Exception as exc:
-                    log.warning("no frame grid for %s: %s", video.name, exc)
+                    job.warn(f"no frame grid for {folder.name}/{video.name}, the video is kept: {exc}")
                     continue
                 if not self.keep_videos:
                     video.unlink(missing_ok=True)
@@ -351,6 +371,22 @@ class Agent:
                 shutil.copyfile(path, job.folder / f"{prefix}{path.name}")
             made += [f"{prefix}{grid.name}" for grid in grids]
         return made
+
+    def _wait_for_encodes(self, folder: Path) -> dict[str, str]:
+        """Wait while a recording in FOLDER is still being written or encoded (its .video.json goes once
+        its video is whole), as long as its size needs and encode_wait at least; the videos not whole
+        by then, with why."""
+        needed = sum(_raw_bytes(info) for info in _encodes(folder).values()) / ENCODE_BYTES_PER_S
+        deadline = time.monotonic() + max(self.encode_wait, needed)
+        while True:
+            infos = _encodes(folder)
+            waiting = {name for name, info in infos.items() if info.get("status") not in ("failed", "done")}
+            if not waiting or time.monotonic() >= deadline:
+                break
+            time.sleep(0.1)
+        return {name: f"still {info.get('status') or 'encoding'} after the wait" if name in waiting
+                else f"its encode failed: {info.get('reason') or 'no reason given'}"
+                for name, info in infos.items()}
 
     def _timeline_of(self, folder: Path) -> Any:
         """Where a run's timeline is: its run.db once sealed, else its place in control.db."""
@@ -402,6 +438,25 @@ class Agent:
         self._stop.set()
         with self._wake:
             self._wake.notify_all()
+
+
+def _encodes(folder: Path) -> dict[str, dict[str, Any]]:
+    """The records of FOLDER's recordings not yet whole videos (their .video.json), by their video's name."""
+    infos = {}
+    for path in sorted(folder.glob("*.video.json")):
+        try:
+            info = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            info = {}
+        infos[str(info.get("video") or path.name.removesuffix(".video.json") + ".avi")] = info
+    return infos
+
+
+def _raw_bytes(info: dict[str, Any]) -> int:
+    try:
+        return int(info.get("frames_captured") or 0) * int(info.get("width") or 0) * int(info.get("height") or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def _video_span(video: Path, tag: dict[str, Any] | None) -> tuple[str, datetime, float, int] | None:

@@ -141,6 +141,65 @@ writer.release()
         self.assertGreater(int(np.mean(grid[-12:, -32:])), int(np.mean(grid[:12, 32:64])))     # later frames brighter
         self.assertEqual(agent.jobs[job["id"]].state, "done")
 
+    def test_a_video_encoded_after_the_job_ended_still_becomes_its_grid_and_goes(self):
+        agent = self.start()
+        agent.encode_wait = 5.0
+        script = """
+import json, threading, time, cv2, numpy as np
+folder = service.home.data_dir / "runs" / "20261201_120000_x"
+folder.mkdir(parents=True)
+info = folder / "x_step01.video.json"
+info.write_text(json.dumps({"video": "x_step01.avi", "status": "recorded", "frames_captured": 50,
+                            "width": 32, "height": 12}))
+
+def encode():
+    time.sleep(0.5)
+    part = folder / "x_step01.part.avi"
+    writer = cv2.VideoWriter(str(part), cv2.VideoWriter_fourcc(*"MJPG"), 30, (32, 12), False)
+    for i in range(50):
+        writer.write(np.full((12, 32), i, np.uint8))
+    writer.release()
+    part.replace(folder / "x_step01.avi")
+    info.unlink()
+
+threading.Thread(target=encode).start()
+"""
+        job = self.wait(self.submit(script))
+        folder = Path(self.home.data_dir) / "runs" / "20261201_120000_x"
+        self.assertEqual((job["thumbnails"], job["warnings"]), (["grid.png"], []))
+        self.assertTrue((folder / "grid.png").is_file())
+        self.assertEqual(self.call("GET", f"/jobs/{job['id']}/files/grid.png")[1], (folder / "grid.png").read_bytes())
+        self.assertFalse((folder / "x_step01.avi").exists())
+
+    def test_a_video_that_never_becomes_readable_is_kept_and_said(self):
+        console = io.StringIO()
+        with mock.patch.object(agent_module, "_CONSOLE", Console(console)):
+            agent = self.start()
+            agent.encode_wait = 0.3
+            script = """
+import json
+folder = service.home.data_dir / "runs" / "20261201_120000_x"
+folder.mkdir(parents=True)
+(folder / "a_step01.avi").write_bytes(b"not a video")
+(folder / "b_step02.avi").write_bytes(b"half a video")
+(folder / "b_step02.video.json").write_text(json.dumps({"video": "b_step02.avi", "status": "encoding"}))
+"""
+            job = self.wait(self.submit(script))
+            end = time.monotonic() + 5
+            while "b_step02.avi" not in console.getvalue() and time.monotonic() < end:
+                time.sleep(0.05)
+        folder = Path(self.home.data_dir) / "runs" / "20261201_120000_x"
+        self.assertEqual(job["thumbnails"], [])
+        self.assertTrue((folder / "a_step01.avi").exists() and (folder / "b_step02.avi").exists())
+        self.assertEqual(len(job["warnings"]), 2)
+        self.assertIn("a_step01.avi", job["warnings"][1])
+        self.assertIn("still encoding", job["warnings"][0])
+        self.assertTrue(all(f"warning: {text}" in job["output"] for text in job["warnings"]))
+        saved = json.loads((Path(self.home.root) / "agent" / "jobs" / job["id"] / "job.json").read_text())
+        self.assertEqual(saved["warnings"], job["warnings"])
+        self.assertIn("a_step01.avi", console.getvalue())
+        self.assertIn("b_step02.avi", console.getvalue())
+
     @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg is not installed")
     def test_each_recorded_run_leaves_its_grid_and_its_data_with_video_frames_in_the_job(self):
         self.start()
