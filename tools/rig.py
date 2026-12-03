@@ -6,6 +6,7 @@
     uv run python tools/rig.py stepped --flows "300,40,40" --hold 30 --method outline
     uv run python tools/rig.py wash                      # IPA, wait for empty tubes, dry, off
     uv run python tools/rig.py setup --minutes 3         # rest, live window on the rig's screen
+    uv run python tools/rig.py fetch JOB_ID --wait-analysis   # report2.png, tracks.csv, ... once measured in full
     uv run python tools/rig.py continue JOB_ID           # the person at the rig has done what it waits for
     uv run python tools/rig.py status
     uv run python tools/rig.py cancel JOB_ID
@@ -83,17 +84,53 @@ def run(script: str, name: str, out: Path) -> int:
         if state["state"] in ("done", "failed", "cancelled"):
             break
         time.sleep(1)
-    folder = out / job
-    folder.mkdir(parents=True, exist_ok=True)
-    for name in state["files"]:
-        (folder / name).write_bytes(call("GET", f"/jobs/{job}/files/{name}", raw=True))
-    for grid in state["thumbnails"]:
-        (folder / Path(grid).name).write_bytes(call("GET", f"/data/{grid}", raw=True))
-    (folder / "job.json").write_text(json.dumps(state, indent=1), encoding="utf-8")
+    folder = download(state, out)
     print(f"{state['state']}: result {json.dumps(state['result'])}; files in {folder}")
     if state["error"]:
         print(state["error"], file=sys.stderr)
+    unmeasured = unfinished(state)
+    if unmeasured:
+        print(f"full analysis pending for {', '.join(unmeasured)} (it runs while the rig is idle); "
+              f"later: tools/rig.py fetch {job} --wait-analysis")
     return 0 if state["state"] == "done" else 1
+
+
+def unfinished(state: dict) -> list[str]:
+    """The job's videos whose full analysis is still to come."""
+    return [name for name, entry in (state.get("analysis") or {}).items() if entry["state"] in ("pending", "running")]
+
+
+def download(state: dict, out: Path) -> Path:
+    """The job's files and its job.json in OUT/<job>; the folder."""
+    folder = out / state["id"]
+    folder.mkdir(parents=True, exist_ok=True)
+    for name in state["files"]:
+        (folder / name).write_bytes(call("GET", f"/jobs/{state['id']}/files/{name}", raw=True))
+    (folder / "job.json").write_text(json.dumps(state, indent=1), encoding="utf-8")
+    return folder
+
+
+def fetch(job: str, out: Path, wait_analysis: bool) -> int:
+    """Download a job's files; with WAIT_ANALYSIS, once the full analysis of its videos is over."""
+    shown = ""
+    while True:
+        state = call("GET", f"/jobs/{job}")
+        waiting = unfinished(state) if wait_analysis else []
+        if not waiting:
+            break
+        entries = state["analysis"]
+        line = "; ".join(f"{name} {entries[name]['state']} {entries[name]['progress']:g}%"
+                         + (" (paused: a job runs)" if entries[name].get("paused") else "") for name in waiting)
+        if line != shown:
+            print(f"analysis: {line}", flush=True)
+            shown = line
+        time.sleep(5)
+    folder = download(state, out)
+    for name, entry in (state.get("analysis") or {}).items():
+        done = f", {entry['droplets']} droplets in {entry['seconds']:g} s" if entry["state"] == "done" else ""
+        print(f"analysis of {name}: {entry['state']}{done}" + (f": {entry['error']}" if entry.get("error") else ""))
+    print(f"{len(state['files'])} files in {folder}")
+    return 0
 
 
 def parser() -> argparse.ArgumentParser:
@@ -120,6 +157,10 @@ def parser() -> argparse.ArgumentParser:
     for command in (r, s, w, u):
         command.add_argument("--name", default="")
         command.add_argument("--out", type=Path, default=Path("rig_jobs"))
+    f = sub.add_parser("fetch", help="download a job's files (report2.png, tracks.csv, analysis.json, ...)")
+    f.add_argument("job")
+    f.add_argument("--out", type=Path, default=Path("rig_jobs"))
+    f.add_argument("--wait-analysis", action="store_true", help="first wait until the full analysis of its videos is over")
     n = sub.add_parser("continue", help="the person at the rig has done what the job waits for")
     n.add_argument("job")
     sub.add_parser("status")
@@ -142,6 +183,8 @@ def main() -> int:
         except ValueError as exc:
             sys.exit(str(exc))
         return run(script, args.name or args.command, args.out)
+    if args.command == "fetch":
+        return fetch(args.job, args.out, args.wait_analysis)
     if args.command == "continue":
         print(json.dumps(call("POST", f"/jobs/{args.job}/continue", {}), indent=1))
     elif args.command == "status":

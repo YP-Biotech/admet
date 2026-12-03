@@ -89,7 +89,8 @@ the job under `agent/jobs/`. `tools/rig.py` sends one and follows it:
 ```bash
 export ADMET_RIG_URL=http://<rig ip>:8765 ADMET_RIG_TOKEN=<secret>
 uv run python tools/rig.py run tools/newtest.py      # output as it comes, files into rig_jobs/<id>/
-uv run python tools/rig.py status                    # what runs, the liquid left
+uv run python tools/rig.py fetch <job> --wait-analysis   # its files once its videos are measured in full
+uv run python tools/rig.py status                    # what runs, the liquid left, the analysis queue
 uv run python tools/rig.py estop                     # zero every channel, stop the job
 ```
 
@@ -125,8 +126,15 @@ agent's console or `tools/rig.py continue <job>` is sent; cancelling the job end
 The **liquid budget** is the agent's own: it counts what each flow sensor delivers and, once a
 channel has given its share, zeroes every channel, stops the job and refuses any job after it
 until the agent is restarted with a new `--budget`. After each job every video the job recorded
-becomes a grid of 64 of its frames (`<video>.grid.png`) and the video is removed, unless
-`--keep-videos`; the run's record, timeline and the rest stay. A script runs as Python on the
+becomes a grid of 64 of its frames (`<video>.grid.png`). While no job runs, the agent then
+measures each such video in full, every frame, as `admet analyze` does; a job that starts pauses
+it and it goes on after. It leaves `report2.png` (droplets per second, diameter and CV against the
+live QC, a diameter histogram and the steady window's summary with the volume per droplet from the
+water sensors), `tracks.csv` and `analysis.json` in the run's folder and the job's, and the video
+is then removed, unless `--keep-videos` (a video whose analysis fails stays). `status` shows the
+queue; `tools/rig.py fetch <job> --wait-analysis` downloads the job's files once it is done. A
+video left unmeasured when the agent stopped is measured after it starts again. The run's record,
+timeline and the rest stay. A script runs as Python on the
 rig's computer: keep the token private and stop the agent when it is not in use.
 
 ## admet install-sdk
