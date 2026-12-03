@@ -19,6 +19,7 @@ from typing import Any, Callable, Sequence
 import numpy as np
 
 from admet.core import rundb
+from admet.core.droplets import CHANNEL_WIDTH_UM, flow_volume_nl, plug_volume_nl
 from admet.core.droplets import dispersed_flow_ul_min, expected_rate_hz  # noqa: F401  (analyze's names for them)
 from admet.engines.acquisition.fluidics.config import FLUIDIC_CHANNEL_LABELS
 from admet.engines.opencv.blur import blur_px
@@ -66,7 +67,10 @@ class FileResult:
     """One file's stored analysis: the numbers the Results stage shows and plots.
 
     Distributions hold one value per droplet (the median over the frames it was seen
-    in), so a droplet seen for forty frames counts once, like one seen for four.
+    in), so a droplet seen for forty frames counts once, like one seen for four. A video's
+    droplet size is L/w, its length along the channel over the channel's width: droplets
+    fill the channel's width and only lengthen. The diameters are the projected ones, the
+    circle of the droplet's area; an image folder's are its droplets' own.
     """
 
     run: str                         # the run folder's name the file came from, empty for a loose file
@@ -88,17 +92,23 @@ class FileResult:
     expected_hz: float = 0.0                               # from the dispersed flow and the droplet size
     dispersed_ul_min: float = 0.0
     arrivals_s: tuple[float, ...] = ()                     # each droplet's first sighting, s from the first frame
-    diameters: tuple[float, ...] = ()                      # µm
+    diameters: tuple[float, ...] = ()                      # µm, projected
+    channel_width_um: float = 0.0                          # the w of L/w
+    lengths: tuple[float, ...] = ()                        # µm along the channel, a video's droplets
+    widths: tuple[float, ...] = ()                         # µm across it
+    volumes_nl: tuple[float, ...] = ()                     # the plug of each droplet's length and width
     areas: tuple[float, ...] = ()                          # µm²
     periods_s: tuple[float, ...] = ()                      # between one droplet's arrival and the next
     speeds_mm_s: tuple[float, ...] = ()
     detections: tuple[tuple[float, float, float, float], ...] = ()   # frame, x px, y px, area µm²
     timed_diameters: tuple[tuple[float, float], ...] = ()            # s from the first frame, µm, per tracked droplet
+    timed_lengths: tuple[tuple[float, float], ...] = ()              # s from the first frame, L µm, per tracked droplet
     spans: tuple[tuple[float, float, float], ...] = ()               # droplet id, first frame, last frame
     inclusion_counts: tuple[int, ...] = ()
-    # One per droplet kept: droplet id, frame (the first it was seen in, or its image), diameter µm,
-    # area µm², centroid x and y µm, inclusions (None where the engine has none or they are not shown).
-    droplet_rows: tuple[tuple[int, int | None, float | None, float | None, float | None, float | None, int | None], ...] = ()
+    # One per droplet kept: droplet id, frame (the first it was seen in, or its image), projected diameter µm,
+    # area µm², centroid x and y µm, inclusions (None where the engine has none or they are not shown),
+    # then a video droplet's length and width µm, L/w and plug volume nL (None for an image's).
+    droplet_rows: tuple[tuple, ...] = ()
 
     @property
     def protocol(self) -> str:
@@ -124,6 +134,51 @@ class FileResult:
     @property
     def cv_percent(self) -> float:
         return self.std_diameter / self.mean_diameter * 100.0 if self.mean_diameter else 0.0
+
+    @property
+    def l_over_w(self) -> tuple[float, ...]:
+        return tuple(length / self.channel_width_um for length in self.lengths) if self.channel_width_um else ()
+
+    @property
+    def mean_l_over_w(self) -> float:
+        return mean(self.l_over_w) if self.l_over_w else 0.0
+
+    @property
+    def std_l_over_w(self) -> float:
+        return pstdev(self.l_over_w) if len(self.l_over_w) > 1 else 0.0
+
+    @property
+    def mean_length(self) -> float:
+        return mean(self.lengths) if self.lengths else 0.0
+
+    @property
+    def std_length(self) -> float:
+        return pstdev(self.lengths) if len(self.lengths) > 1 else 0.0
+
+    @property
+    def cv_length_percent(self) -> float:
+        return self.std_length / self.mean_length * 100.0 if self.mean_length else 0.0
+
+    @property
+    def mean_width(self) -> float:
+        return mean(self.widths) if self.widths else 0.0
+
+    @property
+    def size_cv_percent(self) -> float | None:
+        """The spread of the droplets' size: of L for a video, of the diameter for an image folder; None without sizes."""
+        if self.engine == "cellpose":
+            return self.cv_percent if self.diameters else None
+        return self.cv_length_percent if self.lengths else None
+
+    @property
+    def volume_nl(self) -> float:
+        """The median droplet's volume as a plug of its length and width, nL."""
+        return median(self.volumes_nl) if self.volumes_nl else 0.0
+
+    @property
+    def flow_volume_nl(self) -> float:
+        """The volume per droplet the flow says, the dispersed flow over the rate, nL; 0 without the flows."""
+        return flow_volume_nl(self.dispersed_ul_min, self.rate_hz)
 
     @property
     def mean_area(self) -> float:
@@ -267,7 +322,13 @@ def file_results(stored: StoredResult, rows, corrections: dict[tuple[str, str], 
             if kind == "droplet":
                 acc["loose_rows"].append((frame, diameter, area, cx, cy, corrected_inclusions(values, fix)))
             continue
-        entry = acc["per_droplet"].setdefault(int(droplet_id), {"d": [], "a": [], "f": [], "x": [], "cx": [], "cy": []})
+        entry = acc["per_droplet"].setdefault(int(droplet_id), {"d": [], "a": [], "f": [], "x": [], "cx": [], "cy": [],
+                                                                "l": [], "w": []})
+        length, height = _num(values.get("length_subpx")), _num(values.get("height_subpx"))
+        if kind == "detection" and length and height:
+            # Along the flow (x) the streak is taken off, as it is off the area; across, the droplet is as seen.
+            entry["l"].append(max(length - acc["blur_px"], 0.0))
+            entry["w"].append(height)
         if diameter:
             entry["d"].append(diameter)
         if area:
@@ -366,11 +427,18 @@ def _finish(stored: StoredResult, key: tuple[str, str], acc: dict[str, Any]) -> 
     slide = _num(acc["read"].get("slide_height_um")) or 0.0
     if engine == "cellpose" and slide > 0:          # imaged in a slide lower than the droplets: unsquashed
         diameters = [unsquashed_diameter(d, slide) for d in diameters]
-    droplet_rows = _droplet_rows(acc, engine, to_um, scale, slide)
+    channel = (_num(acc["read"].get("channel_width_um")) or _num(analysis.get("channel_width_um"))
+               or CHANNEL_WIDTH_UM) if engine != "cellpose" else 0.0
+    sized = [e for e in acc["per_droplet"].values() if e["l"]]
+    lengths = [median(e["l"]) * scale for e in sized]
+    widths = [median(e["w"]) * scale for e in sized]
+    volumes = [plug_volume_nl(length, width, channel) for length, width in zip(lengths, widths)]
+    droplet_rows = _droplet_rows(acc, engine, to_um, scale, slide, channel)
     spans: list[tuple[float, float, float]] = []
     arrivals: list[float] = []
     speeds: list[float] = []
     timed: list[tuple[float, float]] = []                 # (first frame, diameter) per tracked droplet
+    timed_lengths: list[tuple[float, float]] = []         # (first frame, length) per tracked droplet
     for droplet_id, entry in sorted(acc["per_droplet"].items()):
         if not entry["f"]:
             continue
@@ -380,6 +448,8 @@ def _finish(stored: StoredResult, key: tuple[str, str], acc: dict[str, Any]) -> 
         arrivals.append(first)
         if entry["d"]:
             timed.append((first, median(entry["d"]) * to_um))
+        if entry["l"]:
+            timed_lengths.append((first, median(entry["l"]) * scale))
         if last > first and fps and scale:
             travel = abs(entry["x"][order[-1]] - entry["x"][order[0]])
             speeds.append(travel / (last - first) * scale * fps / 1000.0)
@@ -417,11 +487,15 @@ def _finish(stored: StoredResult, key: tuple[str, str], acc: dict[str, Any]) -> 
     speed_px = _num(context.get("speed_px_frame")) or 0.0
     speed = speed_px * scale * fps / 1000.0 if speed_px and fps else (mean(speeds) if speeds else 0.0)
     dispersed = float(acc["scale"][2]) if len(acc["scale"]) > 2 and acc["scale"][2] else 0.0
-    expected = expected_rate_hz(dispersed, median(diameters)) if dispersed and diameters else 0.0
+    if dispersed and volumes and median(volumes) > 0:
+        expected = dispersed / 60 * 1000 / median(volumes)          # the flow over the plug's volume
+    else:
+        expected = expected_rate_hz(dispersed, median(diameters)) if dispersed and diameters else 0.0
     analyzed_at = str(meta.get("analyzed_at") or "")
     points = sorted(acc["points"])
     settings = _run_settings(stored, analysis, _as_dict(context.get("detection")))
-    settings.update({"microns_per_pixel": scale, "fps": fps} if engine != "cellpose" else {"px_to_um": scale})
+    settings.update({"microns_per_pixel": scale, "fps": fps, "channel_width_um": channel} if engine != "cellpose"
+                    else {"px_to_um": scale})
     if engine == "cellpose" and slide > 0:
         settings["slide_height_um"] = slide
     if acc["smear_px"]:                                   # how the outline was unblurred, to check it by
@@ -454,20 +528,27 @@ def _finish(stored: StoredResult, key: tuple[str, str], acc: dict[str, Any]) -> 
         dispersed_ul_min=dispersed,
         arrivals_s=tuple((a - arrivals[0]) / fps for a in arrivals) if arrivals and fps else (),
         diameters=tuple(diameters),
+        channel_width_um=channel,
+        lengths=tuple(lengths),
+        widths=tuple(widths),
+        volumes_nl=tuple(volumes),
         areas=tuple(areas),
         periods_s=tuple(periods),
         speeds_mm_s=tuple(speeds),
         detections=tuple((f, x, y, round(a * to_um * to_um, 2)) for f, x, y, a in points),
         timed_diameters=tuple(sorted(((f - arrivals[0]) / fps, d) for f, d in timed)) if arrivals and fps else (),
+        timed_lengths=tuple(sorted(((f - arrivals[0]) / fps, d) for f, d in timed_lengths)) if arrivals and fps else (),
         spans=tuple(spans),
         inclusion_counts=() if acc["read"].get("detect_inclusions") is False else tuple(acc["inclusions"]),
         droplet_rows=droplet_rows,
     )
 
 
-def _droplet_rows(acc: dict[str, Any], engine: str, to_um: float, scale: float, slide: float) -> tuple[tuple, ...]:
-    """A row per droplet kept, in µm: a tracked droplet's median size and mean centroid over its frames, an
-    imaging droplet as found in its image (unsquashed when a slide height is set), numbered in order."""
+def _droplet_rows(acc: dict[str, Any], engine: str, to_um: float, scale: float, slide: float,
+                  channel: float) -> tuple[tuple, ...]:
+    """A row per droplet kept, in µm: a tracked droplet's median size and mean centroid over its frames, with
+    its length, width, L/w over CHANNEL and plug volume; an imaging droplet as found in its image
+    (unsquashed when a slide height is set), numbered in order."""
     to_um_xy = scale or 1.0                            # centroids are always pixels
 
     def um(value: float | None, factor: float) -> float | None:
@@ -477,11 +558,15 @@ def _droplet_rows(acc: dict[str, Any], engine: str, to_um: float, scale: float, 
     for droplet_id, entry in sorted(acc["per_droplet"].items()):
         if not entry["d"] and not entry["a"]:
             continue
+        length = um(median(entry["l"]), scale) if entry["l"] else None
+        width = um(median(entry["w"]), scale) if entry["w"] else None
+        size = ((length, width, round(length / channel, 4), round(plug_volume_nl(length, width, channel), 5))
+                if length and width and channel else (None, None, None, None))
         rows.append((droplet_id, int(min(entry["f"])) if entry["f"] else None,
                      um(median(entry["d"]) if entry["d"] else None, to_um),
                      um(median(entry["a"]) if entry["a"] else None, to_um * to_um),
                      um(mean(entry["cx"]) if entry["cx"] else None, to_um_xy),
-                     um(mean(entry["cy"]) if entry["cy"] else None, to_um_xy), None))
+                     um(mean(entry["cy"]) if entry["cy"] else None, to_um_xy), None, *size))
     shown = acc["read"].get("detect_inclusions") is not False
     for n, (frame, diameter, area, cx, cy, inclusions) in enumerate(acc["loose_rows"], start=1):
         d = diameter * to_um if diameter is not None else None
@@ -489,14 +574,15 @@ def _droplet_rows(acc: dict[str, Any], engine: str, to_um: float, scale: float, 
             d = unsquashed_diameter(d, slide)
         rows.append((n, int(frame) if frame is not None else None, round(d, 3) if d is not None else None,
                      um(area, to_um * to_um), um(cx, to_um_xy), um(cy, to_um_xy),
-                     inclusions if shown and engine == "cellpose" else None))
+                     inclusions if shown and engine == "cellpose" else None, None, None, None, None))
     return tuple(rows)
 
 
 def settings_summary(settings: dict[str, Any]) -> str:
     """The settings a result was made with, in one line."""
     parts = []
-    for key, label, unit in (("microns_per_pixel", "µm/px", ""), ("fps", "fps", ""), ("k_sigma", "k", ""),
+    for key, label, unit in (("microns_per_pixel", "µm/px", ""), ("fps", "fps", ""),
+                             ("channel_width_um", "channel", " µm"), ("k_sigma", "k", ""),
                              ("slide_height_um", "slide", " µm")):
         if settings.get(key) not in {None, ""}:
             parts.append(f"{label} {_fmt(settings[key])}{unit}")
@@ -644,6 +730,8 @@ def live_cells(live: LiveQC, sample_id: str, color: str, *, active: bool = True)
                        f'<div class="sub">on the rig, {live.bursts} bursts</div>'),
         "droplets": cell(f'{live.count:,.0f}'.replace(",", " ") + '<div class="sub">counted live</div>'),
         "inclusions": cell("—"),
+        "l_over_w": cell("—"),
+        "volume": cell("—"),
         "diameter": cell(pm(live.diameter, live.diameter_half, 1) + f'<div class="sub">{html.escape(live.diameter_unit)}</div>'
                          if live.diameter else "—"),
         "area": cell("—"),
@@ -656,9 +744,10 @@ def live_cells(live: LiveQC, sample_id: str, color: str, *, active: bool = True)
 
 SOURCES = ("opencv", "cellpose", "live")                 # what a sample's data can come from
 SOURCE_LABELS = {"opencv": "OpenCV", "cellpose": "Cellpose", "live": "Live"}
-RESULT_FIELDS = ("sample", "droplets", "inclusions", "diameter", "area", "cv", "rate", "speed", "analysed")
+RESULT_FIELDS = ("sample", "droplets", "inclusions", "l_over_w", "cv", "volume", "diameter", "area", "rate", "speed",
+                 "analysed")
 RESULT_LABELS = {"sample": "Sample", "condition": "Condition", "droplets": "Droplets", "inclusions": "Inclusions",
-                 "diameter": "Diameter, µm",
+                 "l_over_w": "L/w", "volume": "Volume, nL", "diameter": "Projected diameter, µm",
                  "area": "Area, µm²", "cv": "CV, %", "rate": "Rate, /s", "speed": "Speed, mm/s",
                  "analysed": "Analysed"}
 
@@ -678,9 +767,12 @@ def results_cells(result: FileResult, color: str, *, active: bool = True) -> dic
         "droplets": cell(f'{result.droplets}<div class="sub">{result.frames} frames</div>'),
         "inclusions": cell(f'{result.inclusions}<div class="sub">in {with_inclusions} droplets</div>'
                            + spark(result.inclusion_counts)) if result.inclusion_counts else cell("—"),
+        "l_over_w": cell(_distribution(result.mean_l_over_w, result.std_l_over_w, result.l_over_w, 2)
+                         + f'<div class="sub">{size_text(result)}</div>' if result.lengths else "—"),
+        "volume": cell(volume_text(result) or "—"),
         "diameter": cell(_distribution(result.mean_diameter, result.std_diameter, result.diameters, 1)),
         "area": cell(_distribution(result.mean_area, result.std_area, result.areas, 0)),
-        "cv": cell(f"{result.cv_percent:.1f}" if result.diameters else "—"),
+        "cv": cell(f"{result.size_cv_percent:.1f}" if result.size_cv_percent is not None else "—"),
         "rate": cell((_distribution(result.rate_hz, 0.0, [1.0 / p for p in result.periods_s if p > 0], 1)
                       + (f'<div class="sub" title="{html.escape(result.rate_note)}">{html.escape(result.rate_note)}</div>'
                          if result.rate_note else "")
@@ -701,6 +793,19 @@ def results_table_html(results: list[FileResult]) -> str:
     body = "".join("<tr>" + "".join(f"<td>{results_cells(r, chart_color(i))[f]}</td>" for f in fields) + "</tr>"
                    for i, r in enumerate(results))
     return f'<table class="results"><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>'
+
+
+def size_text(result: FileResult) -> str:
+    """L and W of the mean droplet over the channel's w, as a cell's second line."""
+    return f"L {result.mean_length:.1f} · W {result.mean_width:.1f} · w {result.channel_width_um:g} µm"
+
+
+def volume_text(result: FileResult) -> str:
+    """The plug volume per droplet, with the flow's when the recording has its flows; empty without either."""
+    parts = [f'<span class="n">{result.volume_nl:.3f}</span>'] if result.volume_nl else []
+    if result.flow_volume_nl:
+        parts.append(f'<div class="sub">flow {result.flow_volume_nl:.3f}</div>')
+    return "".join(parts)
 
 
 def _distribution(value: float, sd: float, samples, digits: int) -> str:
@@ -815,24 +920,38 @@ def _plotted(results: Sequence[FileResult], lives: Sequence[LiveQC] = (),
     return [(item, styles[_file_key(item)], names[_name_key(item)]) for item in items]
 
 
+def l_over_w_chart(results: list[FileResult], lives: Sequence[LiveQC] = (), *,
+                   listed: Sequence[str] | None = None) -> dict[str, Any]:
+    """The videos' droplet sizes: L/w, each droplet's length along the channel over the channel's width."""
+    return histogram_chart("L/w distribution", [r for r in results if r.engine != "cellpose"],
+                           lambda r: r.l_over_w, listed=listed)
+
+
 def diameter_chart(results: list[FileResult], lives: Sequence[LiveQC] = (), *,
                    listed: Sequence[str] | None = None) -> dict[str, Any]:
-    plotted = [(item, style, name) for item, style, name in _plotted(results, (), listed) if item.diameters]
-    values = [value for item, _style, _name in plotted for value in item.diameters]
+    """The image folders' droplet diameters; a video's size is L/w (see l_over_w_chart)."""
+    return histogram_chart("Diameter distribution (µm)", [r for r in results if r.engine == "cellpose"],
+                           lambda r: r.diameters, listed=listed)
+
+
+def histogram_chart(title: str, results: list[FileResult], values_of: Callable[[FileResult], Sequence[float]], *,
+                    listed: Sequence[str] | None = None) -> dict[str, Any]:
+    plotted = [(item, style, name) for item, style, name in _plotted(results, (), listed) if values_of(item)]
+    values = [value for item, _style, _name in plotted for value in values_of(item)]
     if not values:
-        return _empty_chart("Diameter distribution (µm)")
+        return _empty_chart(title)
     edges = histogram_edges(values)
     labels = bin_labels(edges)
     width = edges[1] - edges[0]
     series = []
     for item, style, name in plotted:
         counts = [0] * len(labels)
-        for value in item.diameters:
+        for value in values_of(item):
             counts[min(len(labels) - 1, int((value - edges[0]) / width))] += 1
         series.append({"name": name, "type": "bar", "data": counts, "barMaxWidth": 18,
                        "itemStyle": {**style.item(), "opacity": 0.82}, "emphasis": {"focus": "series"}})
     return {
-        "title": _title("Diameter distribution (µm)"),
+        "title": _title(title),
         "animation": False,
         "tooltip": {"trigger": "axis"},
         "legend": _legend(),
@@ -867,10 +986,21 @@ def timeline_chart(results: list[FileResult], lives: Sequence[LiveQC] = (), *,
     return _time_chart("Droplets over time", "droplets", series)
 
 
+def l_over_w_time_chart(results: list[FileResult], lives: Sequence[LiveQC] = (), *,
+                        listed: Sequence[str] | None = None) -> dict[str, Any]:
+    """L/w as the recording went on: the analysis's median per second of video."""
+    series = []
+    for item, style, name in _plotted([r for r in results if r.channel_width_um], (), listed):
+        points = _per_second([(t, length / item.channel_width_um) for t, length in item.timed_lengths])
+        if points:
+            series.append(_line(name, points, style))
+    return _time_chart("L/w over time", "L/w", series)
+
+
 def diameter_time_chart(results: list[FileResult], lives: Sequence[LiveQC] = (), *,
                         listed: Sequence[str] | None = None) -> dict[str, Any]:
-    """The diameter as the recording went on: the analysis's median per second of video, the rig's
-    per burst (thinner); a live line in px, from a rig without a scale, is left out."""
+    """The projected diameter as the recording went on: the analysis's median per second of video, the
+    rig's per burst (thinner); a live line in px, from a rig without a scale, is left out."""
     series = []
     for item, style, name in _plotted(results, lives, listed):
         if isinstance(item, LiveQC):
@@ -879,7 +1009,7 @@ def diameter_time_chart(results: list[FileResult], lives: Sequence[LiveQC] = (),
             points = _per_second(item.timed_diameters)
         if points:
             series.append(_line(name, points, style, live=isinstance(item, LiveQC)))
-    return _time_chart("Diameter over time (µm)", "µm", series)
+    return _time_chart("Projected diameter over time (µm)", "µm", series)
 
 
 def rate_time_chart(results: list[FileResult], lives: Sequence[LiveQC] = (), *,
@@ -1008,9 +1138,19 @@ def per_sample_chart(title: str, unit: str, results: Sequence[FileResult], lives
     }
 
 
+def l_over_w_per_sample_chart(results: list[FileResult], lives: Sequence[LiveQC] = (), *,
+                              listed: Sequence[str] | None = None) -> dict[str, Any]:
+    """One place per sample: its videos' mean L/w; the rig's live QC and image folders have none."""
+    return per_sample_chart("L/w per sample", "L/w", results, (),
+                            lambda r: r.mean_l_over_w if r.lengths else None, lambda live: None,
+                            listed=listed, digits=2)
+
+
 def diameter_per_sample_chart(results: list[FileResult], lives: Sequence[LiveQC] = (), *,
                               listed: Sequence[str] | None = None) -> dict[str, Any]:
-    return per_sample_chart("Diameter per sample (µm)", "µm", results, lives,
+    """One place per sample: the projected diameter of its video's droplets, its image folder's diameter
+    and the rig's."""
+    return per_sample_chart("Projected diameter per sample (µm)", "µm", results, lives,
                             lambda r: r.mean_diameter if r.diameters else None,
                             lambda live: live.diameter if live.diameter and live.diameter_unit == "um" else None,
                             listed=listed)
@@ -1018,10 +1158,10 @@ def diameter_per_sample_chart(results: list[FileResult], lives: Sequence[LiveQC]
 
 def cv_chart(results: list[FileResult], lives: Sequence[LiveQC] = (), *,
              listed: Sequence[str] | None = None) -> dict[str, Any]:
-    """One place per sample: the spread of its droplet diameters as CV in percent, and the CV the rig
-    had over the whole recording."""
-    return per_sample_chart("CV of diameter per sample (%)", "CV %", results, lives,
-                            lambda r: r.cv_percent if r.diameters else None, lambda live: live.cv_percent or None,
+    """One place per sample: the spread of its droplet sizes as CV in percent, of L for a video and of
+    the diameter for an image folder, and the CV the rig had over the whole recording."""
+    return per_sample_chart("CV of size per sample (%)", "CV %", results, lives,
+                            lambda r: r.size_cv_percent, lambda live: live.cv_percent or None,
                             listed=listed, digits=2)
 
 
@@ -1064,18 +1204,20 @@ def has_inclusions(results: list[FileResult]) -> bool:
 RESULT_SECTIONS = (("aggregated", "Aggregated"), ("opencv", "OpenCV"), ("cellpose", "Cellpose"),
                    ("live", "Live QC + Fluidics"))
 _CHARTS = {
-    "diameter_distribution": diameter_chart, "cv_per_sample": cv_chart, "droplet_timeline": timeline_chart,
+    "l_over_w_distribution": l_over_w_chart, "diameter_distribution": diameter_chart, "cv_per_sample": cv_chart,
+    "droplet_timeline": timeline_chart, "l_over_w_over_time": l_over_w_time_chart,
     "diameter_over_time": diameter_time_chart, "rate_over_time": rate_time_chart,
     "droplet_positions": positions_chart, "area_along_x": area_x_chart,
-    "inclusions_per_droplet": inclusions_chart, "diameter_per_sample": diameter_per_sample_chart,
-    "rate_per_sample": rate_per_sample_chart,
+    "inclusions_per_droplet": inclusions_chart, "l_over_w_per_sample": l_over_w_per_sample_chart,
+    "diameter_per_sample": diameter_per_sample_chart, "rate_per_sample": rate_per_sample_chart,
 }
 _VIEW_CHARTS = {
-    "all": ("diameter_distribution", "cv_per_sample", "droplet_timeline", "diameter_over_time", "rate_over_time",
-            "droplet_positions", "area_along_x", "inclusions_per_droplet"),
-    "aggregated": ("diameter_per_sample", "cv_per_sample", "rate_per_sample"),
-    "opencv": ("diameter_distribution", "droplet_timeline", "diameter_over_time", "rate_over_time",
-               "droplet_positions", "area_along_x"),
+    "all": ("l_over_w_distribution", "diameter_distribution", "cv_per_sample", "droplet_timeline",
+            "l_over_w_over_time", "diameter_over_time", "rate_over_time", "droplet_positions", "area_along_x",
+            "inclusions_per_droplet"),
+    "aggregated": ("l_over_w_per_sample", "diameter_per_sample", "cv_per_sample", "rate_per_sample"),
+    "opencv": ("l_over_w_distribution", "droplet_timeline", "l_over_w_over_time", "diameter_over_time",
+               "rate_over_time", "droplet_positions", "area_along_x"),
     "cellpose": ("diameter_distribution", "inclusions_per_droplet"),
 }
 
@@ -1207,13 +1349,14 @@ def _thin(points: list, limit: int) -> list:
     return points[::step] + [points[-1]]
 
 
-AGGREGATED_FIELDS = ("sample", "condition", "droplets", "diameter", "cv", "rate", "analysed")
+AGGREGATED_FIELDS = ("sample", "condition", "droplets", "l_over_w", "cv", "rate", "analysed")
 
 
-SAMPLE_FIELDS = ("sample", "opencv", "cv_droplets", "cv_diameter", "cv_cv", "cv_rate",
+SAMPLE_FIELDS = ("sample", "opencv", "cv_droplets", "cv_l_over_w", "cv_cv", "cv_volume", "cv_diameter", "cv_rate",
                  "cellpose", "cp_diameter", "cp_cv", "cp_inclusions", "live", "live_rate", "live_cv")
-SAMPLE_LABELS = {"sample": "Sample", "opencv": "OpenCV", "cv_droplets": "Droplets", "cv_diameter": "d, µm",
-                 "cv_cv": "CV, %", "cv_rate": "Rate, /s", "cellpose": "Cellpose", "cp_diameter": "d, µm",
+SAMPLE_LABELS = {"sample": "Sample", "opencv": "OpenCV", "cv_droplets": "Droplets", "cv_l_over_w": "L/w",
+                 "cv_cv": "CV of L, %", "cv_volume": "Volume, nL", "cv_diameter": "Projected d, µm",
+                 "cv_rate": "Rate, /s", "cellpose": "Cellpose", "cp_diameter": "d, µm",
                  "cp_cv": "CV, %", "cp_inclusions": "Incl.", "live": "Live", "live_rate": "Rate, /s", "live_cv": "CV, %"}
 SAMPLE_TICKS = ("opencv", "cellpose", "live")
 SAMPLE_HTML = tuple(field for field in SAMPLE_FIELDS if field not in SAMPLE_TICKS)
@@ -1232,6 +1375,8 @@ def sample_cells(name: str, style: SeriesStyle | None, opencv: FileResult | None
         inner = f'<span class="n">{main}</span>' + (f'<div class="sub">{sub}</div>' if sub else "")
         return f'<div class="results-cell{off}">{inner}</div>'
 
+    sized = opencv is not None and bool(opencv.lengths)
+
     def missing(kind: str) -> str:
         return html.escape(status.get(kind, "—"))
 
@@ -1240,8 +1385,12 @@ def sample_cells(name: str, style: SeriesStyle | None, opencv: FileResult | None
     cells: dict[str, Any] = {
         "sample": cell(f'<span class="swatch" style="background:{colour}"></span>{html.escape(name)}'),
         "cv_droplets": cell(f"{opencv.droplets}" if opencv is not None else missing("opencv"), on=on["opencv"]),
+        "cv_l_over_w": cell(f"{opencv.mean_l_over_w:.2f}" if sized else "—", on=on["opencv"],
+                            sub=size_text(opencv) if sized else ""),
+        "cv_cv": cell(f"{opencv.cv_length_percent:.1f}" if sized else "—", on=on["opencv"]),
+        "cv_volume": cell(f"{opencv.volume_nl:.3f}" if sized else "—", on=on["opencv"],
+                          sub=f"flow {opencv.flow_volume_nl:.3f}" if sized and opencv.flow_volume_nl else ""),
         "cv_diameter": cell(f"{opencv.mean_diameter:.1f}" if opencv is not None and opencv.diameters else "—", on=on["opencv"]),
-        "cv_cv": cell(f"{opencv.cv_percent:.1f}" if opencv is not None and opencv.diameters else "—", on=on["opencv"]),
         "cv_rate": cell(f"{opencv.rate_hz:.0f}" if opencv is not None and opencv.rate_hz else "—", on=on["opencv"]),
         "cp_diameter": cell(f"{cellpose.mean_diameter:.1f}" if cellpose is not None and cellpose.diameters
                             else missing("cellpose"), on=on["cellpose"]),
@@ -1311,12 +1460,15 @@ def droplet_csv(results: list[FileResult]) -> bytes:
     with_inclusions = any(r.engine == "cellpose" and any(row[6] is not None for row in r.droplet_rows) for r in results)
     out = io.StringIO()
     writer = csv.writer(out)
-    writer.writerow(["sample", "condition", "replicate", "source", "droplet_id", "frame", "droplet_diameter_um",
-                     "droplet_area_um2", "pos_x_um", "pos_y_um", *(["inclusions"] if with_inclusions else [])])
+    writer.writerow(["sample", "condition", "replicate", "source", "droplet_id", "frame", "l_over_w", "length_um",
+                     "width_um", "channel_width_um", "volume_nl", "projected_diameter_um", "droplet_area_um2",
+                     "pos_x_um", "pos_y_um", *(["inclusions"] if with_inclusions else [])])
     for result in results:
-        for droplet_id, frame, diameter, area, x, y, inclusions in result.droplet_rows:
+        for droplet_id, frame, diameter, area, x, y, inclusions, length, width, l_over_w, volume in result.droplet_rows:
             writer.writerow([result.sample_id, result.condition, result.replicate or "", result.engine, droplet_id,
-                             "" if frame is None else frame, _blank(diameter), _blank(area), _blank(x), _blank(y),
+                             "" if frame is None else frame, _blank(l_over_w), _blank(length), _blank(width),
+                             _fmt(result.channel_width_um, 1) if length is not None else "", _blank(volume),
+                             _blank(diameter), _blank(area), _blank(x), _blank(y),
                              *([_blank(inclusions)] if with_inclusions else [])])
     return out.getvalue().encode("utf-8")
 
@@ -1325,12 +1477,20 @@ def summary_csv(results: list[FileResult], lives: Sequence[LiveQC] = ()) -> byte
     """One row per exported source of a sample: the video's analysis, the image folder's, the rig's live QC."""
     out = io.StringIO()
     writer = csv.writer(out)
-    writer.writerow(["sample", "condition", "replicate", "source", "droplets", "diameter_mean_um", "diameter_sd_um",
-                     "diameter_cv_percent", "area_mean_um2", "area_sd_um2", "rate_hz", "speed_mm_s",
+    writer.writerow(["sample", "condition", "replicate", "source", "droplets", "l_over_w_mean", "l_over_w_sd",
+                     "length_mean_um", "length_sd_um", "length_cv_percent", "width_mean_um", "channel_width_um",
+                     "volume_nl", "flow_volume_nl", "projected_diameter_mean_um", "projected_diameter_sd_um",
+                     "projected_diameter_cv_percent", "area_mean_um2", "area_sd_um2", "rate_hz", "speed_mm_s",
                      "inclusions_mean", "state"])
     for r in results:
         imaging = r.engine == "cellpose"
+        sized = bool(r.lengths)
         writer.writerow([r.sample_id, r.condition, r.replicate or "", r.engine, r.droplets,
+                         _fmt(r.mean_l_over_w, 4) if sized else "", _fmt(r.std_l_over_w, 4) if sized else "",
+                         _fmt(r.mean_length, 3) if sized else "", _fmt(r.std_length, 3) if sized else "",
+                         _fmt(r.cv_length_percent, 3) if sized else "", _fmt(r.mean_width, 3) if sized else "",
+                         _fmt(r.channel_width_um, 1) if sized else "", _fmt(r.volume_nl, 5) if sized else "",
+                         _fmt(r.flow_volume_nl, 5) if r.flow_volume_nl else "",
                          _fmt(r.mean_diameter, 3) if r.diameters else "", _fmt(r.std_diameter, 3) if r.diameters else "",
                          _fmt(r.cv_percent, 3) if r.diameters else "", _fmt(r.mean_area, 2) if r.areas else "",
                          _fmt(r.std_area, 2) if r.areas else "",
@@ -1340,7 +1500,7 @@ def summary_csv(results: list[FileResult], lives: Sequence[LiveQC] = ()) -> byte
     for live in lives:
         in_um = live.diameter and live.diameter_unit == "um"
         writer.writerow([live.sample_id, live.condition, live.replicate or "", "live", f"{live.count:.0f}",
-                         _fmt(live.diameter, 1) if in_um else "", "", _fmt(live.cv_percent, 2) if live.cv_percent else "",
+                         "", "", "", "", "", "", "", "", "", _fmt(live.diameter, 1) if in_um else "", "", _fmt(live.cv_percent, 2) if live.cv_percent else "",
                          "", "", _fmt(live.rate_hz, 1) if live.rate_hz else "", "", "", live.state])
     return out.getvalue().encode("utf-8")
 

@@ -127,13 +127,42 @@ over the spacing between neighbouring droplets, which needs no droplet to be
 followed; when too few neighbours are seen, droplets are counted as they pass a gate
 line instead. When the recording's record carries the set flows, the rate cell also
 shows the rate those flows must make at the measured droplet size, every flow but
-the oil over the volume of a sphere of the median diameter.
+the oil over the plug volume of the median droplet (see below).
+
+### Droplet size: L/w
+
+A video's droplet size is **L/w**: the droplet's length along the channel, L, over
+the channel's width, w. The droplets of this chip fill the channel's width (about
+118 µm seen in a 125 µm channel) and grow only in length, so their projected
+diameter hardly moves while their volume does: between two conditions on the rig
+the projected diameter changed by 1.9 % and the volume, water flow over rate, by
+10.4 %. L/w follows the flows, L/w = 1 + α·φ with φ the water-to-oil flow ratio
+(1.056 + 0.728·φ on the rig).
+
+Each detection is measured to a fraction of a pixel: L is its longest line along
+the flow and W its longest line across, each averaged over a few neighbouring
+lines. A droplet's L and W are the medians over the frames it was followed in, the
+blur streak taken off L as it is off the area, then scaled by µm/px. L/w is L over
+the **channel width**, a setting of the file filled from the recording's optics
+when control kept one, else 125 µm; it is applied when read, so changing it needs
+no new run. The CV of the size is the CV of L (w is one number per file, so it is
+also the CV of L/w).
+
+The volume per droplet is that of a plug in the square channel: two half-sphere
+caps and a body filling 0.89 of the channel's section, π/6·w³ + 0.89·w²·(L − w),
+for a droplet longer than the channel is wide; a shorter one is a spheroid of its
+L and W, π/6·L·W². When the recording carries its flows, the flow's own volume per
+droplet, the dispersed flow over the rate, is shown beside it. The projected
+diameter, that of the circle of the droplet's area, is kept as a secondary number,
+labelled *projected diameter*. An image folder's droplets lie free in a slide, so
+their size stays their diameter.
 
 Two kinds of settings. **Frame range, crop, threshold × noise, satellite size and
 min droplet area** change what the pipeline finds in the frames; change one and the
 video is read again. Everything else is applied when the stored rows are read, in
 under a second, so changing it updates Results and the export at once: **µm/px** and
-**FPS** (the engine measures in pixels and frames), and **skip left / right** (% of
+**FPS** (the engine measures in pixels and frames), the **channel width** (the w of
+L/w), and **skip left / right** (% of
 the width left out, where droplets form and where they leave) and the **gate** (% of
 the width, where droplets are counted as they pass). The run always searches the
 whole width and keeps every droplet; the window and the gate choose among them.
@@ -180,7 +209,9 @@ The stage is one page with one table, in the Action Panel: one line per sample
 under its condition's line. Each sample has a tick per source it has, **OpenCV**
 for its video's analysis, **Cellpose** for its image folder's, **Live** for what
 the rig measured while the video was recorded, with that source's numbers beside
-the tick: droplets, diameter, CV and rate from OpenCV; diameter, CV and
+the tick: droplets, **L/w** (with L, W and w under it), the CV of L, the volume
+per droplet (with the flow's under it when known), the projected diameter and the
+rate from OpenCV; diameter, CV and
 inclusions per droplet from Cellpose; rate and CV from the rig, with its state in
 the rig's colour. A source with no number yet says why, *not run* or *stale*. A
 tick off greys its numbers and takes that source out of every plot and the export;
@@ -189,12 +220,13 @@ again once the ticking has rested for a moment, so ticking several samples is on
 redraw. The export always takes the ticks as they are, drawn or not. Below the table come the plots, in sections that are
 there when they have data:
 
-- **Aggregated**: diameter, CV and rate as bars, one place per sample with a bar
+- **Aggregated**: L/w, projected diameter, CV of size and rate as bars, one place
+  per sample with a bar
   per source side by side, the video's solid, the image folder's a shade lighter,
   the rig's hatched. Samples stand in the list's order under their condition, so
   replicates sit next to each other and conditions are compared at a glance.
-- **OpenCV**: the ticked videos' diameter distribution, droplets, diameter and
-  rate over time, positions and area along the channel.
+- **OpenCV**: the ticked videos' L/w distribution, droplets, L/w, projected
+  diameter and rate over time, positions and area along the channel.
 - **Cellpose**: the ticked image folders' diameter distribution and inclusions
   per droplet.
 - **Live QC + Fluidics**: the four plots of the control app's Review stage,
@@ -219,14 +251,19 @@ limit, slide height and hand corrections are applied:
 
 - `droplet.csv`, one row per droplet, ready for downstream work: `sample`,
   `condition`, `replicate`, `source` (`opencv` or `cellpose`), `droplet_id`,
-  `frame`, `droplet_diameter_um`, `droplet_area_um2`, `pos_x_um`, `pos_y_um`, and
-  `inclusions` when an exported image folder shows them. A video's droplet is one
+  `frame`, `l_over_w`, `length_um`, `width_um`, `channel_width_um`, `volume_nl`
+  (the plug's), `projected_diameter_um`, `droplet_area_um2`, `pos_x_um`, `pos_y_um`,
+  and `inclusions` when an exported image folder shows them. The size columns are
+  empty for an image folder's droplets, whose `projected_diameter_um` is the
+  droplet's diameter as imaged (unsquashed when a slide height is set). A video's droplet is one
   row with its median size and mean position over the frames it was followed in;
   an image folder's droplet is one row per droplet found in its image. The rig's
   live QC measures bursts, not droplets, so it has no rows here.
 - `summary.csv`, one row per exported source of a sample, `opencv`, `cellpose` or
-  `live`: droplets, diameter mean, SD and CV, area mean and SD, rate and speed for
-  videos, mean inclusions for image folders, and the rig's state for live rows.
+  `live`: droplets, L/w mean and SD, L mean, SD and CV, W mean, the channel width,
+  the plug volume of the median droplet and the flow's volume per droplet for
+  videos; projected diameter mean, SD and CV, area mean and SD, rate and speed;
+  mean inclusions for image folders, and the rig's state for live rows.
 - `details.json`, everything else: when and with which version, each condition
   with its protocol and setpoints, and each sample with its note and its files,
   where they came from, their result key, every setting, the scale and fps, and

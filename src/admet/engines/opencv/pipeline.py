@@ -8,6 +8,8 @@ from typing import Callable
 
 import numpy as np
 
+from admet.core.droplets import CHANNEL_WIDTH_UM, plug_volume_nl
+
 from . import detection
 from .io import VideoReader
 from .logger import get_logger
@@ -325,9 +327,15 @@ class DropletPipeline:
     def _fps(self) -> float:
         return float(self.config.get("analysis", {}).get("fps") or (self.video_reader.fps if self.video_reader else 0) or 1)
 
+    def _channel_width_um(self) -> float:
+        return float(self.config.get("analysis", {}).get("channel_width_um") or CHANNEL_WIDTH_UM)
+
     def _track_summaries(self) -> list:
+        """One per droplet followed: its size as the median over its frames, the length along the
+        channel and the width across it, and L/w, the length over the channel's width."""
         min_count = int(self.config.get("tracking", {}).get("min_count", 3))
         fps, scale = self._fps(), float(self.config.get("analysis", {}).get("microns_per_pixel", 1.0))
+        channel = self._channel_width_um()
         if self.corrected_tracks:
             sources = [(e["droplet_id"], e["frames"], e["properties"], e.get("checkpoint_count", 0))
                        for e in self.corrected_tracks if not e.get("stuck") and e.get("droplet_id") is not None]
@@ -342,6 +350,9 @@ class DropletPipeline:
             duration = (frames[-1] - frames[0]) / fps if frames[-1] > frames[0] else 0.0
             speed_um_s = float(np.hypot(dx, dy)) * scale / duration if duration > 0 else 0.0
             areas = [p["area"] for p in props]
+            length_px = float(np.median([p.get("length_subpx", p["bbox_width"]) for p in props]))
+            height_px = float(np.median([p.get("height_subpx", p["bbox_height"]) for p in props]))
+            length_um, width_um = length_px * scale, height_px * scale
             summaries.append({
                 "track_id": droplet_id, "droplet_id": droplet_id,
                 "source_track_ids": sorted({p.get("source_track_id") for p in props
@@ -352,8 +363,8 @@ class DropletPipeline:
                 "mean_area_px": float(np.median(areas)), "mean_area_um2": float(np.median(areas) * scale * scale),
                 "mean_perimeter_um": float(np.median([p["perimeter"] for p in props]) * scale),
                 "mean_diameter_um": float(np.median([p["equivalent_diameter"] for p in props]) * scale),
-                "length_px": float(np.median([p.get("length_subpx", p["bbox_width"]) for p in props])),
-                "height_px": float(np.median([p.get("height_subpx", p["bbox_height"]) for p in props])),
+                "length_px": length_px, "height_px": height_px, "length_um": length_um, "width_um": width_um,
+                "l_over_w": length_um / channel, "plug_volume_nl": plug_volume_nl(length_um, width_um, channel),
                 "speed_um_s": speed_um_s, "speed_mm_s": speed_um_s / 1000.0,
                 "orientation_deg": float(np.degrees(np.arctan2(dy, dx))),
             })
@@ -419,6 +430,8 @@ class DropletPipeline:
         diameters = [t["mean_diameter_um"] for t in tracks]
         mean_diameter_um = float(np.mean(diameters)) if diameters else 0.0
         std_diameter_um = float(np.std(diameters)) if diameters else 0.0
+        lengths = [t["length_um"] for t in tracks]
+        mean_length_um = float(np.mean(lengths)) if lengths else 0.0
         generation = self.tracker.generation(fps) if self.tracker else {}
         speed_px = self.tracker.speed() if self.tracker else 0.0
         spacing = float(np.median(self.spacings)) if len(self.spacings) >= MIN_SPACING_SAMPLES else 0.0
@@ -447,6 +460,11 @@ class DropletPipeline:
             "total_detections": total_detections,
             "frames_processed": self.frame_count,
             "avg_droplets_per_frame": total_detections / self.frame_count if self.frame_count else 0.0,
+            "channel_width_um": self._channel_width_um(),
+            "mean_length_um": mean_length_um,
+            "mean_width_um": float(np.mean([t["width_um"] for t in tracks])) if tracks else 0.0,
+            "mean_l_over_w": mean_length_um / self._channel_width_um(),
+            "cv_length": float(np.std(lengths)) / mean_length_um if mean_length_um > 0 else 0.0,
             "mean_diameter_um": mean_diameter_um,
             "std_diameter_um": std_diameter_um,
             "cv_diameter": std_diameter_um / mean_diameter_um if mean_diameter_um > 0 else 0.0,

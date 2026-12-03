@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from admet.core.droplets import CHANNEL_WIDTH_UM
 from admet.core.engine import ActionSpec, ParamSchema, validate_action_settings
 from admet.core.run import RunJob, RunResult
 
@@ -49,6 +50,8 @@ class OpenCVAnalysisEngine:
                 "frames_processed": data.get("frames_processed", 0),
                 "total_detections": data.get("total_detections", 0),
                 "total_droplets": data.get("total_droplets", 0),
+                "channel_width_um": data.get("channel_width_um"),
+                "mean_l_over_w": data.get("mean_l_over_w"),
                 "threshold": data.get("threshold"),
                 "frequency_hz": data.get("frequency_hz"),
                 "generation": data.get("generation", {}),
@@ -224,7 +227,8 @@ def pipeline_config(settings: dict[str, Any], *, cache_dir: Path | None = None) 
             "gate_pct": float(settings.get("gate_pct") if settings.get("gate_pct") is not None else 50.0),
         },
         "tracking": {"min_count": 3, "max_miss": 2},
-        "analysis": {"microns_per_pixel": settings.get("microns_per_pixel")},
+        "analysis": {"microns_per_pixel": settings.get("microns_per_pixel"),
+                     "channel_width_um": settings.get("channel_width_um") or CHANNEL_WIDTH_UM},
     }
     if cache_dir is not None:
         config["processing"] = {"cache_dir": str(cache_dir)}

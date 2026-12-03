@@ -13,6 +13,7 @@ from admet.core.engine import ParamKind
 SETTING_FIELDS: tuple[tuple[str, str, ParamKind, tuple[str, ...]], ...] = (
     ("microns_per_pixel", "µm/px", ParamKind.FLOAT, ("opencv", "cellpose")),
     ("fps", "FPS", ParamKind.FLOAT, ("opencv",)),
+    ("channel_width_um", "Channel width, µm", ParamKind.FLOAT, ("opencv",)),
     ("start_frame", "First frame", ParamKind.INTEGER, ("opencv",)),
     ("end_frame", "Last frame", ParamKind.INTEGER, ("opencv",)),
     ("k_sigma", "Threshold, × noise", ParamKind.FLOAT, ("opencv",)),

@@ -118,6 +118,35 @@ class OpenCVEngineTests(unittest.TestCase):
             self.assertIn("generation", context)
             self.assertEqual(result.metadata["total_droplets"], 1)
 
+    def test_a_tracks_size_is_its_length_and_width_and_l_over_w(self):
+        from admet.core.droplets import plug_volume_nl
+        from admet.engines.opencv import create_engine
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            video_path = Path(tmpdir) / "droplets.avi"
+            raw_path = Path(tmpdir) / "raw.jsonl"
+            write_synthetic_video(video_path)
+            with JsonlRunSink(raw_path) as sink:
+                result = create_engine(OPENCV_SETTINGS).run(RunJob(
+                    id="job", engine="opencv", action="run_analysis", inputs={"video": video_path}, sink=sink,
+                    settings={"microns_per_pixel": 2.0, "fps": 30.0, "min_area": 100, "channel_width_um": 30.0}))
+            rows = [json.loads(line) for line in raw_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            default = create_engine(OPENCV_SETTINGS)._config_from_settings({"video_path": str(video_path)},
+                                                                           cache_dir=None)
+
+        track, = [row["values"] for row in rows if row["kind"] == "track"]
+        diameter = track["mean_diameter_um"]                                        # the projected one, kept
+        self.assertAlmostEqual(diameter, 2 * 22, delta=6)                         # a round droplet, ~22 px at 2 µm/px:
+        self.assertAlmostEqual(track["length_um"], diameter, delta=0.15 * diameter)   # as long as it is wide
+        self.assertAlmostEqual(track["width_um"], diameter, delta=0.15 * diameter)
+        self.assertEqual(track["length_um"], track["length_px"] * 2)            # the median sub-pixel length
+        self.assertEqual(track["width_um"], track["height_px"] * 2)
+        self.assertAlmostEqual(track["l_over_w"], track["length_um"] / 30.0)      # over the channel's width
+        self.assertAlmostEqual(track["plug_volume_nl"], plug_volume_nl(track["length_um"], track["width_um"], 30.0))
+        self.assertEqual(result.metadata["channel_width_um"], 30.0)
+        self.assertAlmostEqual(result.metadata["mean_l_over_w"], track["l_over_w"])
+        self.assertEqual(default["analysis"]["channel_width_um"], 125.0)       # none given: the chip's
+
     def test_a_fast_train_is_counted_once_per_droplet_despite_dimming(self):
         """90 px a frame with 114 px between droplets, satellites, and a lamp fading 10 %."""
         from admet.engines.opencv import create_engine
