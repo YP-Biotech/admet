@@ -2,7 +2,9 @@
 
 A job is a Python script sent over HTTP. It runs inside the agent with the rig's ADMET service in
 hand (``service``), a folder of its own for what it writes (``out``), ``check()`` to stop early when
-the job is cancelled, and ``RESULT`` for what it hands back. Its printed lines and log come back
+the job is cancelled, and ``RESULT`` for what it hands back; ``rig`` holds the built-in commands
+(admet.rig_commands) and ``wait_for_user(message)`` waits for the person at the rig to press Enter
+in the agent's console or for ``POST /jobs/<id>/continue``. Its printed lines and log come back
 with it. Every request carries the agent's token; every job is kept with its script.
 
 The liquid budget is the agent's, not the script's: it counts what the flow sensors deliver on each
@@ -61,7 +63,20 @@ class Budget:
         self._last: dict[int, float] = {}
         self._source: Any = None
         self.tripped: list[str] = []
+        self.on_hold = False
         self.lock = threading.Lock()
+
+    @contextlib.contextmanager
+    def paused(self) -> Any:
+        """Nothing counted while inside (a wash's IPA and air are not the reservoirs' liquid);
+        as it was afterwards."""
+        with self.lock:
+            before, self.on_hold = self.on_hold, True
+        try:
+            yield self
+        finally:
+            with self.lock:
+                self.on_hold = before
 
     def update(self, source: Any, volumes: dict[int, float]) -> list[str]:
         """Add what each sensor delivered since the last reading; the channels now over their share.
@@ -74,7 +89,7 @@ class Budget:
                 name = CHANNELS.get(index)
                 previous = self._last.get(index, volume)
                 self._last[index] = volume
-                if name in self.used and volume > previous:
+                if name in self.used and volume > previous and not self.on_hold:
                     self.used[name] += volume - previous
             over = [name for name in self.limits if self.used[name] >= self.limits[name]]
             for name in over:
@@ -105,10 +120,13 @@ class Job:
     cancel: threading.Event = field(default_factory=threading.Event)
     thumbnails: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    waiting: str = ""                             # what the job waits for the person at the rig to do
+    proceed: threading.Event = field(default_factory=threading.Event)
 
     def summary(self, *, lines: int = 200) -> dict[str, Any]:
         files = sorted(p.name for p in self.folder.iterdir() if p.is_file()) if self.folder.is_dir() else []
-        return {"id": self.id, "name": self.name, "state": self.state, "submitted_at": self.submitted_at,
+        return {"id": self.id, "name": self.name, "state": self.state, "waiting": self.waiting,
+                "submitted_at": self.submitted_at,
                 "started_at": self.started_at, "ended_at": self.ended_at, "error": self.error,
                 "result": self.result, "output": self.output[-lines:], "files": files, "thumbnails": self.thumbnails,
                 "warnings": self.warnings}
@@ -270,6 +288,21 @@ class Agent:
             self.estop("job cancelled")
         return job
 
+    def proceed(self, job_id: str) -> Job:
+        """The person at the rig has done what the job waits for."""
+        job = self.jobs[job_id]
+        if not job.waiting:
+            raise RuntimeError(f"job {job.name} is not waiting")
+        job.proceed.set()
+        return job
+
+    def read_console(self, readline: Any) -> None:
+        """Each line READLINE gives (Enter in the agent's console) lets the waiting job go on."""
+        for _line in iter(readline, ""):
+            job = self.current
+            if job is not None and job.waiting:
+                job.proceed.set()
+
     def estop(self, reason: str) -> dict[str, Any]:
         try:
             return self.service.emergency_stop(reason)
@@ -289,8 +322,33 @@ class Agent:
             if job.cancel.is_set():
                 raise Cancelled("cancelled")
 
+        def wait_for_user(message: str, timeout_s: float | None = None) -> bool:
+            """Wait for the person at the rig: Enter in the agent's console or `rig.py continue`.
+            Whether they answered before TIMEOUT_S."""
+            job.proceed.clear()
+            job.waiting = message
+            say("=" * 72)
+            say(f">>> {job.name} waits: {message}")
+            say(f">>> press Enter here, or from the Mac: tools/rig.py continue {job.id}")
+            say("=" * 72)
+            print(f"waiting: {message}")
+            end = time.monotonic() + timeout_s if timeout_s is not None else None
+            try:
+                while not job.proceed.wait(0.2):
+                    check()
+                    if end is not None and time.monotonic() >= end:
+                        return False
+                print("continued")
+                return True
+            finally:
+                job.waiting = ""
+
+        from admet import rig_commands
+
         namespace = {"__name__": "__job__", "service": self.service, "out": job.folder, "check": check,
-                     "budget": self.budget, "RESULT": None}
+                     "budget": self.budget, "wait_for_user": wait_for_user, "RESULT": None}
+        namespace["rig"] = rig_commands.bind(rig_commands.Context(self.service, job.folder, check, self.budget,
+                                                                  wait_for_user))
         handler = _LogLines(job)
         logging.getLogger("admet").addHandler(handler)
         state = "failed"                                   # the job ends once its recordings are settled
@@ -430,7 +488,9 @@ class Agent:
         state: dict[str, Any] = {}
         with contextlib.suppress(Exception):
             state = self.service.state()
-        return {"budget": self.budget.as_dict(), "current": self.current.id if self.current else None,
+        current = self.current
+        return {"budget": self.budget.as_dict() | {"paused": self.budget.on_hold},
+                "current": current.id if current else None, "waiting": current.waiting if current else "",
                 "queued": [j.id for j in self._queue], "state": _plain(state),
                 "jobs": [{"id": j.id, "name": j.name, "state": j.state} for j in list(self.jobs.values())[-20:]]}
 
@@ -602,6 +662,8 @@ def handler_for(agent: Agent) -> type[BaseHTTPRequestHandler]:
                     return self._send(201, {"id": job.id})
                 if len(parts) == 3 and parts[0] == "jobs" and parts[2] == "cancel":
                     return self._send(200, agent.cancel(parts[1]).summary())
+                if len(parts) == 3 and parts[0] == "jobs" and parts[2] == "continue":
+                    return self._send(200, agent.proceed(parts[1]).summary())
                 if parts == ["estop"]:
                     for job in [agent.current] if agent.current else []:
                         job.cancel.set()

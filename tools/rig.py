@@ -2,6 +2,11 @@
 
     export ADMET_RIG_URL=http://192.168.1.50:8765 ADMET_RIG_TOKEN=...
     uv run python tools/rig.py run tools/newtest.py      # send, follow, download into rig_jobs/<id>/
+    uv run python tools/rig.py stepped --pressures "790,410,520;790,360,470" --hold 10
+    uv run python tools/rig.py stepped --flows "300,40,40" --hold 30 --method outline
+    uv run python tools/rig.py wash                      # IPA, wait for empty tubes, dry, off
+    uv run python tools/rig.py setup --minutes 3         # rest, live window on the rig's screen
+    uv run python tools/rig.py continue JOB_ID           # the person at the rig has done what it waits for
     uv run python tools/rig.py status
     uv run python tools/rig.py cancel JOB_ID
     uv run python tools/rig.py estop
@@ -33,15 +38,48 @@ def call(method: str, path: str, body: dict | None = None, *, raw: bool = False)
     return payload if raw else json.loads(payload)
 
 
-def run(script: Path, name: str, out: Path) -> int:
-    job = call("POST", "/jobs", {"script": script.read_text(encoding="utf-8"), "name": name or script.stem})["id"]
+def triples(text: str) -> list[tuple[float, float, float]]:
+    """Steps of three values from text like o,m1,m2;o,m1,m2."""
+    steps = []
+    for part in filter(None, (p.strip() for p in text.split(";"))):
+        values = tuple(float(v) for v in part.split(","))
+        if len(values) != 3:
+            raise ValueError(f"a step is three values, oil,m1,m2, not {part!r}")
+        steps.append(values)
+    if not steps:
+        raise ValueError("no steps given")
+    return steps
+
+
+def command_script(args: argparse.Namespace) -> str:
+    """The one-line job a built-in command is."""
+    if args.command == "stepped":
+        mode, steps = ("flow", triples(args.flows)) if args.flows else ("pressure", triples(args.pressures))
+        given = f"steps={steps!r}, mode={mode!r}, hold_s={args.hold!r}, qc_method={args.method!r}, label={args.label!r}"
+        if args.no_record:
+            given += ", record=False"
+        return f"RESULT = rig.stepped({given})\n"
+    if args.command == "wash":
+        return (f"RESULT = rig.wash(ipa_flows={triples(args.ipa)[0]!r}, ipa_s={args.ipa_s!r}, "
+                f"dry_pressures={triples(args.dry)[0]!r}, dry_s={args.dry_s!r})\n")
+    if args.command == "setup":
+        return f"RESULT = rig.setup(minutes={args.minutes!r}, qc_method={args.method!r})\n"
+    raise ValueError(f"{args.command} is no built-in command")
+
+
+def run(script: str, name: str, out: Path) -> int:
+    job = call("POST", "/jobs", {"script": script, "name": name})["id"]
     print(f"job {job}", flush=True)
-    shown = 0
+    shown, waiting = 0, ""
     while True:
         state = call("GET", f"/jobs/{job}?since={shown}")
         for line in state["output"]:
             print(line, flush=True)
         shown = state["output_count"]
+        if state.get("waiting") and state["waiting"] != waiting:
+            print(f">>> waiting at the rig: {state['waiting']}\n>>> Enter there, or: tools/rig.py continue {job}",
+                  flush=True)
+        waiting = state.get("waiting", "")
         if state["state"] in ("done", "failed", "cancelled"):
             break
         time.sleep(1)
@@ -58,13 +96,32 @@ def run(script: Path, name: str, out: Path) -> int:
     return 0 if state["state"] == "done" else 1
 
 
-def main() -> int:
+def parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
     r = sub.add_parser("run")
     r.add_argument("script", type=Path)
-    r.add_argument("--name", default="")
-    r.add_argument("--out", type=Path, default=Path("rig_jobs"))
+    s = sub.add_parser("stepped", help="steps of three pressures or flows, one recording, back to rest")
+    given = s.add_mutually_exclusive_group(required=True)
+    given.add_argument("--pressures", help='mbar per step, oil,m1,m2: "790,410,520;790,360,470"')
+    given.add_argument("--flows", help='uL/min per step, oil,m1,m2: "300,40,40;300,60,60"')
+    s.add_argument("--hold", type=float, default=10.0, help="s each step is held (default 10)")
+    s.add_argument("--method", default="caps", choices=("caps", "outline"), help="live QC method (default caps)")
+    s.add_argument("--label", default="stepped", help="the recording's label")
+    s.add_argument("--no-record", action="store_true", help="no camera, no recording")
+    w = sub.add_parser("wash", help="IPA, wait for empty tubes, air to dry, then every channel at 0")
+    w.add_argument("--ipa", default="300,80,80", help="IPA flows, uL/min, oil,m1,m2 (default 300,80,80)")
+    w.add_argument("--ipa-s", type=float, default=60.0, help="s of IPA (default 60)")
+    w.add_argument("--dry", default="2000,2000,2000", help="drying pressures, mbar (default 2000,2000,2000)")
+    w.add_argument("--dry-s", type=float, default=120.0, help="s of drying (default 120)")
+    u = sub.add_parser("setup", help="the chip at rest and a live window on the rig's screen")
+    u.add_argument("--minutes", type=float, default=3.0)
+    u.add_argument("--method", default="caps", choices=("caps", "outline"))
+    for command in (r, s, w, u):
+        command.add_argument("--name", default="")
+        command.add_argument("--out", type=Path, default=Path("rig_jobs"))
+    n = sub.add_parser("continue", help="the person at the rig has done what the job waits for")
+    n.add_argument("job")
     sub.add_parser("status")
     sub.add_parser("estop")
     c = sub.add_parser("cancel")
@@ -72,10 +129,22 @@ def main() -> int:
     g = sub.add_parser("get")
     g.add_argument("path")
     g.add_argument("out", nargs="?")
-    args = parser.parse_args()
+    return parser
+
+
+def main() -> int:
+    args = parser().parse_args()
     if args.command == "run":
-        return run(args.script, args.name, args.out)
-    if args.command == "status":
+        return run(args.script.read_text(encoding="utf-8"), args.name or args.script.stem, args.out)
+    if args.command in ("stepped", "wash", "setup"):
+        try:
+            script = command_script(args)
+        except ValueError as exc:
+            sys.exit(str(exc))
+        return run(script, args.name or args.command, args.out)
+    if args.command == "continue":
+        print(json.dumps(call("POST", f"/jobs/{args.job}/continue", {}), indent=1))
+    elif args.command == "status":
         print(json.dumps(call("GET", "/status"), indent=1))
     elif args.command == "estop":
         print(json.dumps(call("POST", "/estop", {}), indent=1))

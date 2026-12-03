@@ -3,6 +3,7 @@
 import csv
 import io
 import json
+import queue
 import shutil
 import sys
 import tempfile
@@ -262,6 +263,65 @@ for run_id in ("20261201_120000_a", "20261201_120100_b"):
         while "console lines dropped" not in stuck.getvalue() and time.monotonic() < end:
             time.sleep(0.05)
         self.assertIn("console lines dropped", stuck.getvalue())
+
+    def waiting(self, job_id, seconds=10):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            job = json.loads(self.call("GET", f"/jobs/{job_id}")[1])
+            if job["waiting"]:
+                return job
+            time.sleep(0.05)
+        self.fail("the job never waited")
+
+    def test_a_job_waits_for_the_person_at_the_rig_until_continued_or_cancelled(self):
+        agent = self.start()
+        job_id = self.submit("RESULT = wait_for_user('swap the tubes')")
+        self.assertEqual(self.waiting(job_id)["waiting"], "swap the tubes")
+        self.assertEqual(json.loads(self.call("GET", "/status")[1])["waiting"], "swap the tubes")
+        self.assertEqual(self.call("POST", f"/jobs/{job_id}/continue", {})[0], 200)
+        job = self.wait(job_id)
+        self.assertEqual((job["state"], job["result"], job["waiting"]), ("done", True, ""))
+        self.assertEqual(self.call("POST", f"/jobs/{job_id}/continue", {})[0], 409)        # no longer waiting
+
+        job_id = self.submit("wait_for_user('swap the tubes')")
+        self.waiting(job_id)
+        self.call("POST", f"/jobs/{job_id}/cancel", {})
+        self.assertEqual(self.wait(job_id)["state"], "cancelled")
+
+        lines = queue.Queue()
+        threading.Thread(target=agent.read_console, args=(lines.get,), daemon=True).start()
+        job_id = self.submit("RESULT = wait_for_user('swap the tubes')")
+        self.waiting(job_id)
+        lines.put("\n")                                                                     # Enter at the rig
+        self.assertEqual(self.wait(job_id)["result"], True)
+        lines.put("")
+
+    def test_a_wash_counts_no_liquid_waits_for_empty_tubes_and_ends_at_zero(self):
+        from admet import rig_commands
+
+        agent = self.start(parse_budget("oil=0.5,m1=0.5,m2=0.5"))
+        simulator = {"oil_l_calibration": "IPA", "cells_m_calibration": "H2O", "beads_m_calibration": "H2O"}
+        with mock.patch.object(agent.service, "run", wraps=agent.service.run) as run, \
+                mock.patch.object(rig_commands, "rig_corrections", return_value=simulator) as corrections:  # simulated M units have no IPA table
+            job_id = self.submit("RESULT = rig.wash(ipa_s=1.5, dry_s=0.5, simulated=True)")
+            job = self.waiting(job_id)
+            self.assertIn("EMPTY tube", job["waiting"])
+            self.assertTrue(agent.budget.on_hold)
+            self.call("POST", f"/jobs/{job_id}/continue", {})
+            job = self.wait(job_id)
+        self.assertEqual(job["state"], "done", job["error"])
+        self.assertEqual(corrections.call_args.kwargs, {"table": "IPA"})
+        self.assertEqual(agent.budget.tripped, [])
+        self.assertFalse(agent.budget.on_hold)
+        self.assertEqual([phase["phase"] for phase in job["result"]["phases"]], ["ipa", "dry"])
+        self.assertGreater(job["result"]["phases"][0]["flows"][0], 0)                        # IPA did flow
+        actions = [(c.args[1], c.args[2]) for c in run.call_args_list if c.args[1].startswith("set_channel")]
+        self.assertEqual(actions[:3], [("set_channel_flow", {"channel_index": i, "channel_flow_ul_min": f})
+                                       for i, f in enumerate((300.0, 80.0, 80.0))])
+        self.assertEqual(actions[-3:], [("set_channel_pressure", {"channel_index": i, "channel_pressure_mbar": 0.0})
+                                        for i in range(3)])
+        self.assertFalse(agent.service.state()["fluidics"])
+        self.assertIn("wash: every channel at 0, fluidics released: off", job["output"])
 
     def test_quick_edit_is_left_alone_off_windows_and_without_a_console(self):
         with mock.patch.object(sys, "platform", "darwin"):
