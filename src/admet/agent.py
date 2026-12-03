@@ -8,22 +8,27 @@ with it. Every request carries the agent's token; every job is kept with its scr
 The liquid budget is the agent's, not the script's: it counts what the flow sensors deliver on each
 channel and, once a channel has given its share, zeroes every channel, stops the job and refuses
 any job after it. After each job every video the job recorded becomes a grid of 64 of its frames
-and the video is removed (unless the agent keeps videos); everything else the run wrote stays.
+and the video is removed (unless the agent keeps videos); everything else the run wrote stays. Each
+run the job recorded leaves, in its folder and copied to the job's, its grid, data.csv (its timeline
+with the video frame of each row) and report.png (pressures, flows and live QC over time).
 """
 
 from __future__ import annotations
 
 import contextlib
+import csv
 import io
 import json
 import logging
+import queue
+import shutil
 import sys
 import threading
 import time
 import traceback
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -34,6 +39,10 @@ log = logging.getLogger(__name__)
 CHANNELS = {0: "oil", 1: "m1", 2: "m2"}          # sensor index -> its name in --budget
 DEFAULT_BUDGET = {"oil": 4000.0, "m1": 700.0, "m2": 700.0}
 OUTPUT_LINES = 2000                               # lines of a job's output kept
+CONSOLE_LINES = 1000                              # lines waiting for the console before more are dropped
+STD_INPUT_HANDLE = -10
+ENABLE_QUICK_EDIT_MODE = 0x40
+ENABLE_EXTENDED_FLAGS = 0x80
 
 
 class Cancelled(Exception):
@@ -100,12 +109,84 @@ class Job:
                 "result": self.result, "output": self.output[-lines:], "files": files, "thumbnails": self.thumbnails}
 
 
+class Console:
+    """Lines for the agent's console, written by a thread of their own: a console that stops taking
+    them (a selection in a Windows console pauses it) never stops a job. While the console is stuck
+    and the queue is full, lines are dropped, and how many is said once it takes lines again."""
+
+    def __init__(self, stream: Any = None, size: int = CONSOLE_LINES) -> None:
+        self._stream = stream
+        self._lines: queue.Queue[str] = queue.Queue(size)
+        self._dropped = 0
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+
+    def put(self, line: str) -> None:
+        with self._lock:
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._write, name="AgentConsole", daemon=True)
+                self._thread.start()
+        try:
+            self._lines.put_nowait(line)
+        except queue.Full:
+            with self._lock:
+                self._dropped += 1
+
+    def _write(self) -> None:
+        while True:
+            line = self._lines.get()
+            self._print(line)
+            if self._lines.empty():
+                with self._lock:
+                    dropped, self._dropped = self._dropped, 0
+                if dropped:
+                    self._print(f"[{datetime.now():%H:%M:%S}] ({dropped} console lines dropped while the console "
+                                f"was paused; the jobs' output keeps them)\n")
+
+    def _print(self, text: str) -> None:
+        console = self._stream if self._stream is not None else sys.__stdout__
+        if console is None:
+            return
+        try:
+            console.write(text)
+            console.flush()
+        except Exception:
+            pass
+
+
+_CONSOLE = Console()
+
+
 def say(text: str) -> None:
-    """A line on the agent's own console, for whoever stands at the rig."""
-    console = sys.__stdout__
-    if console is not None:
-        console.write(f"[{datetime.now():%H:%M:%S}] {text}\n")
-        console.flush()
+    """A line on the agent's own console, for whoever stands at the rig; it never waits for the console."""
+    _CONSOLE.put(f"[{datetime.now():%H:%M:%S}] {text}\n")
+
+
+def quick_edit_off() -> bool:
+    """QuickEdit switched off in the agent's Windows console, so a click in it selects nothing and
+    never pauses the agent; whether it was. Nothing elsewhere, or without a console."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+        kernel32.GetStdHandle.argtypes = [wintypes.DWORD]
+        kernel32.GetStdHandle.restype = wintypes.HANDLE
+        kernel32.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetConsoleMode.restype = wintypes.BOOL
+        kernel32.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.SetConsoleMode.restype = wintypes.BOOL
+        handle = kernel32.GetStdHandle(STD_INPUT_HANDLE & 0xFFFFFFFF)
+        if not handle or handle == ctypes.c_void_p(-1).value:
+            return False
+        mode = wintypes.DWORD()
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return False
+        return bool(kernel32.SetConsoleMode(handle, (mode.value & ~ENABLE_QUICK_EDIT_MODE) | ENABLE_EXTENDED_FLAGS))
+    except (AttributeError, OSError, ValueError):
+        return False
 
 
 class _Lines(io.TextIOBase):
@@ -213,7 +294,7 @@ class Agent:
             logging.getLogger("admet").removeHandler(handler)
             job.ended_at = datetime.now().isoformat(timespec="seconds")
             try:
-                job.thumbnails = self._settle_videos(runs_before, started)
+                job.thumbnails = self._settle_videos(job, runs_before, started)
             except Exception:
                 log.exception("videos of job %s could not be settled", job.id)
             (job.folder / "job.json").write_text(json.dumps(job.summary(lines=OUTPUT_LINES), indent=1, default=str),
@@ -227,28 +308,54 @@ class Agent:
         runs = Path(self.home.data_dir) / "runs"
         return {p.name for p in runs.iterdir()} if runs.is_dir() else set()
 
-    def _settle_videos(self, before: set[str], started: float) -> list[str]:
-        """Each video the job's runs recorded becomes a grid of its frames; the video goes unless kept."""
+    def _settle_videos(self, job: Job, before: set[str], started: float) -> list[str]:
+        """Each run the job recorded gets its review files: each video's grid of frames (the video
+        gone unless kept), data.csv and report.png, in the run's folder and copied to the job's,
+        under plain names. The grids' names in the job's folder."""
+        from admet.core.run_report import draw_run_report
+        from admet.core.rundb import timeline_rows
+        from admet.core.runs import RUN_ID
         from admet.core.thumbnails import frame_grid
+        from admet.engines.acquisition.camera.tags import read_recording_tag
         from admet.engines.acquisition.camera.video import wait_for_writers
 
         wait_for_writers(120)
         runs = Path(self.home.data_dir) / "runs"
+        folders = [folder for folder in sorted(runs.iterdir() if runs.is_dir() else [])
+                   if folder.is_dir() and RUN_ID.fullmatch(folder.name)
+                   and not (folder.name in before and folder.stat().st_mtime < started)]
         made = []
-        for folder in (runs.iterdir() if runs.is_dir() else []):
-            if folder.name in before and folder.stat().st_mtime < started:
-                continue
-            for video in sorted(folder.glob("*.avi")):
-                if video.stat().st_mtime < started:
-                    continue
+        for folder in folders:
+            prefix = "" if len(folders) == 1 else f"{folder.name}."
+            videos = [video for video in sorted(folder.glob("*.avi")) if video.stat().st_mtime >= started]
+            spans, grids = [], []
+            for video in videos:
+                spans.append(_video_span(video, read_recording_tag(video)))
                 try:
-                    made.append(str(frame_grid(video).relative_to(self.home.data_dir)))
+                    grids.append(frame_grid(video, folder / "grid.png" if len(videos) == 1 else None))
                 except Exception as exc:
                     log.warning("no frame grid for %s: %s", video.name, exc)
                     continue
                 if not self.keep_videos:
                     video.unlink(missing_ok=True)
+            reviews = []
+            try:
+                timeline = self._timeline_of(folder)
+                rows = timeline_rows(timeline)
+                if rows:
+                    reviews.append(_write_data(timeline, rows, [span for span in spans if span], folder / "data.csv"))
+                    reviews.append(draw_run_report(rows, folder / "report.png", title=folder.name))
+            except Exception as exc:
+                log.warning("no data.csv or report.png for run %s: %s", folder.name, exc)
+            for path in grids + reviews:
+                shutil.copyfile(path, job.folder / f"{prefix}{path.name}")
+            made += [f"{prefix}{grid.name}" for grid in grids]
         return made
+
+    def _timeline_of(self, folder: Path) -> Any:
+        """Where a run's timeline is: its run.db once sealed, else its place in control.db."""
+        sealed = folder / "run.db"
+        return sealed if sealed.is_file() else self.service.runs.open(folder.name).ref
 
     def worker(self) -> None:
         while not self._stop.is_set():
@@ -295,6 +402,66 @@ class Agent:
         self._stop.set()
         with self._wake:
             self._wake.notify_all()
+
+
+def _video_span(video: Path, tag: dict[str, Any] | None) -> tuple[str, datetime, float, int] | None:
+    """A video's name, the wall time of its first frame, its frame rate and frame count, from its tag."""
+    tag = tag or {}
+    try:
+        first = datetime.fromisoformat(str(tag["first_frame_at"]))
+        fps = float(tag.get("acquisition_fps") or 0.0)
+        frames = int(tag.get("frames_written") or 0) or _frame_count(video)
+    except (KeyError, TypeError, ValueError):
+        return None
+    return (video.name, first, fps, frames) if fps > 0 and frames > 0 else None
+
+
+def _frame_count(video: Path) -> int:
+    import cv2
+
+    capture = cv2.VideoCapture(str(video))
+    try:
+        return int(capture.get(cv2.CAP_PROP_FRAME_COUNT)) if capture.isOpened() else 0
+    finally:
+        capture.release()
+
+
+def _write_data(timeline: Any, rows: list[dict[str, str]], spans: list[tuple[str, datetime, float, int]],
+                out: Path) -> Path:
+    """A run's timeline as CSV: seconds from its first row, the row's kind, every timeline column,
+    and the video and frame taken at the row's wall time (empty outside every video)."""
+    from admet.core.rundb import timeline_columns
+
+    columns = timeline_columns(timeline)
+    origin = next((float(row["elapsed_s"]) for row in rows if row.get("elapsed_s")), None)
+    with out.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["t_s", "kind", *columns, "video", "frame"])
+        for row in rows:
+            elapsed = row.get("elapsed_s")
+            t_s = f"{float(elapsed) - origin:.3f}" if elapsed and origin is not None else ""
+            video, frame = _frame_at(row.get("timestamp", ""), spans)
+            writer.writerow([t_s, "qc" if row.get("state") else "fluidics", *(row.get(c, "") for c in columns),
+                             video, frame])
+    return out
+
+
+def _frame_at(timestamp: str, spans: list[tuple[str, datetime, float, int]]) -> tuple[str, Any]:
+    """The video and the frame index taken at a "%H:%M:%S.fff" wall time; empty outside every video."""
+    try:
+        clock = datetime.strptime(timestamp, "%H:%M:%S.%f").time()
+    except ValueError:
+        return "", ""
+    for name, first, fps, frames in spans:
+        moment = datetime.combine(first.date(), clock)
+        if moment - first > timedelta(hours=12):
+            moment -= timedelta(days=1)
+        elif first - moment > timedelta(hours=12):
+            moment += timedelta(days=1)
+        index = int((moment - first).total_seconds() * fps)
+        if moment >= first and index < frames:
+            return name, index
+    return "", ""
 
 
 def _headline(script: str) -> str:
