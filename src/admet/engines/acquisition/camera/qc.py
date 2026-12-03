@@ -163,14 +163,19 @@ class BurstQC:
             self._background = percentile_background(list(self._frames))
             self._bursts_since_background = 0
         self._bursts_since_background += 1
-        found = [detect(frame, self._background, self.detection)["properties"] for frame in frames]
+        results = [detect(frame, self._background, self.detection) for frame in frames]
+        found = [result["properties"] for result in results]
+        if all("fronts" in result for result in results):          # caps: every droplet by its front cap
+            marks = [[(x, 0.0) for x in result["fronts"]] for result in results]
+            gaps = [b - a for xs in (sorted(r["fronts"]) for r in results) for a, b in zip(xs, xs[1:])]
+        else:
+            marks = [[(p["centroid_x"], p["centroid_y"]) for p in properties] for properties in found]
+            gaps = [gap for properties in found for gap in spacings(properties)]
         shifts = []
-        for previous, current in zip(found, found[1:]):
-            shift = train_shift([(p["centroid_x"], p["centroid_y"]) for p in previous],
-                                [(p["centroid_x"], p["centroid_y"]) for p in current])
+        for previous, current in zip(marks, marks[1:]):
+            shift = train_shift(previous, current)
             if shift is not None and shift[0] > 0:
                 shifts.append(shift[0])
-        gaps = [gap for properties in found for gap in spacings(properties)]
         speed = float(median(shifts)) if shifts else 0.0
         spacing = float(median(gaps)) if gaps else 0.0
         rate = speed * fps / spacing if speed and spacing and fps else 0.0

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from admet.core.engine import Param, ParamKind, ParamSchema
+from admet.core.engine import Param, ParamKind, ParamOption, ParamSchema
 
 
 OPENCV_SETTINGS = ParamSchema(
@@ -14,6 +14,10 @@ OPENCV_SETTINGS = ParamSchema(
         Param("roi_y", "ROI Y", ParamKind.INTEGER, default=0, minimum=0),
         Param("roi_width", "ROI Width", ParamKind.INTEGER, default=0, minimum=0),
         Param("roi_height", "ROI Height", ParamKind.INTEGER, default=0, minimum=0),
+        Param("detection_method", "Detection", ParamKind.CHOICE, default="outline",
+              options=(ParamOption("outline", "Outline"), ParamOption("caps", "Caps (plugs)")),
+              description="Outline: each droplet's closed rim. Caps: front and rear caps along the channel, for plugs "
+                          "longer than the channel is wide; needs both walls in view"),
         Param("k_sigma", "Threshold, x noise", ParamKind.FLOAT, default=4.0, minimum=1.0,
               description="A pixel is droplet when darker than the background by this many times the noise"),
         Param("satellite_px", "Satellite Size", ParamKind.INTEGER, default=13, minimum=3,

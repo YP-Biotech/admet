@@ -115,6 +115,27 @@ class BurstMeasurementTests(unittest.TestCase):
         self.assertAlmostEqual(summary.rate_hz, 24 / 128 * fps, delta=20)          # 750 a second, the old train gone
         self.assertLess(summary.rate_half, 20)
 
+    def test_with_the_caps_method_a_train_of_plugs_gives_its_rate(self):
+        from tests.test_opencv_engine import channel_with_plugs
+
+        fps, speed, spacing, length = 4000.0, 30, 160, 110
+        background = None
+        qc = BurstQC({"method": "caps"}, microns_per_pixel=2.5)
+        outline = BurstQC({}, microns_per_pixel=2.5)
+        for k in range(4):
+            frames = []
+            for i in range(16):
+                offset = (k * 4000 + i) * speed % spacing
+                fronts = [int(x) for x in np.arange(offset - spacing, 320 + spacing, spacing)]
+                background, frame = channel_with_plugs([(f - length, f) for f in fronts], seed=k * 16 + i)
+                frames.append(frame)
+            sample = qc.analyse(frames, fps, at=float(k))
+            plain = outline.analyse(frames, fps, at=float(k))
+        self.assertAlmostEqual(sample.speed_px_frame, speed, delta=1.0)
+        self.assertAlmostEqual(sample.spacing_px, spacing, delta=3.0)
+        self.assertAlmostEqual(sample.rate_hz, speed / spacing * fps, delta=40)        # 750 a second
+        self.assertEqual(plain.rate_hz, 0.0)                                           # outlines see no plugs
+
     def test_the_first_bursts_are_settling_and_the_count_restarts_with_the_log(self):
         qc = BurstQC({"min_area": 800})
         qc.analyse(train_burst(0), 4000.0, at=0.0)

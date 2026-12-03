@@ -11,6 +11,9 @@ lines and specks off the main droplets.
 When the background shows the channel's two walls, only the rows between them are looked at:
 a droplet that fills the channel touches the wall lines, and joined to them its outline would
 reach the frame's edge and be taken for one cut off. Between the walls nothing is cut off.
+
+That is the "outline" method. The "caps" method (caps.py) reads the channel by its droplets' caps
+instead, for plugs longer than the channel is wide; it needs both walls and falls back to outlines.
 """
 
 from __future__ import annotations
@@ -20,6 +23,7 @@ from typing import Any
 import cv2
 import numpy as np
 
+from admet.engines.opencv.caps import detect_caps
 from admet.engines.opencv.scale import wall_rows
 
 DEFAULTS: dict[str, Any] = {
@@ -35,7 +39,10 @@ DEFAULTS: dict[str, Any] = {
     "border": 3,             # px: a droplet this close to the top or bottom edge is cut off
     "blur": 3,
     "between_walls": True,   # look only between the channel's walls when the background shows them
+    "method": "outline",     # "outline": closed rims; "caps": front and rear caps along the channel, for plugs
 }
+
+METHODS = ("outline", "caps")
 
 WALL_LINE_PX = 1             # rows either side of a wall's centre that are the wall line itself
 
@@ -77,7 +84,13 @@ def detect(frame: np.ndarray, background: np.ndarray, config: dict[str, Any] | N
     satellites, the threshold and noise, and the images matched, darker, mask, bodies.
     """
     cfg = {**DEFAULTS, **(config or {})}
+    if cfg["method"] not in METHODS:
+        raise ValueError(f"detection method {cfg['method']!r} is not one of {', '.join(METHODS)}")
     matched = match_brightness(frame, background)
+    if cfg["method"] == "caps":
+        walls = wall_rows(background)
+        if walls is not None:
+            return _by_caps(frame, matched, background, walls, cfg)
     darker = cv2.subtract(background, matched)              # clipped at 0: only darker than background counts
     blur = int(cfg["blur"])
     if blur > 1:
@@ -128,7 +141,30 @@ def detect(frame: np.ndarray, background: np.ndarray, config: dict[str, Any] | N
         if 15 <= area < float(cfg["min_area"]) and low < x and x + w < high:
             satellites.append({"area": area, "centroid_x": x + w / 2, "centroid_y": y + h / 2, "contour": contour})
     return {"properties": droplets, "contours": contours, "rejected": rejected, "satellites": satellites, "sigma": sigma,
-            "threshold": threshold, "window": (low, high), "completed": completed, "walls": walls,
+            "threshold": threshold, "window": (low, high), "completed": completed, "walls": walls, "method": "outline",
+            "images": {"matched": matched, "darker": darker, "mask": mask, "bodies": bodies}}
+
+
+def _by_caps(frame: np.ndarray, matched: np.ndarray, background: np.ndarray, walls: tuple[float, float],
+             cfg: dict[str, Any]) -> dict[str, Any]:
+    """The caps method's result in the outline method's shape, its front caps beside it."""
+    found = detect_caps(matched, background, walls, float(cfg["k_sigma"]), float(cfg["min_threshold"]), WALL_LINE_PX)
+    top, bottom = found["band"]
+    darker = np.zeros(frame.shape[:2], np.uint8)
+    mask = np.zeros(frame.shape[:2], np.uint8)
+    darker[top:bottom][found["darker"]] = 255
+    mask[top:bottom][found["differs"]] = 255
+    bodies = np.zeros(frame.shape[:2], np.uint8)
+    contours = []
+    for droplet in found["droplets"]:
+        x, y, w, h = droplet["bbox_x"], droplet["bbox_y"], droplet["bbox_width"], droplet["bbox_height"]
+        contour = np.array([[[x, y]], [[x + w, y]], [[x + w, y + h]], [[x, y + h]]], np.int32)
+        cv2.fillPoly(bodies, [contour], 255)
+        droplet["contour_points"] = contour.reshape(-1, 2).astype(np.int16)
+        contours.append(contour)
+    return {"properties": found["droplets"], "contours": contours, "rejected": [], "satellites": [],
+            "sigma": found["sigma"], "threshold": found["threshold"], "window": window(frame.shape[1], cfg),
+            "completed": 0, "walls": walls, "fronts": found["fronts"], "method": "caps",
             "images": {"matched": matched, "darker": darker, "mask": mask, "bodies": bodies}}
 
 
