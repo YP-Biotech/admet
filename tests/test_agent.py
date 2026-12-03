@@ -154,8 +154,8 @@ writer.release()
         self.assertFalse((folder / "x_step01.avi").exists())
         self.assertTrue((folder / "run.db").exists())
         grid = cv2.imread(str(folder / "grid.png"), cv2.IMREAD_GRAYSCALE)
-        self.assertEqual(grid.shape, (12 * 8, 32 * 8))
-        self.assertGreater(int(np.mean(grid[-12:, -32:])), int(np.mean(grid[:12, 32:64])))     # later frames brighter
+        self.assertEqual(grid.shape, (12 * 8, 32 * 16))                                  # 100 frames of 128 places
+        self.assertGreater(int(np.mean(grid[72:84, 96:128])), int(np.mean(grid[:12, 32:64])))   # frame 99 brighter
         self.assertEqual(agent.jobs[job["id"]].state, "done")
 
     def test_a_video_encoded_after_the_job_ended_still_becomes_its_grid_and_goes(self):
@@ -372,8 +372,9 @@ def write_video(path, frames=20):
     writer.release()
 
 
-def fake_analyser(frames=10, delay=0.0, log=None, fail=None):
-    """An analysis of FRAMES frames, DELAY s each, each frame's start and end in LOG; FAIL raised."""
+def fake_analyser(frames=10, delay=0.0, log=None, fail=None, droplets=300):
+    """An analysis of FRAMES frames, DELAY s each, each frame's start and end in LOG; FAIL raised;
+    DROPLETS at 100 Hz."""
     def analyse(video, fps, optics, wait, progress):
         for i in range(frames):
             wait()
@@ -385,8 +386,9 @@ def fake_analyser(frames=10, delay=0.0, log=None, fail=None):
         if fail:
             raise RuntimeError(fail)
         tracks = [{"droplet_id": i + 1, "first_frame": 10 * i, "last_frame": 10 * i + 5, "mean_diameter_um": 40.0 + i % 3,
-                   "length_px": 20.0, "height_px": 18.0, "speed_mm_s": 3.0} for i in range(300)]
-        return {"tracks": tracks, "frames": 3000, "fps": 1000.0, "microns_per_pixel": 2.0, "scale_source": "optics"}
+                   "length_px": 20.0, "height_px": 18.0, "speed_mm_s": 3.0} for i in range(droplets)]
+        return {"tracks": tracks, "frames": 10 * droplets, "fps": 1000.0, "microns_per_pixel": 2.0,
+                "scale_source": "optics", "channel_width_um": 40.0}
     return analyse
 
 
@@ -419,6 +421,25 @@ class FullAnalysisTests(AgentCase):
             time.sleep(0.05)
         self.assertIn("analysis of 20261201_120000_x/x_step01.avi started", console.getvalue())
         self.assertIn("300 droplets", console.getvalue())
+
+    def test_a_stepped_job_s_steps_are_summarised_in_steps_csv_and_analysis_json(self):
+        self.start(analyse=fake_analyser(droplets=1000))
+        script = RECORD + """
+import json
+(out / "steps.json").write_text(json.dumps({"steps": [{"name": "step 1", "values": [800, 400, 500],
+                                                       "start_s": 0.0, "end_s": 9.0}]}))
+"""
+        job = self.analysed(self.wait(self.submit(script))["id"])
+        folder = Path(self.home.data_dir) / "runs" / "20261201_120000_x"
+        self.assertIn("steps.csv", job["files"])
+        rows = list(csv.DictReader(io.StringIO((folder / "steps.csv").read_text())))
+        self.assertEqual([(r["step"], r["start_s"], r["end_s"], r["droplets"], r["steady"]) for r in rows],
+                         [("step 1", "3.0000", "9.0000", "600", "1")])
+        summary = json.loads((folder / "analysis.json").read_text())
+        self.assertEqual((summary["channel_width_um"], summary["l_over_w"], summary["length_um"]), (40.0, 1.0, 40.0))
+        self.assertEqual(summary["steps"][0]["l_over_w"], 1.0)
+        header = (folder / "tracks.csv").read_text().splitlines()[0].split(",")
+        self.assertTrue({"length_um", "width_um", "l_over_w", "volume_nl"} <= set(header))
 
     def test_the_analysis_pauses_while_a_job_runs_and_goes_on_after_it(self):
         frames = []
@@ -497,6 +518,41 @@ class FullAnalysisTests(AgentCase):
         self.assertAlmostEqual(walls["microns_per_pixel"], 4.0, delta=0.2)
         self.assertEqual((optics["scale_source"], optics["microns_per_pixel"], optics["fps"]), ("optics", 1.5, 100.0))
         self.assertGreaterEqual(len(held), 30)                                           # asked before each frame
+
+
+class GridTests(unittest.TestCase):
+    def test_128_frames_cosine_spaced_are_denser_at_the_start_and_the_end(self):
+        from admet.core.thumbnails import grid_positions
+
+        positions = grid_positions(20000)
+        gaps = np.diff(positions)
+        self.assertEqual((len(positions), positions[0], positions[-1]), (128, 0, 19999))
+        self.assertLess(max(gaps[0], gaps[-1]), gaps[len(gaps) // 2] / 5)
+        self.assertEqual(grid_positions(50), list(range(50)))                           # every frame when fewer
+
+    def test_a_frame_is_tinted_green_only_where_the_live_qc_near_it_passed(self):
+        import cv2
+
+        from admet.core.thumbnails import frame_grid, grid_positions
+
+        with tempfile.TemporaryDirectory() as tmp:
+            video = Path(tmp) / "v.avi"
+            writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"MJPG"), 30, (64, 32), False)
+            for _ in range(400):
+                writer.write(np.full((32, 64), 120, np.uint8))
+            writer.release()
+            qc = [{"kind": "qc", "frame": str(f), "cv_length_percent": "3" if f < 100 else "8", "cv_percent": "1"}
+                  for f in [*range(0, 100, 10), *range(300, 400, 10)]]                  # none from 100 to 290
+            out = frame_grid(video, Path(tmp) / "grid.png", frames=40, columns=8, qc_rows=qc, fps=100.0)
+            plain = frame_grid(video, Path(tmp) / "plain.png", frames=40, columns=8)
+            grid, untinted = cv2.imread(str(out)).astype(int), cv2.imread(str(plain)).astype(int)
+        self.assertEqual(grid.shape, (32 * 5, 64 * 8, 3))
+        for k, index in enumerate(grid_positions(400, 40)):
+            row, column = divmod(k, 8)
+            tile = grid[row * 32 + 16:(row + 1) * 32, column * 64:(column + 1) * 64]
+            green = float(np.mean(tile[:, :, 1] - tile[:, :, 2]))
+            self.assertEqual(green > 20, index <= 190, index)          # CV of L 3 % within 1 s passed
+        self.assertLess(float(np.abs(untinted[:, :, 1] - untinted[:, :, 2]).mean()), 5)
 
 
 class BudgetTests(unittest.TestCase):

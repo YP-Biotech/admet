@@ -9,18 +9,20 @@ with it. Every request carries the agent's token; every job is kept with its scr
 
 The liquid budget is the agent's, not the script's: it counts what the flow sensors deliver on each
 channel and, once a channel has given its share, zeroes every channel, stops the job and refuses
-any job after it. After each job every video the job recorded, once encoded, becomes a grid of 64
-of its frames; a video that gives no grid stays, and the job's warnings say so. Everything else the
-run wrote stays. Each run the job recorded leaves, in its folder and copied to the job's, its grid,
-data.csv (its timeline with the video frame of each row) and report.png (pressures, flows and live
-QC over time).
+any job after it. After each job every video the job recorded, once encoded, becomes a grid of 128
+of its frames, denser towards its start and end, each frame tinted green where the live QC passed
+then; a video that gives no grid stays, and the job's warnings say so. Everything else the run wrote
+stays. Each run the job recorded leaves, in its folder and copied to the job's, its grid, data.csv
+(its timeline with the video frame of each row) and report.png (pressures, flows and live QC over
+time).
 
 Each video with a grid is then measured in full, every frame, by a thread of its own at a lower
 priority and only while no job runs: a job that starts pauses it within a frame, and it goes on once
-the job has ended. It leaves report2.png (the full analysis against the live QC), tracks.csv and
-analysis.json beside the run's other files, and the video is removed (unless the agent keeps
-videos); a video whose analysis fails stays. A video left unmeasured when the agent stopped is
-measured once it starts again.
+the job has ended. It leaves report2.png (the full analysis against the live QC, droplet size as
+L/w), tracks.csv, steps.csv (when the job's steps.json says where its steps were) and analysis.json
+beside the run's other files, and the video is removed (unless the agent keeps videos); a video
+whose analysis fails stays. A video left unmeasured when the agent stopped is measured once it
+starts again.
 """
 
 from __future__ import annotations
@@ -445,6 +447,7 @@ class Agent:
         """Each run the job recorded gets its review files: each video's grid of frames (the video
         gone unless kept), data.csv and report.png, in the run's folder and copied to the job's,
         under plain names. The grids' names in the job's folder."""
+        from admet.core.full_analysis import read_rows
         from admet.core.run_report import draw_run_report
         from admet.core.rundb import timeline_rows
         from admet.core.runs import RUN_ID
@@ -465,26 +468,29 @@ class Agent:
             for name, why in unfinished.items():
                 job.warn(f"no frame grid for {folder.name}/{name}: {why}; what it recorded is kept")
             videos = [video for video in sorted(folder.glob("*.avi")) if video.stat().st_mtime >= started]
-            spans, grids, measured = [], [], []
-            for video in videos:
-                spans.append(_video_span(video, read_recording_tag(video)))
-                if video.name in unfinished:
-                    continue
-                try:
-                    grids.append(frame_grid(video, folder / "grid.png" if len(videos) == 1 else None))
-                except Exception as exc:
-                    job.warn(f"no frame grid for {folder.name}/{video.name}, the video is kept: {exc}")
-                    continue
-                measured.append(video)
-            reviews = []
+            spans = [_video_span(video, read_recording_tag(video)) for video in videos]
+            reviews, framed = [], []
             try:
                 timeline = self._timeline_of(folder)
                 rows = timeline_rows(timeline)
                 if rows:
                     reviews.append(_write_data(timeline, rows, [span for span in spans if span], folder / "data.csv"))
                     reviews.append(draw_run_report(rows, folder / "report.png", title=folder.name))
+                    framed = read_rows(folder / "data.csv")
             except Exception as exc:
                 log.warning("no data.csv or report.png for run %s: %s", folder.name, exc)
+            grids, measured = [], []
+            for video, span in zip(videos, spans):
+                if video.name in unfinished:
+                    continue
+                qc = [row for row in framed if row.get("kind") == "qc" and row.get("video") == video.name]
+                try:
+                    grids.append(frame_grid(video, folder / "grid.png" if len(videos) == 1 else None,
+                                            qc_rows=qc, fps=span[2] if span else 0.0))
+                except Exception as exc:
+                    job.warn(f"no frame grid for {folder.name}/{video.name}, the video is kept: {exc}")
+                    continue
+                measured.append(video)
             for path in grids + reviews:
                 shutil.copyfile(path, job.folder / f"{prefix}{path.name}")
             made += [f"{prefix}{grid.name}" for grid in grids]
@@ -610,7 +616,10 @@ class Agent:
             result = self.analyse(item.video, fps, optics, self._hold,
                                   lambda percent: entry.__setitem__("progress", round(float(percent), 1)))
             self._hold()
-            info = self._write_analysis(item, result, time.monotonic() - started - item.paused_s)
+            info = self._write_analysis(item, result | {"first_frame_at": tag.get("first_frame_at"),
+                                                        "channel_width_um": result.get("channel_width_um")
+                                                        or optics.get("channel_width_um")},
+                                        time.monotonic() - started - item.paused_s)
         except AnalysisStopped:
             entry.update(state="pending", progress=0.0, paused=False)
             self._save(item.job)
@@ -632,29 +641,42 @@ class Agent:
         self._save(item.job)
         steady = info["steady"]
         say(f"analysis of {item.name} done in {info['analysis_s']:.1f} s: {info['total_droplets']} droplets, "
-            f"{steady['rate_hz'] or 0:g} Hz, {steady['diameter_median_um'] or 0:g} um in the steady window; "
-            f"{len(info['sequence']['groups'])} size groups, alternation {info['sequence'].get('alternation_index') or 0:g}")
+            f"{steady['rate_hz'] or 0:g} Hz, L/w {steady['l_over_w'] or 0:g}, CV of L {steady['cv_length_percent'] or 0:g} %"
+            f" in the steady window; {len(info['steps'])} steps, {len(info['sequence']['groups'])} size groups,"
+            f" alternation {info['sequence'].get('alternation_index') or 0:g}")
 
     def _write_analysis(self, item: Analysis, result: dict[str, Any], seconds: float) -> dict[str, Any]:
-        """report2.png, tracks.csv and analysis.json (the last, as the mark the video is measured) in
-        the run's folder, each copied to the job's; the summary."""
-        from admet.core.full_analysis import read_rows, sequence_analysis, summarise, write_tracks
+        """report2.png, tracks.csv, steps.csv (with a stepped job's steps.json) and analysis.json (the
+        last, as the mark the video is measured) in the run's folder, each copied to the job's; the
+        summary. The steps are placed on the video by their wall-clock times against the video's
+        first frame (result's first_frame_at)."""
+        from admet.core.full_analysis import (duration_s, read_rows, read_steps, sequence_analysis, summarise,
+                                              video_steps, write_steps, write_tracks)
         from admet.core.run_report import draw_analysis_report
 
         tracks, fps, frames = list(result.get("tracks") or []), float(result["fps"]), int(result.get("frames") or 0)
         rows = [row for row in read_rows(item.folder / "data.csv") if row.get("video") == item.video.name]
         scale = float(result.get("microns_per_pixel") or 0.0)
+        width = float(result.get("channel_width_um") or 0.0) or None
+        sizes = {"microns_per_pixel": scale or 1.0, "channel_width_um": width}
+        folders = [item.job.folder] if item.job is not None else []
+        document = next((found for found in (read_steps(f / "steps.json") for f in folders + [item.folder]) if found),
+                        None)
+        steps = video_steps(document, result.get("first_frame_at"), duration_s(tracks, fps, frames))
         info = {"run": item.run, "video": item.video.name, "total_droplets": len(tracks), "frames": frames,
                 "fps": fps, "microns_per_pixel": scale, "scale_source": result.get("scale_source", ""),
-                **{key: result[key] for key in ("wall_px", "channel_width_um") if key in result},
+                "channel_width_um": width, **{key: result[key] for key in ("wall_px",) if key in result},
                 "analysis_s": round(seconds, 2), "pipeline_frequency_hz": result.get("frequency_hz"),
-                **summarise(tracks, rows, fps, frames), "sequence": sequence_analysis(tracks, fps, frames, scale or 1.0)}
+                **summarise(tracks, rows, fps, frames, steps=steps, **sizes),
+                "sequence": sequence_analysis(tracks, fps, frames, scale or 1.0)}
         notes = [f"scale {scale:.4g} um/px from {info['scale_source']}",
                  f"{frames} frames at {fps:g} fps, analysed in {seconds:.1f} s"]
-        written = [write_tracks(tracks, fps, item.folder / f"{item.stem}tracks.csv"),
+        written = [write_tracks(tracks, fps, item.folder / f"{item.stem}tracks.csv", **sizes),
                    draw_analysis_report(tracks, rows, fps, item.folder / f"{item.stem}report2.png",
                                         title=f"{item.run}  {item.video.name}  full analysis", frames=frames,
-                                        notes=notes, microns_per_pixel=scale or 1.0)]
+                                        notes=notes, steps=steps, **sizes)]
+        if info["steps"]:
+            written.append(write_steps(info["steps"], item.folder / f"{item.stem}steps.csv"))
         summary = item.folder / f"{item.stem}analysis.json"
         summary.write_text(json.dumps(info, indent=1, default=str), encoding="utf-8")
         if item.job is not None:

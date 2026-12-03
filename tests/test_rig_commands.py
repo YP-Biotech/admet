@@ -69,6 +69,28 @@ class SteppedTests(unittest.TestCase):
         self.assertEqual([values[-1] for values in given.values()], list(REST))
         self.assertFalse(self.service.state()["fluidics"])
 
+    def test_each_step_s_place_in_time_goes_to_steps_json(self):
+        import json
+        from datetime import datetime
+
+        before = datetime.now()
+        rig_commands.stepped(Context(self.service, self.out), [(790, 410, 520), (790, 360, 470)], hold_s=0.3,
+                             record=False, simulated=True)
+        rig_commands.stepped(Context(self.service, self.out), [(700, 300, 400)], hold_s=0.2, record=False,
+                             simulated=True)
+        document = json.loads((self.out / "steps.json").read_text())
+        steps = document["steps"]
+        self.assertIn("wall clock", document["clock"])
+        self.assertEqual([(s["name"], s["values"]) for s in steps],
+                         [("step 1", [790.0, 410.0, 520.0]), ("step 2", [790.0, 360.0, 470.0]),
+                          ("step 1", [700.0, 300.0, 400.0])])
+        started = [datetime.fromisoformat(s["started_at"]) for s in steps]
+        ended = [datetime.fromisoformat(s["ended_at"]) for s in steps]
+        self.assertTrue(before <= started[0] < ended[0] <= started[1] < ended[1] <= started[2] < ended[2])
+        self.assertAlmostEqual((ended[0] - started[0]).total_seconds(), 0.3, delta=0.15)
+        self.assertEqual(steps[0]["start_s"], 0.0)                     # no recording: from the first step
+        self.assertAlmostEqual(steps[1]["start_s"], (started[1] - started[0]).total_seconds(), places=2)
+
     def test_a_step_needs_three_values(self):
         with self.assertRaisesRegex(ValueError, "three values"):
             rig_commands.stepped(Context(self.service, self.out), [(1, 2)], record=False, simulated=True)

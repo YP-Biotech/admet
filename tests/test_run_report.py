@@ -7,7 +7,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from admet.core.full_analysis import sequence_analysis, summarise
+from admet.core.full_analysis import sequence_analysis, summarise, video_steps, write_steps, write_tracks
 from admet.core.run_report import (ANALYSIS_HEIGHT, FULL_COLOUR, GROUP_COLOURS, HEIGHT, QC_COLOUR, WIDTH,
                                    draw_analysis_report, draw_run_report)
 
@@ -40,9 +40,9 @@ class RunReportTests(unittest.TestCase):
 
 
 def tracks(count=1200, fps=1000.0):
-    """Droplets at 120 Hz over 10 s, 40 to 42 um."""
+    """Droplets at 120 Hz over 10 s, 40 to 42 um, 20 to 22 px long."""
     return [{"droplet_id": i + 1, "first_frame": int(i * fps / 120), "last_frame": int(i * fps / 120) + 5,
-             "mean_diameter_um": 40.0 + i % 3} for i in range(count)]
+             "mean_diameter_um": 40.0 + i % 3, "length_px": 20.0 + i % 3, "height_px": 19.0} for i in range(count)]
 
 
 class AnalysisReportTests(unittest.TestCase):
@@ -56,7 +56,7 @@ class AnalysisReportTests(unittest.TestCase):
 
     def test_the_full_analysis_and_the_live_qc_are_drawn_on_one_png(self):
         rows = [{"kind": "qc", "frame": str(f), "rate_hz": "118", "diameter": "40.5", "diameter_unit": "um",
-                 "cv_percent": "3"} for f in range(0, 10000, 500)]
+                 "cv_percent": "3", "l_over_w": "1.02", "cv_length_percent": "4"} for f in range(0, 10000, 500)]
         rows += [{"kind": "fluidics", "frame": str(f), "flow_1_ul_min": "2", "flow_2_ul_min": "2"} for f in range(0, 10000, 100)]
         image = self.draw(rows)
         self.assertEqual(image.shape, (ANALYSIS_HEIGHT, WIDTH, 3))
@@ -66,13 +66,81 @@ class AnalysisReportTests(unittest.TestCase):
         steady = summarise(tracks(), rows, 1000.0, 10000)["steady"]
         self.assertTrue(steady["found"])
         self.assertAlmostEqual(steady["rate_hz"], 120.0, delta=1)
-        self.assertAlmostEqual(steady["volume_per_droplet_nl"], 4.0 / 60 / steady["rate_hz"] * 1000, places=3)
-        self.assertEqual(steady["live_qc"]["rate_hz"], 118.0)
+        self.assertAlmostEqual(steady["volume_sensor_nl"], 4.0 / 60 / steady["rate_hz"] * 1000, places=3)
+        self.assertEqual((steady["live_qc"]["rate_hz"], steady["live_qc"]["l_over_w"]), (118.0, 1.02))
 
     def test_a_recording_without_live_qc_or_droplets_still_has_its_report(self):
         self.assertEqual(self.draw([]).shape, (ANALYSIS_HEIGHT, WIDTH, 3))
         self.assertEqual(self.draw([], found=[]).shape, (ANALYSIS_HEIGHT, WIDTH, 3))
         self.assertFalse(summarise([], [], 1000.0, 10000)["steady"]["found"])
+
+
+def stepped_tracks(seed=3):
+    """Droplets at 100 Hz for 20 s: 60 px long for the first 10 s, then lengthening 1 % a second."""
+    rng = np.random.default_rng(seed)
+    return [{"droplet_id": i + 1, "first_frame": 10 * i, "last_frame": 10 * i + 5, "height_px": 59.0,
+             "mean_diameter_um": 130.0, "length_px": (60.0 if i < 1000 else 60.0 * (1 + 0.01 * (i - 1000) / 100))
+             + rng.normal(0, 0.3)} for i in range(2000)]
+
+
+def stepped_rows():
+    """Fluidics rows every 100 ms: oil 10 uL/min, water 2 + 2 uL/min; the second step at higher pressure."""
+    return [{"kind": "fluidics", "frame": str(f), "pressure_0_mbar": "800", "pressure_1_mbar": "400" if f < 10000 else "450",
+             "pressure_2_mbar": "500", "flow_0_ul_min": "10", "flow_1_ul_min": "2", "flow_2_ul_min": "2"}
+            for f in range(0, 20000, 100)]
+
+
+class LOverWTests(unittest.TestCase):
+    SIZES = {"microns_per_pixel": 2.0, "channel_width_um": 118.0}
+
+    def test_the_summary_leads_with_l_over_w_the_cv_of_l_the_volume_and_phi(self):
+        found = summarise(stepped_tracks()[:1000], stepped_rows(), 1000.0, 10000, **self.SIZES)
+        self.assertEqual(list(found)[1:9], ["length_um", "width_um", "l_over_w", "cv_length_percent", "rate_hz",
+                                            "droplets", "phi", "volume_sensor_nl"])
+        self.assertAlmostEqual(found["length_um"], 120.0, delta=0.5)
+        self.assertAlmostEqual(found["width_um"], 118.0, delta=0.01)
+        self.assertAlmostEqual(found["l_over_w"], 120.0 / 118.0, delta=0.005)
+        self.assertLess(found["cv_length_percent"], 1.0)
+        self.assertAlmostEqual(found["phi"], 0.4, places=3)
+        self.assertAlmostEqual(found["volume_sensor_nl"], 4.0 / 60 / 100.0 * 1000, places=3)
+        self.assertEqual(found["projected_diameter_um"], 130.0)
+        self.assertEqual(found["steps"], [])
+
+    def test_each_step_is_summarised_from_3_s_in_and_a_drifting_step_is_unsteady(self):
+        document = {"steps": [{"name": "a", "values": [800, 400, 500], "started_at": "2026-12-01T12:00:01.000",
+                               "ended_at": "2026-12-01T12:00:11.000"},
+                              {"name": "b", "values": [800, 450, 500], "started_at": "2026-12-01T12:00:11.000",
+                               "ended_at": "2026-12-01T12:00:21.000"},
+                              {"name": "later", "started_at": "2026-12-01T12:01:00.000",
+                               "ended_at": "2026-12-01T12:01:10.000"}]}
+        steps = video_steps(document, "2026-12-01T12:00:01.000", 20.0)
+        self.assertEqual([(s["name"], s["start_s"], s["end_s"]) for s in steps], [("a", 0.0, 10.0), ("b", 10.0, 20.0)])
+        found = summarise(stepped_tracks(), stepped_rows(), 1000.0, 20000, steps=steps, **self.SIZES)["steps"]
+        steady, drifting = found
+        self.assertEqual((steady["start_s"], steady["end_s"], steady["droplets"]), (3.0, 10.0, 700))
+        self.assertEqual((steady["m1_mbar"], drifting["m1_mbar"], steady["phi"]), (400.0, 450.0, 0.4))
+        self.assertAlmostEqual(steady["l_over_w"], 120.0 / 118.0, delta=0.005)
+        self.assertLess(abs(steady["drift_percent_per_10s"]), 1.0)
+        self.assertTrue(steady["steady"])
+        self.assertAlmostEqual(drifting["drift_percent_per_10s"], 9.0, delta=1.5)        # 1 % a second
+        self.assertFalse(drifting["steady"])
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        lines = write_steps(found, Path(tmp.name) / "steps.csv").read_text().splitlines()
+        self.assertEqual((len(lines), lines[1].split(",")[0], lines[2].split(",")[-1]), (3, "a", "0"))
+        self.assertEqual(lines[0].split(",")[1:8], ["start_s", "end_s", "length_um", "width_um", "l_over_w",
+                                                    "cv_length_percent", "drift_percent_per_10s"])
+        tracks_csv = write_tracks(stepped_tracks()[:3], 1000.0, Path(tmp.name) / "tracks.csv", **self.SIZES)
+        row = tracks_csv.read_text().splitlines()[1].split(",")
+        header = tracks_csv.read_text().splitlines()[0].split(",")
+        self.assertAlmostEqual(float(row[header.index("l_over_w")]), float(row[header.index("length_um")]) / 118.0, places=3)
+        self.assertEqual(row[header.index("width_um")], "118.0000")
+        out = draw_analysis_report(stepped_tracks(), stepped_rows(), 1000.0, Path(tmp.name) / "report2.png", "x",
+                                   frames=20000, steps=steps, **self.SIZES)
+        image = cv2.imread(str(out)).astype(int)
+        self.assertEqual(image.shape[1], WIDTH)
+        self.assertGreater(image.shape[0], ANALYSIS_HEIGHT)                                  # the step table under it
+        self.assertGreater(int(np.all(np.abs(image[ANALYSIS_HEIGHT:] - (40, 40, 200)) < 30, axis=2).sum()), 20)
 
 
 LENGTHS = {"S": 58.0, "M": 62.0, "L": 67.0}
