@@ -89,6 +89,7 @@ class TimelineLogger:
             "diameter_half": _finite(summary.diameter_half), "cv_percent": summary.cv_percent,
             "cv_half": _finite(summary.cv_half), "n": summary.n, "bursts": summary.bursts,
             "speed_px_frame": summary.speed_px_frame, "spacing_px": summary.spacing_px, "state": summary.state,
+            "bursts_offered": summary.bursts_offered, "bursts_dropped": summary.bursts_dropped,
         })
 
     def _add(self, table: str, values: dict[str, Any]) -> None:
