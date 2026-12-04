@@ -34,6 +34,23 @@ class RunReportTests(unittest.TestCase):
         oil = np.all(np.abs(image.astype(int) - (0, 138, 208)) < 40, axis=2)
         self.assertGreater(int(oil.sum()), 100)                      # the oil channel is drawn in its colour
 
+    def test_the_live_size_panel_shows_l_over_w_and_falls_back_to_the_diameter(self):
+        from unittest import mock
+
+        from admet.core import run_report
+
+        def titles(rows):
+            with mock.patch.object(run_report, "_panel", wraps=run_report._panel) as panel:
+                self.draw(rows)
+            return [call.args[3] for call in panel.call_args_list]
+
+        sized = [{"elapsed_s": str(3 + i), "rate_hz": "50", "rate_half": "2", "l_over_w": "1.25", "l_over_w_half": "0.01",
+                  "cv_length_percent": "1.5", "diameter": "40", "cv_percent": "3", "state": "ok"} for i in range(12)]
+        self.assertEqual(titles(fluidics(30) + sized)[3], "live QC L/w (length over channel width)")
+        older = [{k: v for k, v in row.items() if k not in ("l_over_w", "l_over_w_half", "cv_length_percent")}
+                 for row in sized]
+        self.assertTrue(titles(fluidics(30) + older)[3].startswith("live QC diameter"))
+
     def test_a_run_without_live_qc_still_has_its_report(self):
         self.assertEqual(self.draw(fluidics(5)).shape, (HEIGHT, WIDTH, 3))
         self.assertEqual(self.draw([]).shape, (HEIGHT, WIDTH, 3))
