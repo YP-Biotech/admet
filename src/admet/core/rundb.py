@@ -275,6 +275,8 @@ def timeline_rows(target: Target) -> list[dict[str, str]]:
     path, run_id = locate(target)
     if not path.is_file():
         return []
+    if path.with_name(path.name + "-wal").exists():            # still being written: its version can't be trusted
+        return [dict(row) for row in _timeline_rows.__wrapped__(str(path.resolve()), run_id, None)]
     return [dict(row) for row in _timeline_rows(str(path.resolve()), run_id, _version(path))]
 
 

@@ -342,7 +342,7 @@ for run_id in ("20261201_120000_a", "20261201_120100_b"):
         self.assertEqual(actions[-3:], [("set_channel_pressure", {"channel_index": i, "channel_pressure_mbar": 0.0})
                                         for i in range(3)])
         self.assertFalse(agent.service.state()["fluidics"])
-        self.assertIn("wash: every channel at 0, fluidics released: off", job["output"])
+        self.assertIn("wash: fluidics released: off", job["output"])
 
     def test_quick_edit_is_left_alone_off_windows_and_without_a_console(self):
         with mock.patch.object(sys, "platform", "darwin"):

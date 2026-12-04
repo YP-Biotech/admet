@@ -768,7 +768,7 @@ class Agent:
         with self._gate:
             queued, item = list(self._analyses), self.analysing
         current = None
-        if item is not None:
+        if item is not None and item.entry.get("state") not in ("done", "failed"):     # finished, still being cleared
             current = {"job": item.job.id if item.job else None, "run": item.run, "video": item.video.name,
                        "progress": item.entry.get("progress", 0.0), "paused": bool(item.entry.get("paused"))}
         return {"queued": len(queued), "pending": [i.name for i in queued], "current": current}
