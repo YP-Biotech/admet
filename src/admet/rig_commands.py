@@ -757,62 +757,76 @@ class _NoWindow(Exception):
     pass
 
 
+REST_WINDOW = r"""
+import json, sys, tkinter as tk
+names, measured, reference = json.loads(sys.argv[1])
+root = tk.Tk()
+root.title("admet session: rest pressures")
+try:
+    root.attributes("-topmost", True)
+except Exception:
+    pass
+for column, text in enumerate(("channel", "rest mbar", "reference mbar")):
+    tk.Label(root, text=text, padx=8).grid(row=0, column=column)
+fields = []
+for i, name in enumerate(names):
+    tk.Label(root, text=name).grid(row=i + 1, column=0)
+    fields.append(tk.StringVar(value=f"{measured[i]:.1f}"))
+    tk.Entry(root, textvariable=fields[-1], width=9).grid(row=i + 1, column=1, padx=8, pady=2)
+    tk.Label(root, text=f"{reference[i]:.1f}").grid(row=i + 1, column=2)
+status = tk.Label(root, text="OK keeps these, Cancel the measured ones")
+status.grid(row=len(names) + 1, column=0, columnspan=3)
+answer = {"values": None}
+def ok(*_):
+    try:
+        answer["values"] = [float(v.get()) for v in fields]
+    except ValueError:
+        status.config(text="each one a number, mbar")
+        return
+    root.destroy()
+tk.Button(root, text="OK", command=ok, width=8).grid(row=len(names) + 2, column=1, pady=6)
+tk.Button(root, text="Cancel", command=root.destroy, width=8).grid(row=len(names) + 2, column=2, pady=6)
+root.bind("<Return>", ok)
+root.bind("<Escape>", lambda *_: root.destroy())
+root.mainloop()
+print(json.dumps(answer))
+"""
+
+
 def _rest_window(measured: list[float], reference_pressures: list[float], timeout_s: float,
                  check: Callable[[], None]) -> list[float] | None:
-    """A small window on the rig: the rest pressures to edit, the reference ones to read. OK
-    gives the edited ones, Cancel, closing it or the timeout None."""
+    """A small window on the rig, in a process of its own (Tk must never live in the agent: torn
+    down from another thread it aborts the whole process): the rest pressures to edit, the
+    reference ones to read. OK gives the edited ones; Cancel, closing it or the timeout None."""
+    import json
+    import subprocess
+    import sys
+
     try:
-        import tkinter as tk
-
-        root = tk.Tk()
-    except Exception as exc:
-        raise _NoWindow(str(exc) or type(exc).__name__) from exc
-    answer: dict[str, Any] = {"values": None, "error": None}
+        child = subprocess.Popen([sys.executable, "-c", REST_WINDOW, json.dumps([list(NAMES), list(measured),
+                                                                                  list(reference_pressures)])],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    except OSError as exc:
+        raise _NoWindow(str(exc)) from exc
     end = time.monotonic() + timeout_s
-    root.title("admet session: rest pressures")
-    with contextlib.suppress(Exception):
-        root.attributes("-topmost", True)
-    for column, text in enumerate(("channel", "rest mbar", "reference mbar")):
-        tk.Label(root, text=text, padx=8).grid(row=0, column=column)
-    fields = []
-    for i, name in enumerate(NAMES):
-        tk.Label(root, text=name).grid(row=i + 1, column=0)
-        fields.append(tk.StringVar(value=f"{measured[i]:.1f}"))
-        tk.Entry(root, textvariable=fields[-1], width=9).grid(row=i + 1, column=1, padx=8, pady=2)
-        tk.Label(root, text=f"{reference_pressures[i]:.1f}").grid(row=i + 1, column=2)
-    status = tk.Label(root, text="OK keeps these, Cancel the measured ones")
-    status.grid(row=4, column=0, columnspan=3)
-
-    def ok(*_: Any) -> None:
-        try:
-            answer["values"] = [float(v.get()) for v in fields]
-        except ValueError:
-            status.config(text="each one a number, mbar")
-            return
-        root.destroy()
-
-    def tick() -> None:
-        try:
+    try:
+        while child.poll() is None:
             check()
-        except BaseException as exc:
-            answer["error"] = exc
-            root.destroy()
-            return
-        if time.monotonic() >= end:
-            root.destroy()
-            return
-        root.after(200, tick)
-
-    tk.Button(root, text="OK", command=ok, width=8).grid(row=5, column=1, pady=6)
-    tk.Button(root, text="Cancel", command=root.destroy, width=8).grid(row=5, column=2, pady=6)
-    root.bind("<Return>", ok)
-    root.bind("<Escape>", lambda *_: root.destroy())
-    root.protocol("WM_DELETE_WINDOW", root.destroy)
-    root.after(200, tick)
-    root.mainloop()
-    if answer["error"] is not None:
-        raise answer["error"]
-    return answer["values"]
+            if time.monotonic() >= end:
+                return None
+            time.sleep(0.2)
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(5)
+    out, err = child.communicate()
+    if child.returncode != 0:
+        raise _NoWindow((err or "").strip().splitlines()[-1] if (err or "").strip() else f"exit {child.returncode}")
+    try:
+        values = json.loads(out.strip().splitlines()[-1])["values"]
+    except (ValueError, IndexError, KeyError, TypeError) as exc:
+        raise _NoWindow(f"no answer from the window: {exc}") from exc
+    return [float(v) for v in values] if values else None
 
 
 def _rest_typed(context: Context, timeout_s: float) -> list[float] | None:

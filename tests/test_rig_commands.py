@@ -224,7 +224,7 @@ class SessionTests(unittest.TestCase):
     def test_the_rest_typed_in_the_console_or_kept_as_measured(self):
         typed = iter(["37, 25", "31,21,36"])
         context = Context(self.service, self.out, wait_for_user=lambda message, timeout_s=None, answer=False: next(typed))
-        with mock.patch.dict("sys.modules", {"tkinter": None}):
+        with mock.patch.object(rig_commands, "REST_WINDOW", "raise SystemExit('no display')"):
             self.assertEqual(rig_commands._correct_rest(context, [1.0, 2.0, 3.0], [9.0, 9.0, 9.0], None, 5),
                              [31.0, 21.0, 36.0])
         self.assertEqual(rig_commands._correct_rest(context, [1.0, 2.0, 3.0], [9.0, 9.0, 9.0],
@@ -297,6 +297,42 @@ class ReleaseTests(unittest.TestCase):
             pressures = rig_commands.release_at_zero(object(), timeout_s=60)
         self.assertEqual(sent, [(0.0, 0.0, 0.0)])
         self.assertEqual(pressures, [3.0, 1.0, 0.5])
+
+
+
+
+
+class RestWindowTests(unittest.TestCase):
+    """The rest window runs in a process of its own: Tk inside the agent, torn down from another
+    thread, aborted the whole agent ("Tcl_AsyncDelete: async handler deleted by the wrong thread")."""
+
+    def window(self, script):
+        return mock.patch.object(rig_commands, "REST_WINDOW", script)
+
+    def test_the_values_come_back_from_the_windows_own_process_and_tk_never_loads_here(self):
+        import sys
+
+        with self.window('import json, sys; print(json.dumps({"values": [36.5, 21, 24]}))'):
+            values = rig_commands._rest_window([35.0, 20.0, 25.0], [550.0, 276.0, 296.0], 10, lambda: None)
+        self.assertEqual(values, [36.5, 21.0, 24.0])
+        self.assertNotIn("tkinter", sys.modules)
+
+    def test_cancel_kills_the_window_and_a_broken_window_falls_back_to_typing(self):
+        from admet.agent import Cancelled
+
+        calls = []
+
+        def check():
+            calls.append(1)
+            if len(calls) > 2:
+                raise Cancelled("cancelled")
+
+        with self.window("import time; time.sleep(30)"), self.assertRaises(Cancelled):
+            rig_commands._rest_window([35.0, 20.0, 25.0], [550.0, 276.0, 296.0], 60, check)
+        with self.window("raise SystemExit('no display')"), self.assertRaises(rig_commands._NoWindow):
+            rig_commands._rest_window([35.0, 20.0, 25.0], [550.0, 276.0, 296.0], 10, lambda: None)
+        with self.window('import json; print(json.dumps({"values": None}))'):
+            self.assertIsNone(rig_commands._rest_window([35.0, 20.0, 25.0], [550.0, 276.0, 296.0], 10, lambda: None))
 
 
 if __name__ == "__main__":
