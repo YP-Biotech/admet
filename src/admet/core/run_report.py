@@ -26,8 +26,9 @@ FONT = 0                                                                        
 
 def draw_run_report(rows: Iterable[dict[str, Any]], out_path: str | Path, *, title: str = "") -> Path:
     """Four panels over the seconds from the first row: pressures, flows (spikes clipped), the live
-    QC's rate and its diameter with their half-widths as bands, the CV on a right-hand axis. ROWS
-    are timeline rows (a QC row has a state); the PNG written to OUT_PATH, its path."""
+    QC's rate and its L/w (length over channel width) with their half-widths as bands, the CV of L
+    on a right-hand axis; a timeline from before live QC measured L/w shows the diameter and its CV.
+    ROWS are timeline rows (a QC row has a state); the PNG written to OUT_PATH, its path."""
     import cv2
 
     rows = list(rows)
@@ -50,9 +51,15 @@ def draw_run_report(rows: Iterable[dict[str, Any]], out_path: str | Path, *, tit
            [_series(fluidics, f"flow_{i}_ul_min", name, colour) for i, (name, colour) in enumerate(CHANNELS)],
            clip=99.5)
     _panel(image, boxes[2], span, "live QC rate, Hz", [_series(rated, "rate_hz", "rate", QC_COLOUR, "rate_half")])
-    _panel(image, boxes[3], span, f"live QC diameter, {unit}",
-           [_series(qc, "diameter", "diameter", QC_COLOUR, "diameter_half")],
-           right=_series(qc, "cv_percent", "CV, %", CV_COLOUR))
+    sized = [(t, row) for t, row in qc if _number(row.get("l_over_w"))]
+    if sized:
+        _panel(image, boxes[3], span, "live QC L/w (length over channel width)",
+               [_series(sized, "l_over_w", "L/w", QC_COLOUR, "l_over_w_half")],
+               right=_series(sized, "cv_length_percent", "CV of L, %", CV_COLOUR))
+    else:
+        _panel(image, boxes[3], span, f"live QC diameter, {unit}",
+               [_series(qc, "diameter", "diameter", QC_COLOUR, "diameter_half")],
+               right=_series(qc, "cv_percent", "CV, %", CV_COLOUR))
     _x_axis(image, boxes[-1], span)
     out = Path(out_path)
     cv2.imwrite(str(out), image)
