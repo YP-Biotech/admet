@@ -718,7 +718,7 @@ class GridTests(unittest.TestCase):
         self.assertLess(max(gaps[0], gaps[-1]), gaps[len(gaps) // 2] / 5)
         self.assertEqual(grid_positions(50), list(range(50)))                           # every frame when fewer
 
-    def test_a_frame_is_tinted_green_only_where_the_live_qc_near_it_passed(self):
+    def test_a_frame_is_tinted_green_only_where_the_live_qc_near_it_measured_droplets_and_passed(self):
         import cv2
 
         from admet.core.thumbnails import frame_grid, grid_positions
@@ -729,8 +729,13 @@ class GridTests(unittest.TestCase):
             for _ in range(400):
                 writer.write(np.full((32, 64), 120, np.uint8))
             writer.release()
-            qc = [{"kind": "qc", "frame": str(f), "cv_length_percent": "3" if f < 100 else "8", "cv_percent": "1"}
-                  for f in [*range(0, 100, 10), *range(300, 400, 10)]]                  # none from 100 to 290
+            qc = [{"kind": "qc", "frame": str(f), "cv_length_percent": "3", "cv_percent": "1", "rate_hz": "120", "n": "40"}
+                  for f in range(0, 100, 10)]                                           # none from 100 to 290
+            qc += [{"kind": "qc", "frame": "300", "cv_length_percent": "8", "rate_hz": "120", "n": "40"},
+                   {"kind": "qc", "frame": "320", "cv_length_percent": "2", "rate_hz": "120", "n": "4"},
+                   {"kind": "qc", "frame": "340", "cv_length_percent": "2", "rate_hz": "0", "n": "40"},
+                   {"kind": "qc", "frame": "360", "cv_length_percent": "2", "rate_hz": "", "n": ""},
+                   {"kind": "qc", "frame": "380", "cv_length_percent": "", "cv_percent": "3", "rate_hz": "120", "n": "3"}]
             out = frame_grid(video, Path(tmp) / "grid.png", frames=40, columns=8, qc_rows=qc, fps=100.0)
             plain = frame_grid(video, Path(tmp) / "plain.png", frames=40, columns=8)
             grid, untinted = cv2.imread(str(out)).astype(int), cv2.imread(str(plain)).astype(int)
@@ -739,7 +744,7 @@ class GridTests(unittest.TestCase):
             row, column = divmod(k, 8)
             tile = grid[row * 32 + 16:(row + 1) * 32, column * 64:(column + 1) * 64]
             green = float(np.mean(tile[:, :, 1] - tile[:, :, 2]))
-            self.assertEqual(green > 20, index <= 190, index)          # CV of L 3 % within 1 s passed
+            self.assertEqual(green > 20, index <= 190, index)          # a real measurement, CV of L 3 %, within 1 s
         self.assertLess(float(np.abs(untinted[:, :, 1] - untinted[:, :, 2]).mean()), 5)
 
 

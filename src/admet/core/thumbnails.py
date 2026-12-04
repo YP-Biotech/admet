@@ -9,6 +9,8 @@ from typing import Any, Iterable
 
 import numpy as np
 
+from admet.engines.acquisition.camera.qc import MIN_DROPLETS
+
 FRAMES = 128                      # frames in the grid
 COLUMNS = 16                      # a 16 × 8 grid
 TILE_WIDTH = 320                  # wider frames are shrunk to this
@@ -28,15 +30,18 @@ def grid_positions(count: int, frames: int = FRAMES) -> list[int]:
 
 
 def qc_passed(qc_rows: Iterable[dict[str, Any]], fps: float, cv_limit: float = QC_CV_LIMIT) -> Any:
-    """A function of a frame index: True when the QC row nearest it in time (within 1 s) has a CV of L
-    (else of the diameter) under CV_LIMIT, False when above, None without a row near."""
+    """A function of a frame index: True when the QC row nearest it in time (within 1 s) measured
+    droplets (a rate above 0 from at least MIN_DROPLETS of them) with a CV of L (else of the
+    diameter) under CV_LIMIT, False otherwise, None without a row near."""
     points = []
     for row in qc_rows:
         frame = _number(row.get("frame"))
         cv = _number(row.get("cv_length_percent"))
         cv = cv if cv is not None else _number(row.get("cv_percent"))
-        if frame is not None and cv is not None:
-            points.append((frame, cv))
+        rate, n = _number(row.get("rate_hz")), _number(row.get("n"))
+        measured = rate is not None and rate > 0 and n is not None and n >= MIN_DROPLETS
+        if frame is not None:
+            points.append((frame, cv if measured else None))
     frames = np.array([p[0] for p in points])
 
     def passed(index: int) -> bool | None:
@@ -45,7 +50,8 @@ def qc_passed(qc_rows: Iterable[dict[str, Any]], fps: float, cv_limit: float = Q
         nearest = int(np.argmin(np.abs(frames - index)))
         if abs(frames[nearest] - index) / fps > QC_REACH_S:
             return None
-        return bool(points[nearest][1] < cv_limit)
+        cv = points[nearest][1]
+        return cv is not None and cv < cv_limit
 
     return passed
 
@@ -56,7 +62,7 @@ def frame_grid(video: str | Path, out: str | Path | None = None, *, frames: int 
     """The grid of VIDEO's frames (cosine-spaced, see grid_positions) written as a PNG beside it (or
     to OUT), read left to right, top to bottom, each frame labelled with its index and its second.
     With QC_ROWS (data.csv's qc rows of this video, with their frame) a frame whose nearest QC row
-    passed is tinted green. FPS is the recording's (the video's own when 0). Its path; ValueError if
+    passed (see qc_passed) is tinted green. FPS is the recording's (the video's own when 0). Its path; ValueError if
     the video has no frames."""
     import cv2
 

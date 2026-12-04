@@ -183,7 +183,8 @@ channel has given its share, zeroes every channel, stops the job and refuses any
 until the agent is restarted with a new `--budget`. After each job every video the job recorded
 becomes a grid of 128 of its frames (`<video>.grid.png`, 16 × 8), spaced more densely towards the
 video's start and end (cosine spacing), each labelled with its frame and second and tinted green
-where the live QC row nearest it (within 1 s) had a CV of the length under 5 %. While no job runs,
+where the live QC row nearest it (within 1 s) measured droplets (a rate above 0 from at least 30
+of them) with a CV of the length under 5 %. While no job runs,
 the agent then measures each such video in full, every frame, as `admet analyze` does; a job that
 starts pauses it and it goes on after.
 
