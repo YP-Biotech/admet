@@ -12,6 +12,7 @@ import numpy as np
 
 from admet.engines.acquisition.camera.qc import (
     BurstQC,
+    BurstSample,
     QCSummary,
     QCWorker,
     cv_interval,
@@ -135,6 +136,35 @@ class BurstMeasurementTests(unittest.TestCase):
         self.assertAlmostEqual(sample.spacing_px, spacing, delta=3.0)
         self.assertAlmostEqual(sample.rate_hz, speed / spacing * fps, delta=40)        # 750 a second
         self.assertEqual(plain.rate_hz, 0.0)                                           # outlines see no plugs
+
+    def test_droplets_of_known_length_give_their_l_over_w_and_the_cv_of_their_length(self):
+        def measured(radius):
+            qc = BurstQC({"min_area": 600}, microns_per_pixel=2.5, channel_width_um=125.0)
+            for k in range(4):
+                qc.analyse(train_burst(k * 4000, radius=radius), 4000.0, at=float(k))
+            return qc.summary(at=3.0), [v for s in qc.samples for v in s.lengths_px]
+
+        small, lengths = measured(18)
+        large, _ = measured(22)
+        self.assertAlmostEqual(float(np.median(lengths)), 2 * (18 + 3), delta=2.5)          # the rim's outer edge
+        self.assertAlmostEqual(small.l_over_w, float(np.mean(lengths)) * 2.5 / 125.0, places=6)
+        self.assertAlmostEqual(large.l_over_w - small.l_over_w, 8 * 2.5 / 125.0, delta=0.01)   # 8 px longer: +0.16
+        self.assertLess(small.l_over_w_half, 0.01)
+        self.assertLess(max(small.cv_length_percent, large.cv_length_percent), 1.0)
+        self.assertEqual(small.state, "STABLE")
+
+    def test_the_state_follows_the_cv_of_the_length_not_of_the_diameter(self):
+        def judged(diameters, lengths):
+            qc = BurstQC()
+            for k in range(4):
+                qc.samples.append(BurstSample(at=float(k), fps=1000.0, speed_px_frame=5.0, spacing_px=50.0,
+                                              rate_hz=100.0, diameters_px=tuple(diameters), lengths_px=tuple(lengths)))
+            return qc.summary(at=3.0)
+
+        even, uneven = [50.0] * 20, [40.0, 60.0] * 10                                   # CV 0 and 20 %
+        self.assertEqual(judged(uneven, even).state, "STABLE")
+        self.assertEqual(judged(even, uneven).state, "UNSTABLE")
+        self.assertTrue(math.isnan(judged(even, even).l_over_w))                         # no scale, no width
 
     def test_the_first_bursts_are_settling_and_the_count_restarts_with_the_log(self):
         qc = BurstQC({"min_area": 800})

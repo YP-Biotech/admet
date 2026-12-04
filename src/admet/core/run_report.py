@@ -19,6 +19,7 @@ ALTERNATION_COLOUR = (40, 100, 220)
 GROUP_COLOURS = {"S": (64, 160, 64), "M": (200, 140, 40), "L": (40, 90, 220)}                    # BGR
 OTHER_GROUPS = ((150, 80, 160), (64, 160, 64), (200, 140, 40), (40, 90, 220))                     # G1..G4
 ANALYSIS_HEIGHT = 1500
+STEP_ROW = 18                                                                            # a step table's row, px
 INK, FAINT, GRID_LINE = (40, 40, 40), (110, 110, 110), (232, 232, 232)
 FONT = 0                                                                                 # cv2.FONT_HERSHEY_SIMPLEX
 
@@ -60,46 +61,54 @@ def draw_run_report(rows: Iterable[dict[str, Any]], out_path: str | Path, *, tit
 
 def draw_analysis_report(tracks: list[dict[str, Any]], rows: Iterable[dict[str, Any]], fps: float,
                          out_path: str | Path, title: str = "", *, frames: int = 0, notes: Iterable[str] = (),
-                         microns_per_pixel: float = 1.0) -> Path:
+                         microns_per_pixel: float = 1.0, channel_width_um: float | None = None,
+                         steps: list[dict[str, Any]] | None = None) -> Path:
     """A recording measured in full against its live QC, over the seconds of video: the rate per
-    second, the diameter and the CV of both and the size groups' alternation index; a strip of
-    consecutive droplets coloured by size group; the full analysis' diameters (1 um bins) and
-    lengths (by group) as histograms; and the steady window's summary, the groups and their order
-    with NOTES under it. TRACKS are the pipeline's, ROWS the run's data.csv rows of this video (their
-    frame puts them on the video's clock); the PNG, its path."""
+    second, L/w (the median and its 10-90 % band) and the CV of L of both, and the size groups'
+    alternation index; a strip of consecutive droplets coloured by size group; every droplet's L/w
+    and its length (by group) as histograms; the steady window's summary, the groups and their
+    order with NOTES under it; and with STEPS (on the video's clock) their boundaries on the panels
+    and a table of each step's summary under it all. TRACKS are the pipeline's, ROWS the run's
+    data.csv rows of this video (their frame puts them on the video's clock); the PNG, its path."""
     import cv2
 
-    from admet.core.full_analysis import duration_s, per_second, qc_points, sequence_analysis, summarise
+    from admet.core.full_analysis import duration_s, l_over_w, per_second, qc_points, sequence_analysis, summarise
 
     rows = list(rows)
-    bins = per_second(tracks, fps, frames)
+    sizes = {"microns_per_pixel": microns_per_pixel, "channel_width_um": channel_width_um}
+    bins = per_second(tracks, fps, frames, **sizes)
     qc = qc_points(rows, fps)
-    summary = summarise(tracks, rows, fps, frames)
+    summary = summarise(tracks, rows, fps, frames, steps=steps, **sizes)
     sequence = sequence_analysis(tracks, fps, frames, microns_per_pixel)
     span = max(duration_s(tracks, fps, frames), max((p["t"] for p in qc), default=0.0), 1.0)
-    unit = next((p["unit"] for p in qc), "px")
 
-    image = np.full((ANALYSIS_HEIGHT, WIDTH, 3), 255, np.uint8)
+    table = summary["steps"]
+    image = np.full((ANALYSIS_HEIGHT + (STEP_ROW * (len(table) + 2) + 60 if table else 0), WIDTH, 3), 255, np.uint8)
     _text(image, title, (LEFT, 30), 0.65, INK, 2)
     height = 150
     boxes = [(TOP + i * (height + GAP), height) for i in range(4)]
     middles = [(b["start"] + b["end"]) / 2 for b in bins]
 
-    def full(key: str) -> dict[str, Any] | None:
-        points = [(t, b[key]) for t, b in zip(middles, bins) if b[key] is not None]
-        return {"t": np.array([p[0] for p in points]), "y": np.array([p[1] for p in points]), "label": "full",
-                "colour": FULL_COLOUR, "half": None} if points else None
+    def full(key: str, label: str = "full") -> dict[str, Any] | None:
+        points = [(t, b) for t, b in zip(middles, bins) if b[key] is not None]
+        if not points:
+            return None
+        series = {"t": np.array([p[0] for p in points]), "y": np.array([p[1][key] for p in points]), "label": label,
+                  "colour": FULL_COLOUR, "half": None}
+        if key == "lw":
+            series |= {"lo": np.array([p[1]["lw_lo"] for p in points]), "hi": np.array([p[1]["lw_hi"] for p in points])}
+        return series
 
     def live(key: str) -> dict[str, Any] | None:
         points = [(p["t"], p[key]) for p in qc if p[key] is not None and (key != "rate" or p[key] > 0)]
         return {"t": np.array([p[0] for p in points]), "y": np.array([p[1] for p in points]), "label": "live QC",
                 "colour": QC_COLOUR, "half": None} if points else None
 
-    in_um = unit == "um"
+    width_text = f"w = {channel_width_um:g} um" if channel_width_um else "no channel width: not shown"
     _panel(image, boxes[0], span, "(a) droplets per second, Hz", [full("rate"), live("rate")])
-    _panel(image, boxes[1], span, "(b) diameter, um" + ("" if in_um or not qc else f" (live QC in {unit}: not shown)"),
-           [full("diameter"), live("diameter") if in_um else None])
-    _panel(image, boxes[2], span, "(c) CV, %", [full("cv"), live("cv")])
+    _panel(image, boxes[1], span, f"(b) L/w, length over the channel width ({width_text}); band: 10-90 %",
+           [full("lw", "full, median"), live("lw")])
+    _panel(image, boxes[2], span, "(c) CV of L, %", [full("cv"), live("cv_length")])
     alternation = [((b["start"] + b["end"]) / 2, b["index"]) for b in sequence["alternation_per_second"]
                    if b["index"] is not None]
     _panel(image, boxes[3], span, "(f) alternation index: share of droplets in an S-L pair",
@@ -113,33 +122,78 @@ def draw_analysis_report(tracks: list[dict[str, Any]], rows: Iterable[dict[str, 
             cv2.rectangle(overlay, (_x(steady["start_s"], span), top + 1),
                           (_x(steady["end_s"], span), top + box_height - 1), (90, 200, 90), -1)
         cv2.addWeighted(overlay, 0.1, image, 0.9, 0, dst=image)
+    for step in steps or []:
+        for top, box_height in boxes:
+            for edge in (step["start_s"], step["end_s"]):
+                if 0 <= edge <= span:
+                    _dotted(image, _x(edge, span), top + 1, top + box_height - 1)
+        if 0 <= step["start_s"] < span:
+            _text(image, step["name"], (_x(step["start_s"], span) + 3, boxes[0][0] + 14), 0.38, FAINT, 1)
     strip_top = boxes[-1][0] + boxes[-1][1] + 80
     _strip(image, strip_top, sequence)
     hist_top = strip_top + 135
     hist_height = (ANALYSIS_HEIGHT - BOTTOM - hist_top - 50) // 2
     _histogram(image, (LEFT, hist_top, WIDTH // 2 - 30, hist_top + hist_height),
-               [float(t.get("mean_diameter_um") or 0.0) for t in tracks])
+               [v for v in (l_over_w(t, microns_per_pixel, channel_width_um) for t in tracks) if v is not None])
     _length_histogram(image, (LEFT, hist_top + hist_height + 50, WIDTH // 2 - 30, ANALYSIS_HEIGHT - BOTTOM),
                       tracks, sequence)
-    _summary_text(image, (WIDTH // 2 + 20, hist_top - 8), summary, list(notes), sequence)
+    _summary_text(image, (WIDTH // 2 + 20, hist_top - 8), summary, list(notes), sequence, channel_width_um)
+    if table:
+        _step_table(image, ANALYSIS_HEIGHT + 10, table)
     out = Path(out_path)
     cv2.imwrite(str(out), image)
     return out
+
+
+STEP_TABLE = (("step", "step", None), ("L um", "length_um", 1), ("W um", "width_um", 1), ("L/w", "l_over_w", 3),
+              ("CV L %", "cv_length_percent", 2), ("drift %", "drift_percent_per_10s", 2), ("steady", "steady", None),
+              ("rate Hz", "rate_hz", 1), ("n", "droplets", 0), ("phi", "phi", 3), ("oil mbar", "oil_mbar", 0),
+              ("M1 mbar", "m1_mbar", 0), ("M2 mbar", "m2_mbar", 0), ("vol nL*", "volume_sensor_nl", 3))
+
+
+def _step_table(image, top: int, steps: list[dict[str, Any]]) -> None:
+    """Each step's summary as a row, read from 3 s after the step's start; an unsteady step in red."""
+    import cv2
+
+    x0, x1 = LEFT, WIDTH - RIGHT
+    _text(image, "(h) steps, each from 3 s after its start; drift: of L/w, % per 10 s; steady: drift < 1 % and CV of L < 5 %",
+          (x0, top + 12), 0.5, INK, 1)
+    _text(image, "* volume sensor-based (water flow / rate), unverified: the flow sensors' offsets and scales are not checked",
+          (x0, top + 30 + STEP_ROW * (len(steps) + 2)), 0.4, FAINT, 1)
+    width = (x1 - x0) / len(STEP_TABLE)
+    y = top + 22 + STEP_ROW
+    cv2.line(image, (x0, y + 5), (x1, y + 5), FAINT, 1)
+    for column, (label, _key, _digits) in enumerate(STEP_TABLE):
+        _text(image, label, (int(x0 + column * width), y), 0.4, INK, 1)
+    for step in steps:
+        y += STEP_ROW
+        colour = INK if step["steady"] else (40, 40, 200)
+        for column, (_label, key, digits) in enumerate(STEP_TABLE):
+            value = step.get(key)
+            text = ("yes" if value else "NO") if key == "steady" else str(value) if digits is None \
+                else "-" if value is None else f"{value:.{digits}f}"
+            _text(image, text[:14], (int(x0 + column * width), y), 0.4, colour, 1)
+
+
+def _dotted(image, x: int, top: int, bottom: int) -> None:
+    for y in range(top, bottom, 6):
+        image[y:min(y + 3, bottom), x] = FAINT
 
 
 def _histogram(image, box, values: list[float]) -> None:
     import cv2
 
     x0, top, x1, y1 = box
-    _text(image, "(d) diameter, full analysis (1 um bins)", (x0, top - 8), 0.5, INK, 1)
+    _text(image, "(d) L/w of every droplet, full analysis (0.005 bins)", (x0, top - 8), 0.5, INK, 1)
     cv2.rectangle(image, (x0, top), (x1, y1), FAINT, 1)
     values = [v for v in values if v > 0 and math.isfinite(v)]
     if not values:
         _text(image, "no droplets", ((x0 + x1) // 2 - 40, (top + y1) // 2), 0.5, FAINT, 1)
         return
-    low = math.floor(float(np.percentile(values, 0.5)))
-    high = max(math.ceil(float(np.percentile(values, 99.5))), low + 1)
-    counts, edges = np.histogram(values, bins=np.arange(low, high + 1))
+    bin_width = 0.005
+    low = math.floor(float(np.percentile(values, 0.5)) / bin_width) * bin_width
+    high = max(math.ceil(float(np.percentile(values, 99.5)) / bin_width) * bin_width, low + 10 * bin_width)
+    counts, edges = np.histogram(values, bins=np.linspace(low, high, int(round((high - low) / bin_width)) + 1))
     peak = max(int(counts.max()), 1)
     width = (x1 - x0) / len(counts)
     for i, count in enumerate(counts):
@@ -149,7 +203,7 @@ def _histogram(image, box, values: list[float]) -> None:
                           FULL_COLOUR, -1)
     step = max(1, math.ceil(len(counts) / 8))
     for i in range(0, len(edges), step):
-        _text(image, f"{edges[i]:g}", (int(x0 + i * width) - 6, y1 + 16), 0.4, FAINT, 1)
+        _text(image, f"{edges[i]:.3g}", (int(x0 + i * width) - 6, y1 + 16), 0.4, FAINT, 1)
     _text(image, f"max {peak}", (x1 - 70, top + 16), 0.4, FAINT, 1)
 
 
@@ -261,7 +315,7 @@ def _sequence_lines(sequence: dict[str, Any]) -> list[str]:
 
 
 def _summary_text(image, origin, summary: dict[str, Any], notes: list[str],
-                  sequence: dict[str, Any] | None = None) -> None:
+                  sequence: dict[str, Any] | None = None, channel_width_um: float | None = None) -> None:
     steady = summary["steady"]
     qc = steady["live_qc"]
 
@@ -272,15 +326,15 @@ def _summary_text(image, origin, summary: dict[str, Any], notes: list[str],
               f"{steady['tolerance_percent']:g}% of its median)") if steady["found"]
              else "no steady window: the whole recording", ""]
     lines += [f"full: {steady['droplets']} droplets, {value(steady['rate_hz'])} Hz",
-              f"  diameter {value(steady['diameter_median_um'])} um median, {value(steady['diameter_mean_um'])} um mean",
-              f"  CV {value(steady['cv_percent'], 2)} %",
-              f"live QC: {qc['rows']} rows, {value(qc['rate_hz'])} Hz",
-              f"  diameter {value(qc['diameter'])} {qc['diameter_unit'] or 'px'}, CV {value(qc['cv_percent'], 2)} %",
-              f"water (M1+M2): {value(steady['water_flow_ul_min'], 2)} uL/min",
-              f"volume per droplet: {value(steady['volume_per_droplet_nl'], 4)} nL from the sensors",
-              f"  vs {value(steady['sphere_volume_nl'], 4)} nL, a sphere of the median diameter", ""]
+              f"  L {value(steady['length_um'])} um, W {value(steady['width_um'])} um, "
+              f"L/w {value(steady['l_over_w'], 3)} (w = {value(channel_width_um, 0)} um)",
+              f"  CV of L {value(steady['cv_length_percent'], 2)} %, phi {value(steady['phi'], 3)}",
+              f"  projected diameter {value(steady['projected_diameter_um'])} um",
+              f"  volume (sensor-based: water flow / rate, unverified) {value(steady['volume_sensor_nl'], 3)} nL",
+              f"live QC: {qc['rows']} rows, {value(qc['rate_hz'])} Hz, L/w {value(qc['l_over_w'], 3)},"
+              f" CV of L {value(qc['cv_length_percent'], 2)} %", ""]
     lines += [f"whole: {summary['droplets']} droplets in {summary['duration_s']:g} s, {value(summary['rate_hz'])} Hz,"
-              f" CV {value(summary['cv_percent'], 2)} %", *notes]
+              f" L/w {value(summary['l_over_w'], 3)}, CV of L {value(summary['cv_length_percent'], 2)} %", *notes]
     if sequence is not None:
         lines += ["", *_sequence_lines(sequence)]
     x, y = origin
@@ -337,7 +391,8 @@ def _panel(image, box, span, title, series, *, clip=None, right=None) -> None:
         _text(image, "no data", ((x0 + x1) // 2 - 30, top + height // 2), 0.5, FAINT, 1)
         return
     values = [s["y"] for s in series] + [s["y"] + s["half"] for s in series if s["half"] is not None] \
-        + [s["y"] - s["half"] for s in series if s["half"] is not None]
+        + [s["y"] - s["half"] for s in series if s["half"] is not None] \
+        + [s[key] for s in series for key in ("lo", "hi") if s.get(key) is not None]
     low, high = _limits(values, clip)
     for tick in _ticks(low, high):
         y = _y(tick, low, high, top, height)
@@ -345,7 +400,7 @@ def _panel(image, box, span, title, series, *, clip=None, right=None) -> None:
         _text(image, f"{tick:g}", (x0 - 8 - 8 * len(f"{tick:g}"), y + 4), 0.4, FAINT, 1)
     cv2.rectangle(image, (x0, top), (x1, y1), FAINT, 1)
     for s in series:
-        if s["half"] is not None:
+        if s["half"] is not None or s.get("lo") is not None:
             _band(image, s, span, low, high, top, height)
         _line(image, s, span, low, high, top, height)
     legend = list(series)
@@ -413,8 +468,9 @@ def _line(image, s, span, low, high, top, height, *, dashed=False) -> None:
 def _band(image, s, span, low, high, top, height) -> None:
     import cv2
 
-    upper = _points(s, s["y"] + s["half"], span, low, high, top, height)
-    lower = _points(s, s["y"] - s["half"], span, low, high, top, height)
+    above, below = (s["hi"], s["lo"]) if s.get("lo") is not None else (s["y"] + s["half"], s["y"] - s["half"])
+    upper = _points(s, above, span, low, high, top, height)
+    lower = _points(s, below, span, low, high, top, height)
     if len(upper) < 2:
         return
     overlay = image.copy()

@@ -46,6 +46,7 @@ class CameraController:
         self.qc_window_s = WINDOW_S
         self.qc_method = "outline"
         self.microns_per_pixel = 0.0
+        self.channel_width_um = 0.0
         self._qc: QCWorker | None = None
         self._qc_summary: QCSummary | None = None
         # Where a QC row goes while a run's timeline is open: (time taken, the recording's record, the summary).
@@ -195,7 +196,8 @@ class CameraController:
 
     def _start_qc(self) -> None:
         self._qc = QCWorker(BurstQC({"method": self.qc_method}, microns_per_pixel=self.microns_per_pixel,
-                                    window_s=self.qc_window_s), on_summary=self._on_qc)
+                                    channel_width_um=self.channel_width_um, window_s=self.qc_window_s),
+                            on_summary=self._on_qc)
         if self._acquisition is not None:
             self._acquisition.qc_sink = self._qc.offer
 
@@ -313,6 +315,7 @@ class CameraController:
         metadata["camera_parameters"] = self._parameters
         if self._qc is not None:
             self._qc.qc.microns_per_pixel = self.microns_per_pixel
+            self._qc.qc.channel_width_um = self.channel_width_um
         metadata["camera_qc"] = qc_as_dict(self.qc_summary)
         return metadata
 

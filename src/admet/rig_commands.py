@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import json
 import threading
 import time
 from collections import deque
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
@@ -87,6 +89,20 @@ def set_pressures(service: Any, values: tuple[float, ...]) -> None:
         service.run("acquisition", "set_channel_pressure", {"channel_index": index, "channel_pressure_mbar": float(value)})
 
 
+def release_at_zero(service: Any, timeout_s: float = 15.0, limit_mbar: float = 5.0) -> list[float]:
+    """Every channel to 0 mbar, waiting until each reads under LIMIT_MBAR before the fluidics are released,
+    so no unit is let go still holding pressure; the last pressures read."""
+    set_pressures(service, (0.0,) * CHANNELS)
+    end = time.monotonic() + timeout_s
+    pressures: list[float] = []
+    while time.monotonic() < end:
+        time.sleep(0.5)
+        pressures = readings(service, 0.5)["pressures"]
+        if pressures and all(abs(p) < limit_mbar for p in pressures):
+            break
+    return pressures
+
+
 def set_flows(service: Any, values: tuple[float, ...]) -> None:
     for index, value in enumerate(values):
         service.run("acquisition", "set_channel_flow", {"channel_index": index, "channel_flow_ul_min": float(value)})
@@ -153,7 +169,7 @@ def stepped(context: Context, steps: list, *, mode: str = "pressure", hold_s: fl
     """Each step's three values (pressures in mbar, or flows in µL/min) held for HOLD_S, in one
     recording with live QC from a second before the first step to a few seconds after rest; the
     chip back at rest whatever happens. Each step's means over its last 5 s, the rest check and
-    the recording's facts."""
+    the recording's facts. Where each step was goes to the job's steps.json (see write_steps)."""
     if mode not in ("pressure", "flow"):
         raise ValueError(f"mode is 'pressure' or 'flow', not {mode!r}")
     steps = [tuple(float(v) for v in step) for step in steps]
@@ -162,8 +178,10 @@ def stepped(context: Context, steps: list, *, mode: str = "pressure", hold_s: fl
     service, apply = context.service, set_pressures if mode == "pressure" else set_flows
     unit = "mbar" if mode == "pressure" else "uL/min"
     done: list[dict[str, Any]] = []
+    timed: list[dict[str, Any]] = []
     stopped: dict[str, Any] = {}
     fluidics = recording = rested = False
+    origin: datetime | None = None
     print(f"stepped: {len(steps)} steps of {hold_s:g} s by {mode} ({unit}), rest at {list(rest_pressures)} mbar")
     try:
         if record:
@@ -174,13 +192,18 @@ def stepped(context: Context, steps: list, *, mode: str = "pressure", hold_s: fl
         service.do("apply_corrections", rig_corrections(service))
         _hold(context, 1.0)
         if record:
+            origin = datetime.now()
             service.run("acquisition", "start_recording", {"recording_label": label, "include_video": True})
             recording = True
             _hold(context, LEAD_S)
         print(f"{'step':>4} {'set':>22} {'pressure mbar':>24} {'flow uL/min':>24}")
         for number, values in enumerate(steps, 1):
+            started_at = datetime.now()
+            origin = origin or started_at
+            timed.append({"name": f"step {number}", "mode": mode, "values": list(values), "started_at": started_at})
             apply(service, values)
             _hold(context, hold_s)
+            timed[-1]["ended_at"] = datetime.now()
             means = readings(service, MEAN_S)
             done.append({"step": number, mode: list(values), **means})
             print(f"{number:>4} {_row(values):>22} {_row(means['pressures']):>24} {_row(means['flows']):>24}")
@@ -206,12 +229,42 @@ def stepped(context: Context, steps: list, *, mode: str = "pressure", hold_s: fl
                     service.do("disconnect_fluidics")
                 if record:
                     _close_camera(service)
+                if timed:
+                    write_steps(context.out, timed, origin, label, str(stopped.get("video_path") or ""))
     facts = stopped.get("recording") or {}
     kept = {k: facts.get(k) for k in ("frames_recorded", "acquisition_fps", "duration_s", "stopped_by")}
     if record:
         print("recording:", kept)
     return {"mode": mode, "hold_s": hold_s, "steps": done, "rest": end,
             "recording": kept | {"video": str(stopped.get("video_path") or "")} if record else None}
+
+
+STEPS_CLOCK = ("started_at/ended_at: the rig computer's wall clock (datetime.now()), the clock the run's timeline "
+               "timestamps and the video's first_frame_at are read on; start_s/end_s: seconds from the "
+               "start_recording call (from the first step without a recording)")
+
+
+def write_steps(out: Path, timed: list[dict[str, Any]], origin: datetime | None, label: str, video: str) -> Path:
+    """Each step's name, mode, values and its start and end into OUT/steps.json, after the steps an
+    earlier stepped call of the job left there. A step cut short ends now."""
+    path = out / "steps.json"
+    try:
+        document = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    except (OSError, ValueError):
+        document = {}
+    now = datetime.now()
+    origin = origin or now
+    for step in timed:
+        ended = step.get("ended_at") or now
+        document.setdefault("steps", []).append({
+            "name": step["name"], "mode": step["mode"], "values": step["values"], "label": label, "video": video,
+            "started_at": step["started_at"].isoformat(timespec="milliseconds"),
+            "ended_at": ended.isoformat(timespec="milliseconds"),
+            "start_s": round((step["started_at"] - origin).total_seconds(), 3),
+            "end_s": round((ended - origin).total_seconds(), 3)})
+    document["clock"] = STEPS_CLOCK
+    path.write_text(json.dumps(document, indent=1), encoding="utf-8")
+    return path
 
 
 def wash(context: Context, *, ipa_flows: tuple[float, ...] = (300, 80, 80), ipa_s: float = 60,
@@ -240,10 +293,12 @@ def wash(context: Context, *, ipa_flows: tuple[float, ...] = (300, 80, 80), ipa_
             phases.append({"phase": "dry", **readings(service, MEAN_S)})
         finally:
             try:
-                set_pressures(service, (0.0,) * CHANNELS)
+                pressures = release_at_zero(service)
+                low = pressures and all(abs(p) < 5.0 for p in pressures)
+                print(f"wash: pressures {pressures} mbar" + ("" if low else ", NOT yet at 0"))
             finally:
                 service.do("disconnect_fluidics")
-                print("wash: every channel at 0, fluidics released: off")
+                print("wash: fluidics released: off")
     return {"phases": phases, "ipa_flows": list(ipa_flows), "ipa_s": ipa_s,
             "dry_pressures": list(dry_pressures), "dry_s": dry_s}
 

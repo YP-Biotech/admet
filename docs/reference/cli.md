@@ -110,7 +110,10 @@ uv run python tools/rig.py continue <job>            # the person at the rig has
   `outline`) and the fluidics on the rig's calibration, records one video from a second before the
   first step to a few seconds after rest, holds each step's three pressures (mbar) or flows
   (µL/min) for `--hold` s, and prints each step's mean pressures and flows over its last 5 s. It
-  always ends at rest, 37/25/40 mbar oil/M1/M2, even when cancelled or failing.
+  always ends at rest, 37/25/40 mbar oil/M1/M2, even when cancelled or failing. Each step's name,
+  values, start and end go to the job's `steps.json`: `started_at`/`ended_at` on the rig
+  computer's wall clock, the clock the run's timeline and the video's first frame are stamped on,
+  and `start_s`/`end_s` in seconds from the recording's start.
 - **wash** pauses the liquid budget, runs IPA (every channel on the IPA table) at 300/80/80 µL/min
   for 60 s, zeroes the flows and waits for the person at the rig to put each channel on an empty
   tube, dries at 2000 mbar for 120 s, then sets every channel to 0 and releases the fluidics.
@@ -126,13 +129,30 @@ agent's console or `tools/rig.py continue <job>` is sent; cancelling the job end
 The **liquid budget** is the agent's own: it counts what each flow sensor delivers and, once a
 channel has given its share, zeroes every channel, stops the job and refuses any job after it
 until the agent is restarted with a new `--budget`. After each job every video the job recorded
-becomes a grid of 64 of its frames (`<video>.grid.png`). While no job runs, the agent then
-measures each such video in full, every frame, as `admet analyze` does; a job that starts pauses
-it and it goes on after. It leaves `report2.png` (droplets per second, diameter and CV against the
-live QC, a diameter histogram and the steady window's summary with the volume per droplet from the
-water sensors; and the size sequence: the droplets' size groups S/M/L found from their lengths, the
-order they come in, and the alternation index, the share of droplets in an S-L pair, per second),
-`tracks.csv` and `analysis.json` in the run's folder and the job's, and the video
+becomes a grid of 128 of its frames (`<video>.grid.png`, 16 × 8), spaced more densely towards the
+video's start and end (cosine spacing), each labelled with its frame and second and tinted green
+where the live QC row nearest it (within 1 s) had a CV of the length under 5 %. While no job runs,
+the agent then measures each such video in full, every frame, as `admet analyze` does; a job that
+starts pauses it and it goes on after.
+
+Droplet size is **L/w**: the length along the channel over the channel's width (the rig optics'
+`channel_width_um`). The droplets fill the channel's width and only lengthen as they grow, so the
+projected diameter hardly moves while the volume does; it is kept only as `projected_diameter_um`.
+L, W and L/w come from the camera alone. The volume per droplet from the water sensors (M1 + M2
+over the rate, `volume_sensor_nl`) is secondary and unverified: the sensors' zero offsets and
+scales are not checked, so it can be 10–20 % off, more at low water flow. The live QC measures
+L/w too (`l_over_w`, `l_over_w_half`, `cv_length_percent` in its rows) and its STABLE/UNSTABLE
+state judges the CV of the length.
+
+The analysis leaves `report2.png` (per second: the rate, L/w with its 10–90 % band and the CV of
+L, each against the live QC; an L/w histogram and the steady window's summary; and the size
+sequence: the droplets' size groups S/M/L found from their lengths, the order they come in, and
+the alternation index, the share of droplets in an S-L pair, per second), `tracks.csv` (each
+droplet's `length_um`, `width_um`, `l_over_w`), `analysis.json` (with `channel_width_um`), and,
+when the job left a `steps.json`, `steps.csv`: each step from 3 s after its start, with its L, W,
+L/w, CV of L, rate, phi, pressures, flows and sensor volume, the drift of its per-second L/w (%
+per 10 s) and `steady` when that drift is under 1 % and the CV of L under 5 %; report2.png then
+marks the steps and adds their table. These go to the run's folder and the job's, and the video
 is then removed, unless `--keep-videos` (a video whose analysis fails stays). `status` shows the
 queue; `tools/rig.py fetch <job> --wait-analysis` downloads the job's files once it is done. A
 video left unmeasured when the agent stopped is measured after it starts again. The run's record,

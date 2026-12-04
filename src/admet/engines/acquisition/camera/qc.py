@@ -3,8 +3,10 @@
 What analyze measures, measured as the video is made, without following a droplet: the
 detection is the OpenCV engine's own, the speed is the train's common shift between one
 frame and the next, the rate is speed over the spacing between neighbours, the size and
-its CV come from every whole droplet seen. Each number carries a 95 % interval, and the
-state follows the CV's interval against the limit.
+its CV come from every whole droplet seen. The size is L/w, each droplet's length along the
+channel over the channel's width (the droplets fill the width and only lengthen); the
+projected diameter is kept beside it. Each number carries a 95 % interval, and the state
+follows the interval of the CV of the length against the limit.
 """
 
 from __future__ import annotations
@@ -27,7 +29,7 @@ BURST_INTERVAL_S = 1.0      # one burst this often
 WINDOW_S = 5.0              # the summary looks back this far; a step shows in it within that
 BACKGROUND_FRAMES = 64      # frames the background is taken over
 BACKGROUND_EVERY = 4        # bursts between two takes of the background; it drifts slowly
-CV_LIMIT_PERCENT = 5.0      # the CV the state is judged against
+CV_LIMIT_PERCENT = 5.0      # the CV of the length the state is judged against
 MIN_DROPLETS = 30           # measured droplets before a CV is judged
 MIN_BURSTS = 3              # bursts with a rate before a rate is judged
 
@@ -40,6 +42,7 @@ class BurstSample:
     spacing_px: float                      # 0 when no neighbours were seen
     rate_hz: float                         # 0 when either is missing
     diameters_px: tuple[float, ...]        # every whole droplet in the burst
+    lengths_px: tuple[float, ...] = ()     # their lengths along the channel
 
 
 @dataclass(frozen=True)
@@ -60,6 +63,10 @@ class QCSummary:
     state: str                             # STABLE, UNSTABLE or SETTLING
     bursts_offered: int = 0                # bursts the camera handed over since the recording started
     bursts_dropped: int = 0                # of those, the ones skipped because the last was still measured
+    l_over_w: float = math.nan             # length over the channel's width; nan without the scale and the width
+    l_over_w_half: float = math.inf
+    cv_length_percent: float = 0.0         # the CV of the lengths, which the state follows
+    cv_length_half: float = math.inf
 
 
 def interval(values: list[float]) -> tuple[float, float]:
@@ -112,9 +119,14 @@ def qc_line(summary: QCSummary | dict[str, Any] | None) -> str:
         parts.append(f"{field('rate_hz'):.0f}{_pm(field('rate_half'), 0)}/s")
         parts.append(f"{int(field('count')):,}".replace(",", " "))
     if field("n"):
-        unit = str(field("diameter_unit"))
-        parts.append(f"d {field('diameter'):.1f}{_pm(field('diameter_half'), 1)}{unit}")
-        parts.append(f"cv {field('cv_percent'):.1f}{_pm(field('cv_half'), 1)}%")
+        ratio = field("l_over_w")
+        if isinstance(ratio, (int, float)) and math.isfinite(ratio):
+            parts.append(f"L/w {ratio:.3f}{_pm(field('l_over_w_half'), 3)}")
+            parts.append(f"cvL {field('cv_length_percent'):.1f}{_pm(field('cv_length_half'), 1)}%")
+        else:
+            unit = str(field("diameter_unit"))
+            parts.append(f"d {field('diameter'):.1f}{_pm(field('diameter_half'), 1)}{unit}")
+            parts.append(f"cv {field('cv_percent'):.1f}{_pm(field('cv_half'), 1)}%")
     parts.append(str(field("state")))
     return "  ".join(parts)
 
@@ -127,11 +139,12 @@ class BurstQC:
     """The measurements, burst by burst, and their summary over the window."""
 
     def __init__(self, detection: dict[str, Any] | None = None, *, microns_per_pixel: float = 0.0,
-                 window_s: float = WINDOW_S, cv_limit: float = CV_LIMIT_PERCENT) -> None:
+                 channel_width_um: float = 0.0, window_s: float = WINDOW_S, cv_limit: float = CV_LIMIT_PERCENT) -> None:
         from admet.engines.opencv.detection import DEFAULTS
 
         self.detection = {**DEFAULTS, **(detection or {})}
         self.microns_per_pixel = float(microns_per_pixel or 0.0)
+        self.channel_width_um = float(channel_width_um or 0.0)
         self.window_s = window_s
         self.cv_limit = cv_limit
         self._frames: deque[np.ndarray] = deque(maxlen=BACKGROUND_FRAMES)
@@ -182,7 +195,9 @@ class BurstQC:
         spacing = float(median(gaps)) if gaps else 0.0
         rate = speed * fps / spacing if speed and spacing and fps else 0.0
         sample = BurstSample(at=at, fps=fps, speed_px_frame=speed, spacing_px=spacing, rate_hz=rate,
-                             diameters_px=tuple(p["equivalent_diameter"] for properties in found for p in properties))
+                             diameters_px=tuple(p["equivalent_diameter"] for properties in found for p in properties),
+                             lengths_px=tuple(float(p.get("length_subpx", p["bbox_width"]))
+                                              for properties in found for p in properties))
         self.samples.append(sample)
         while self.samples and at - self.samples[0].at > self.window_s:
             self.samples.popleft()
@@ -203,6 +218,11 @@ class BurstQC:
         diameters = [d * scale for s in samples for d in s.diameters_px]
         diameter, diameter_half = interval(diameters)
         cv, cv_half = cv_interval(diameters)
+        lengths = [length for s in samples for length in s.lengths_px]
+        cv_length, cv_length_half = cv_interval(lengths)
+        ratio, ratio_half = math.nan, math.inf
+        if lengths and self.microns_per_pixel and self.channel_width_um:
+            ratio, ratio_half = interval([length * self.microns_per_pixel / self.channel_width_um for length in lengths])
         speeds = [s.speed_px_frame for s in samples if s.speed_px_frame]
         gaps = [s.spacing_px for s in samples if s.spacing_px]
         return QCSummary(
@@ -210,14 +230,16 @@ class BurstQC:
             diameter=diameter, diameter_half=diameter_half, diameter_unit="um" if self.microns_per_pixel else "px",
             cv_percent=cv, cv_half=cv_half, n=len(diameters), bursts=len(rates),
             speed_px_frame=float(median(speeds)) if speeds else 0.0, spacing_px=float(median(gaps)) if gaps else 0.0,
-            state=qc_state(cv, cv_half, len(diameters), len(rates), limit=self.cv_limit),
+            state=qc_state(cv_length, cv_length_half, len(lengths), len(rates), limit=self.cv_limit),
+            l_over_w=ratio, l_over_w_half=ratio_half, cv_length_percent=cv_length, cv_length_half=cv_length_half,
         )
 
 
 # The columns a QC row carries, in the run's timeline CSV after the fluidics columns.
 QC_COLUMNS = ("timestamp", "elapsed_s", "recording_id", "step", "part", "rate_hz", "rate_half", "count", "diameter",
               "diameter_unit", "diameter_half", "cv_percent", "cv_half", "n", "bursts", "speed_px_frame", "spacing_px",
-              "state", "bursts_offered", "bursts_dropped")
+              "state", "bursts_offered", "bursts_dropped", "l_over_w", "l_over_w_half", "cv_length_percent",
+              "cv_length_half")
 
 
 def _below_normal_priority() -> None:

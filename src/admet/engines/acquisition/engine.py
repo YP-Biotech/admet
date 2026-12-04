@@ -947,6 +947,7 @@ class AcquisitionEngine:
         optics = self._recording_context.get("optics") or {}
         try:
             self._camera.microns_per_pixel = float(optics.get("microns_per_pixel") or 0.0)   # the live QC's scale
+            self._camera.channel_width_um = float(optics.get("channel_width_um") or 0.0)     # and its L/w's width
         except (TypeError, ValueError, AttributeError):
             pass
 
