@@ -21,8 +21,9 @@ priority and only while no job runs: a job that starts pauses it within a frame,
 the job has ended. It leaves report2.png (the full analysis against the live QC, droplet size as
 L/w), tracks.csv, steps.csv (when the job's steps.json says where its steps were) and analysis.json
 beside the run's other files, and the video is removed (unless the agent keeps videos); a video
-whose analysis fails stays. A video left unmeasured when the agent stopped is measured once it
-starts again.
+whose analysis fails stays. The analysis goes in chunks of 20 s of video, each kept in the run's
+.analysis folder once measured: an agent that stops (Ctrl+C, a crash) loses the chunk under way
+only, and a video left unmeasured is measured from its last kept chunk once the agent starts again.
 """
 
 from __future__ import annotations
@@ -58,6 +59,7 @@ ENABLE_EXTENDED_FLAGS = 0x80
 ENCODE_WAIT_S = 600.0                             # the least time a run's recordings get to finish encoding
 ENCODE_BYTES_PER_S = 10e6                         # a slow encode, for the wait a large recording gets
 ANALYSIS_YIELD_S = 30.0                           # the longest a starting job waits for the analysis to pause
+ANALYSIS_STOP_S = 10.0                            # the longest a stopping agent waits for the analysis to leave
 
 
 class Cancelled(Exception):
@@ -192,6 +194,11 @@ class Analysis:
     def name(self) -> str:
         return f"{self.run}/{self.video.name}"
 
+    @property
+    def kept(self) -> Path:
+        """Where the chunks measured so far are kept."""
+        return self.folder / ".analysis" / self.video.stem
+
 
 class Console:
     """Lines for the agent's console, written by a thread of their own: a console that stops taking
@@ -319,7 +326,7 @@ class Agent:
         self.current: Job | None = None
         from admet.core.full_analysis import analyse_video
 
-        self.analyse = analyse_video                  # (video, fps, optics, wait, progress) -> its tracks and scale
+        self.analyse = analyse_video                  # (video, fps, optics, wait, progress, keep=) -> its tracks and scale
         self._analyses: list[Analysis] = []
         self._gate = threading.Condition()            # a job running and the analysis under way, kept apart
         self._job_active = False
@@ -620,15 +627,20 @@ class Agent:
         started = time.monotonic()
         try:
             result = self.analyse(item.video, fps, optics, self._hold,
-                                  lambda percent: entry.__setitem__("progress", round(float(percent), 1)))
+                                  lambda percent: entry.__setitem__("progress", round(float(percent), 1)),
+                                  keep=item.kept)
             self._hold()
             info = self._write_analysis(item, result | {"first_frame_at": tag.get("first_frame_at"),
                                                         "channel_width_um": result.get("channel_width_um")
                                                         or optics.get("channel_width_um")},
                                         time.monotonic() - started - item.paused_s)
         except AnalysisStopped:
-            entry.update(state="pending", progress=0.0, paused=False)
+            from admet.core.full_analysis import kept_share
+
+            kept = round(100 * kept_share(item.kept))
+            entry.update(state="pending", progress=float(kept), paused=False)
             self._save(item.job)
+            say(f"analysis of {item.name} kept at {kept} %, resumes on the next start")
             return
         except Exception as exc:
             log.exception("the analysis of %s failed", item.name)
@@ -640,6 +652,9 @@ class Agent:
                 say(f"warning: {text}")
             self._save(item.job)
             return
+        shutil.rmtree(item.kept, ignore_errors=True)
+        with contextlib.suppress(OSError):
+            item.kept.parent.rmdir()                  # when no other video's chunks are kept there
         if not item.keep_video:
             item.video.unlink(missing_ok=True)
         entry.update(state="done", progress=100.0, paused=False, droplets=info["total_droplets"],
@@ -786,11 +801,14 @@ class Agent:
         return {"queued": len(queued), "pending": [i.name for i in queued], "current": current}
 
     def stop(self) -> None:
+        """Stop: the analysis under way keeps its finished chunks and leaves (waited for a while)."""
         self._stop.set()
         with self._wake:
             self._wake.notify_all()
         with self._gate:
             self._gate.notify_all()
+            if threading.current_thread().name != "AgentAnalysis":
+                self._gate.wait_for(lambda: self.analysing is None, timeout=ANALYSIS_STOP_S)
 
 
 def _encodes(folder: Path) -> dict[str, dict[str, Any]]:

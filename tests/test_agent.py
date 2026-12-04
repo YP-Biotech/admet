@@ -398,7 +398,7 @@ def write_video(path, frames=20):
 def fake_analyser(frames=10, delay=0.0, log=None, fail=None, droplets=300):
     """An analysis of FRAMES frames, DELAY s each, each frame's start and end in LOG; FAIL raised;
     DROPLETS at 100 Hz."""
-    def analyse(video, fps, optics, wait, progress):
+    def analyse(video, fps, optics, wait, progress, keep=None):
         for i in range(frames):
             wait()
             start = time.monotonic()
@@ -541,6 +541,171 @@ import json
         self.assertAlmostEqual(walls["microns_per_pixel"], 4.0, delta=0.2)
         self.assertEqual((optics["scale_source"], optics["microns_per_pixel"], optics["fps"]), ("optics", 1.5, 100.0))
         self.assertGreaterEqual(len(held), 30)                                           # asked before each frame
+
+
+def write_train(path, frames=600, speed=23):
+    """A small droplet train, 600 frames at 100 fps: four chunks of 150."""
+    from tests.test_opencv_engine import write_train_video
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_train_video(path, frames=frames, speed=speed, spacing=114, width=320, height=60, radius=14)
+    return path
+
+
+class ChunkedAnalysisTests(unittest.TestCase):
+    CHUNK = 150                    # frames: a 600-frame train is four chunks
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+
+    def analyse(self, video, wait=lambda: None, keep=None, chunk=CHUNK):
+        """The analysis and how many pipeline runs it took."""
+        from admet.core.full_analysis import analyse_video
+        from admet.engines.opencv.pipeline import DropletPipeline
+
+        runs, original = [], DropletPipeline.run
+
+        def run(pipeline):
+            runs.append(pipeline.config["video"]["start_frame"])
+            return original(pipeline)
+
+        with mock.patch.object(DropletPipeline, "run", run):
+            result = analyse_video(video, 100.0, {"microns_per_pixel": 1.0, "channel_width_um": 72.0}, wait,
+                                   lambda percent: None, keep=keep, chunk_frames=chunk)
+        return result, len(runs)
+
+    def test_a_video_measured_in_chunks_matches_one_pass(self):
+        from admet.core.full_analysis import summarise
+
+        video = write_train(self.tmp / "v.avi")
+        whole, one = self.analyse(video, chunk=10**6)
+        chunked, four = self.analyse(video)
+        self.assertEqual((one, four, chunked["chunks"], chunked["frames"]), (1, 4, 4, 600))
+        self.assertGreater(len(whole["tracks"]), 100)
+        self.assertLessEqual(abs(len(chunked["tracks"]) - len(whole["tracks"])), len(whole["tracks"]) * 0.005)
+        steps = [{"name": "a", "start_s": 0.0, "end_s": 3.0}, {"name": "b", "start_s": 3.0, "end_s": 6.0}]
+        summaries = [summarise(r["tracks"], [], r["fps"], r["frames"], microns_per_pixel=r["microns_per_pixel"],
+                               channel_width_um=72.0, steps=steps) for r in (whole, chunked)]
+        self.assertEqual(summaries[0], summaries[1])
+        self.assertEqual([t["droplet_id"] for t in chunked["tracks"]], list(range(1, len(chunked["tracks"]) + 1)))
+
+    def test_a_stopped_analysis_resumes_after_its_kept_chunks_and_another_video_s_are_ignored(self):
+        from admet.core.full_analysis import kept_share
+
+        class Stop(BaseException):
+            pass
+
+        video, keep = write_train(self.tmp / "v.avi"), self.tmp / "keep"
+        whole, _ = self.analyse(video)
+        reads = []
+
+        def stop_in_the_third_chunk():
+            reads.append(1)
+            if len(reads) > 2 * (self.CHUNK + 2 * 64) + 10:
+                raise Stop()
+
+        with self.assertRaises(Stop):
+            self.analyse(video, stop_in_the_third_chunk, keep)
+        self.assertEqual(kept_share(keep), 0.5)
+        resumed, runs = self.analyse(video, keep=keep)
+        self.assertEqual(runs, 2)                                                        # the last two only
+        self.assertEqual(resumed, whole)
+        other = write_train(self.tmp / "other.avi", frames=450, speed=19)
+        fresh, runs = self.analyse(other, keep=keep)
+        self.assertEqual((runs, kept_share(keep)), (3, 1.0))                             # all its own
+        self.assertEqual(fresh, self.analyse(other)[0])
+
+
+class AgentChunkTests(AgentCase):
+    RUN = "20261201_120000_x"
+
+    def agent(self, home):
+        from functools import partial
+
+        from admet.core.full_analysis import analyse_video
+
+        agent = Agent(home, TOKEN)
+        agent.analyse = partial(analyse_video, chunk_frames=ChunkedAnalysisTests.CHUNK)
+        return agent
+
+    def video(self, home):
+        return write_train(Path(home.data_dir) / "runs" / self.RUN / "x_step01.avi")
+
+    def outputs(self, home):
+        folder = Path(home.data_dir) / "runs" / self.RUN
+        summary = json.loads((folder / "analysis.json").read_text())
+        summary.pop("analysis_s")
+        return (folder / "tracks.csv").read_text(), summary
+
+    def test_an_agent_stopped_mid_analysis_keeps_its_chunks_and_the_next_one_goes_on(self):
+        from admet.engines.opencv.pipeline import DropletPipeline
+
+        other = AdmetHome(Path(self.home.root) / "other").ensure()
+        self.video(self.home)
+        self.video(other)
+        first, reads = self.agent(self.home), []
+        analyse = first.analyse
+
+        def stopping(video, fps, optics, wait, progress, keep=None):
+            def counted():
+                reads.append(1)
+                if len(reads) == 2 * (ChunkedAnalysisTests.CHUNK + 2 * 64) + 10:
+                    first._stop.set()
+                wait()
+            return analyse(video, fps, optics, counted, progress, keep=keep)
+
+        first.analyse = stopping
+        console = io.StringIO()
+        with mock.patch.object(agent_module, "_CONSOLE", Console(console)):
+            first._analyse(first._analyses.pop(0))
+            folder = Path(self.home.data_dir) / "runs" / self.RUN
+            self.assertFalse((folder / "analysis.json").exists())
+            self.assertTrue((folder / "x_step01.avi").exists())
+            self.assertTrue((folder / ".analysis" / "x_step01" / "progress.json").is_file())
+            runs, original = [], DropletPipeline.run
+            with mock.patch.object(DropletPipeline, "run", lambda p: runs.append(1) or original(p)):
+                second = self.agent(self.home)
+                second._analyse(second._analyses.pop(0))
+            end = time.monotonic() + 5
+            while "kept at 50 %" not in console.getvalue() and time.monotonic() < end:
+                time.sleep(0.02)
+        self.assertIn("analysis of 20261201_120000_x/x_step01.avi kept at 50 %, resumes on the next start",
+                      console.getvalue())
+        self.assertEqual(len(runs), 2)
+        self.assertFalse((folder / ".analysis").exists())
+        self.assertFalse((folder / "x_step01.avi").exists())
+        third = self.agent(other)
+        third._analyse(third._analyses.pop(0))
+        self.assertEqual(self.outputs(self.home), self.outputs(other))
+
+    def test_stopping_a_paused_analysis_keeps_its_chunks(self):
+        self.video(self.home)
+        agent, reads = self.agent(self.home), []
+        analyse = agent.analyse
+
+        def pausing(video, fps, optics, wait, progress, keep=None):
+            def counted():
+                reads.append(1)
+                if len(reads) == ChunkedAnalysisTests.CHUNK + 2 * 64 + 10:
+                    agent._job_active = True                                             # a job starts
+                wait()
+            return analyse(video, fps, optics, counted, progress, keep=keep)
+
+        agent.analyse = pausing
+        item = agent.analysing = agent._analyses.pop(0)
+        thread = threading.Thread(target=agent._analyse, args=(item,))
+        thread.start()
+        end = time.monotonic() + 20
+        while not item.entry.get("paused") and time.monotonic() < end:
+            time.sleep(0.02)
+        self.assertTrue(item.entry["paused"])
+        agent.analysing = None                                                           # as the analyser leaves it
+        agent.stop()
+        thread.join(10)
+        self.assertEqual((item.entry["state"], item.entry["progress"]), ("pending", 25.0))
+        self.assertEqual(json.loads((item.kept / "progress.json").read_text())["done"], 1)
 
 
 class GridTests(unittest.TestCase):
