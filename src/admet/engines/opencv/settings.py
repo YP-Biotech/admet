@@ -7,6 +7,8 @@ OPENCV_SETTINGS = ParamSchema(
     (
         Param("video_path", "Video Path", ParamKind.PATH, default="", required=True),
         Param("microns_per_pixel", "Microns Per Pixel", ParamKind.FLOAT, default=1.0),
+        Param("channel_width_um", "Channel width, µm", ParamKind.FLOAT, default=125.0, minimum=0.0,
+              description="The channel's width: a droplet's size is its length along the channel over it, L/w"),
         Param("fps", "FPS", ParamKind.FLOAT, default=0.0, minimum=0.0),
         Param("start_frame", "Start Frame", ParamKind.INTEGER, default=0, minimum=0),
         Param("end_frame", "End Frame", ParamKind.INTEGER, default=None, minimum=0),

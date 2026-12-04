@@ -35,6 +35,17 @@ class AnalyzeScaleTests(unittest.TestCase):
             self.assertEqual(scales[0][:2], ("Walls at the recording's start", 2.58))
             self.assertIn("48.50 px apart", scales[0][2])
 
+    def test_the_channel_width_of_l_over_w_comes_from_the_file_then_the_recording_then_the_chip(self):
+        from admet.ui import analyze
+
+        row = SimpleNamespace(source_path="/nowhere/v.avi", settings={})
+        with patch.object(analyze, "_video_record", return_value={"optics": {"channel_width_um": 100.0}}):
+            self.assertEqual((analyze._recorded_channel_width(row), analyze._channel_width(row)), (100.0, 100.0))
+            row.settings["channel_width_um"] = 120.0
+            self.assertEqual(analyze._channel_width(row), 120.0)                   # set on the file: it wins
+        with patch.object(analyze, "_video_record", return_value=None):
+            self.assertEqual(analyze._channel_width(SimpleNamespace(source_path="/v.avi", settings={})), 125.0)
+
 
 if __name__ == "__main__":
     unittest.main()

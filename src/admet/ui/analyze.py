@@ -20,6 +20,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from admet.core.droplets import CHANNEL_WIDTH_UM
 from admet.core.engine import EngineRegistry, ParamKind
 from admet.core.home import AdmetHome
 from admet.core.registry import Registry, infer_engine
@@ -975,6 +976,9 @@ class AnalyzeWorkflowView:
                 for origin, scale, how in _scales(row):
                     facts.append((f"Scale, {origin.lower()}", f"{scale:g} µm/px ({how})"))
                 facts.append(("Scale used", f"{_row_float(row, 'microns_per_pixel', 0.0):g} µm/px"))
+                facts.append(("Channel width", f"{_channel_width(row):g} µm, the w of L/w"
+                              + (" (from the recording)" if _recorded_channel_width(row) == _channel_width(row)
+                                 else "")))
                 facts += self._blur_facts(row)
                 record = _video_record(source) or {}
                 camera = record.get("camera") or {}
@@ -1214,6 +1218,10 @@ class AnalyzeWorkflowView:
                 self._number_editor(target, "blur_share", "Blur share (empty: measured)")
                 ui.label("Each droplet is shorter by speed × exposure × camera fps × share; the file's "
                          "profile shows the numbers. Applied when read: no new run.").classes("muted text-xs")
+                ui.label("Size").classes("muted text-xs font-semibold uppercase mt-2")
+                self._number_editor(target, "channel_width_um", "Channel width, µm")
+                ui.label("A droplet's size is L/w, its length along the channel over this width. Applied "
+                         "when read: no new run.").classes("muted text-xs")
 
     def _render_timeline(self, target: MatrixRow, frames: int) -> None:
         """Start–end on one bar and the preview frame on another, to the same scale."""
@@ -1844,7 +1852,7 @@ class AnalyzeWorkflowView:
         blur = self._blur(row)
         return {"skip_left_pct": _row_float(row, "skip_left_pct", 0.0),
                 "skip_right_pct": _row_float(row, "skip_right_pct", 0.0),
-                "gate_pct": _row_float(row, "gate_pct", 50.0),
+                "gate_pct": _row_float(row, "gate_pct", 50.0), "channel_width_um": _channel_width(row),
                 "exposure_us": blur["exposure_us"], "camera_fps": blur["camera_fps"], "blur_share": blur["share"]}
 
     def _blur(self, row: MatrixRow) -> dict[str, Any]:
@@ -2304,6 +2312,8 @@ class AnalyzeWorkflowView:
         captured = _recorded_capture_fps(row)
         if captured and not _row_float(row, "fps", 0.0):
             row.settings["fps"] = round(captured, 3)
+        if not _row_float(row, "channel_width_um", 0.0):
+            row.settings["channel_width_um"] = _recorded_channel_width(row) or CHANNEL_WIDTH_UM
         measured = _recorded_scale(row)
         if measured and not _row_float(row, "microns_per_pixel", 0.0):
             row.settings["microns_per_pixel"] = round(measured, 4)
@@ -2505,6 +2515,7 @@ class AnalyzeWorkflowView:
         settings: dict[str, Any] = {
             "microns_per_pixel": _row_float(row, "microns_per_pixel", 0.0),
             "fps": _row_float(row, "fps", 0.0),
+            "channel_width_um": _channel_width(row),
             "start_frame": _row_int(row, "start_frame", 0),
             "end_frame": _row_int(row, "end_frame", 0) or None,
             "roi_x": 0, "roi_y": 0, "roi_width": 0, "roi_height": 0,
@@ -2993,6 +3004,21 @@ def _video_blur_share(source: str, smear_px: float, detection: tuple[tuple[str, 
         return None
     config = pipeline_config({**dict(detection), "video_path": source})["detection"]
     return measure_share(frames, percentile_background(empty), config, smear_px)
+
+
+def _recorded_channel_width(row: MatrixRow) -> float:
+    """The channel's width, µm, the recording carries from control's optics; 0 when it has none."""
+    record = _video_record(Path(row.source_path).resolve()) or {}
+    for key in ("optics_measured", "optics"):
+        optics = record.get(key) if isinstance(record.get(key), dict) else {}
+        if _numeric(optics.get("channel_width_um")):
+            return float(optics["channel_width_um"])
+    return 0.0
+
+
+def _channel_width(row: MatrixRow) -> float:
+    """The w of the file's L/w: as set on the file, else the recording's, else the chip's."""
+    return _row_float(row, "channel_width_um", 0.0) or _recorded_channel_width(row) or CHANNEL_WIDTH_UM
 
 
 def _recorded_scale(row: MatrixRow) -> float:

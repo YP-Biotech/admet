@@ -10,6 +10,7 @@ import zipfile
 from pathlib import Path
 
 from admet.core import rundb
+from admet.core.droplets import plug_volume_nl
 from admet.ui import theme
 from admet.ui.analyze_results import (
     FileResult,
@@ -25,6 +26,9 @@ from admet.ui.analyze_results import (
     bin_labels,
     cv_chart,
     diameter_chart,
+    droplet_csv,
+    l_over_w_chart,
+    l_over_w_time_chart,
     diameter_time_chart,
     export_files,
     file_results,
@@ -71,7 +75,8 @@ def _imaging(**metadata) -> StoredResult:
 
 
 def _rows() -> list[dict]:
-    """Three droplets, each seen for three frames moving 10 px a frame, one every five frames."""
+    """Three droplets, each seen for three frames moving 10 px a frame, one every five frames: plugs
+    70, 71 and 72 px long and 58 px wide."""
     rows = [{"engine": "opencv", "item_id": "s", "file_id": "f1", "kind": "run_context",
              "values": {"analysis": {"fps": 100.0, "microns_per_pixel": 2.0}, "detection": {"gate_pct": 50},
                         "frame_width": 200, "frame_height": 60}}]
@@ -81,7 +86,8 @@ def _rows() -> list[dict]:
             rows.append({"engine": "opencv", "item_id": "s", "file_id": "f1", "kind": "detection",
                          "values": {"frame": frame, "droplet_id": droplet + 1, "centroid_x": 100 + 10 * step,
                                     "centroid_y": 50, "bbox_x": 95 + 10 * step, "bbox_width": 10,
-                                    "equivalent_diameter": 20 + droplet, "area": 314 + step}})
+                                    "equivalent_diameter": 20 + droplet, "area": 314 + step,
+                                    "length_subpx": 70 + droplet, "height_subpx": 58}})
     return rows
 
 
@@ -101,6 +107,41 @@ class FileResultTests(unittest.TestCase):
         self.assertEqual(result.settings["fps"], 100.0)
         self.assertEqual(result.source_path, "/p/study/media/v.avi")
         self.assertIn("µm/px 2", settings_summary(result.settings))
+
+    def test_a_videos_size_is_its_length_over_the_channels_width(self):
+        key = ("opencv", str(_stored().source_path))
+
+        result, = file_results(_stored(), _rows())
+        narrow, = file_results(_stored(), _rows(), settings={key: {"channel_width_um": 100.0}})
+
+        self.assertEqual(result.lengths, (140.0, 142.0, 144.0))                  # px × 2 µm/px, along the channel
+        self.assertEqual(result.widths, (116.0, 116.0, 116.0))                   # across it
+        self.assertEqual(result.channel_width_um, 125.0)                         # none set: the chip's
+        self.assertEqual(result.settings["channel_width_um"], 125.0)
+        self.assertIn("channel 125 µm", settings_summary(result.settings))
+        self.assertEqual(result.l_over_w, (1.12, 1.136, 1.152))
+        self.assertAlmostEqual(result.mean_l_over_w, 1.136)
+        self.assertAlmostEqual(result.cv_length_percent, 1.15, places=2)
+        self.assertEqual(result.size_cv_percent, result.cv_length_percent)
+        self.assertAlmostEqual(result.volume_nl, plug_volume_nl(142.0, 116.0, 125.0))
+        self.assertAlmostEqual(result.volume_nl, (3.141592653589793 / 6 * 125 ** 3 + 0.89 * 125 ** 2 * 17) / 1e6)
+        self.assertEqual(result.diameters, (40.0, 42.0, 44.0))                   # the projected diameter, kept
+        self.assertEqual(result.timed_lengths, ((0.0, 140.0), (0.05, 142.0), (0.1, 144.0)))
+        self.assertEqual(narrow.l_over_w, (1.4, 1.42, 1.44))                     # the width of the day, no new run
+        self.assertEqual(result.flow_volume_nl, 0.0)                             # no flows known
+        self.assertAlmostEqual(plug_volume_nl(100.0, 90.0, 125.0), 3.141592653589793 / 6 * 100 * 90 ** 2 / 1e6)  # short: a spheroid
+
+    def test_a_result_without_lengths_shows_its_size_as_missing(self):
+        rows = _rows()
+        for row in rows[1:]:
+            del row["values"]["length_subpx"], row["values"]["height_subpx"]
+
+        result, = file_results(_stored(), rows)
+
+        self.assertEqual((result.lengths, result.l_over_w, result.volumes_nl, result.size_cv_percent), ((), (), (), None))
+        self.assertEqual(result.diameters, (40.0, 42.0, 44.0))
+        self.assertIn("—", results_cells(result, "#000")["l_over_w"])
+        self.assertEqual(list(csv.reader(io.StringIO(droplet_csv([result]).decode())))[1][6:11], ["", "", "", "", ""])
 
     def test_the_scale_and_fps_of_the_day_apply_without_a_new_run(self):
         scales = {("opencv", "/p/study/media/v.avi"): (4.0, 200.0)}
@@ -127,8 +168,10 @@ class FileResultTests(unittest.TestCase):
         result, = file_results(_stored(), _rows(), scales=scales)
 
         self.assertEqual(result.dispersed_ul_min, 80.0)
-        self.assertAlmostEqual(result.expected_hz, expected_rate_hz(80.0, 42.0), delta=1)   # the median diameter
+        self.assertAlmostEqual(result.expected_hz, 80.0 / 60 * 1000 / plug_volume_nl(142.0, 116.0, 125.0))  # the plug's
         self.assertIn("expected", results_cells(result, "#000")["rate"])
+        self.assertAlmostEqual(result.flow_volume_nl, 80.0 / 60 * 1000 / result.rate_hz)    # the flow over the rate
+        self.assertIn("flow", results_cells(result, "#000")["volume"])
 
     def test_a_rate_from_speed_over_spacing_is_taken_as_the_engine_gave_it(self):
         rows = _rows()
@@ -227,6 +270,10 @@ class FileResultTests(unittest.TestCase):
         table = results_table_html([result])
 
         self.assertIn("42.0 ± 1.6", table)
+        self.assertIn("1.14 ± 0.01", table)                                          # L/w first
+        self.assertIn("L 142.0 · W 116.0 · w 125 µm", table)
+        self.assertIn("Projected diameter, µm", table)
+        self.assertLess(table.index("L/w"), table.index("Projected diameter"))
         self.assertIn('class="spark"', table)
         self.assertIn("k 4", table)
         self.assertNotIn("Inclusions", table)
@@ -354,17 +401,31 @@ class ChartTests(unittest.TestCase):
         self.assertGreaterEqual(len(labels), 8)
 
     def test_diameter_chart_colours_each_file(self):
-        chart = diameter_chart([_result(sample_id="a", source_path="/a.avi", diameters=(10.0, 11.0, 12.0)),
-                                _result(sample_id="b", diameters=(20.0, 21.0, 22.0))])
+        chart = diameter_chart([_result(sample_id="a", engine="cellpose", source_path="/a", diameters=(10.0, 11.0, 12.0)),
+                                _result(sample_id="b", engine="cellpose", diameters=(20.0, 21.0, 22.0)),
+                                _result(sample_id="v", diameters=(20.0, 21.0, 22.0))])
 
-        self.assertEqual([series["name"] for series in chart["series"]], ["a", "b"])
+        self.assertEqual([series["name"] for series in chart["series"]], ["a", "b"])     # a video's size is L/w
         self.assertNotEqual(chart["series"][0]["itemStyle"]["color"], chart["series"][1]["itemStyle"]["color"])
         self.assertEqual(sum(chart["series"][0]["data"]), 3)
 
+    def test_the_videos_histogram_is_of_l_over_w(self):
+        chart = l_over_w_chart([_result(sample_id="a", source_path="/a.avi", lengths=(125.0, 130.0, 135.0),
+                                        channel_width_um=125.0),
+                                _result(sample_id="b", lengths=(250.0, 260.0), channel_width_um=125.0),
+                                _result(sample_id="i", engine="cellpose", diameters=(140.0,))])
+
+        self.assertEqual(chart["title"]["text"], "L/w distribution")
+        self.assertEqual([series["name"] for series in chart["series"]], ["a", "b"])
+        self.assertEqual(sum(chart["series"][0]["data"]), 3)
+        self.assertLess(float(chart["xAxis"]["data"][0]), 1.2)                         # bins of L/w, not µm
+        timed = _result(lengths=(125.0, 250.0), channel_width_um=125.0, timed_lengths=((0.2, 125.0), (1.5, 250.0)))
+        self.assertEqual(l_over_w_time_chart([timed])["series"][0]["data"], [[0.5, 1.0], [1.5, 2.0]])
+
     def test_cv_chart_has_one_place_per_sample_and_a_bar_per_source(self):
-        chart = cv_chart([_result(sample_id="a", source_path="/a.avi", diameters=(10.0, 10.0, 12.0)),
-                          _result(sample_id="b", source_path="/b.avi", diameters=(20.0, 20.0)),
-                          _result(sample_id="none", source_path="/n.avi")])
+        chart = cv_chart([_result(sample_id="a", source_path="/a.avi", lengths=(10.0, 10.0, 12.0)),
+                          _result(sample_id="b", source_path="/b.avi", lengths=(20.0, 20.0)),
+                          _result(sample_id="none", source_path="/n.avi", diameters=(10.0, 12.0))])
 
         self.assertEqual(chart["xAxis"]["data"], ["a", "b"])
         self.assertEqual([series["name"] for series in chart["series"]], ["OpenCV"])
@@ -373,7 +434,7 @@ class ChartTests(unittest.TestCase):
         self.assertEqual(values[1], 0.0)
         self.assertNotEqual(chart["series"][0]["data"][0]["itemStyle"]["color"],
                             chart["series"][0]["data"][1]["itemStyle"]["color"])
-        both = cv_chart([_result(sample_id="a", source_path="/a.avi", diameters=(10.0, 10.0, 12.0)),
+        both = cv_chart([_result(sample_id="a", source_path="/a.avi", lengths=(10.0, 10.0, 12.0)),
                          _result(sample_id="a", engine="cellpose", source_path="/a_imgs", diameters=(10.0, 11.0))])
         self.assertEqual(both["xAxis"]["data"], ["a"])                                    # one place: the sample
         self.assertEqual([series["name"] for series in both["series"]], ["OpenCV", "Cellpose"])
@@ -382,17 +443,19 @@ class ChartTests(unittest.TestCase):
                          both["series"][0]["data"][0]["itemStyle"]["color"])               # in the sample's colour
 
     def test_only_plots_with_data_for_the_ticked_files_are_shown(self):
-        video = _result(sample_id="v", diameters=(10.0, 11.0), spans=((1, 0, 5),), arrivals_s=(0.0, 0.1),
-                        detections=((0, 1.0, 2.0, 3.0),))
+        video = _result(sample_id="v", diameters=(10.0, 11.0), lengths=(130.0, 140.0), channel_width_um=125.0,
+                        spans=((1, 0, 5),), arrivals_s=(0.0, 0.1), detections=((0, 1.0, 2.0, 3.0),))
         imaging = _result(sample_id="i", engine="cellpose", diameters=(140.0, 141.0), inclusion_counts=(0, 1, 1, 3),
                           detections=((1, 10.0, 20.0, 15000.0),))
 
         self.assertEqual([name for name, _ in result_charts([video])],
-                         ["diameter_distribution", "cv_per_sample", "droplet_timeline", "rate_over_time",
+                         ["l_over_w_distribution", "cv_per_sample", "droplet_timeline", "rate_over_time",
                           "droplet_positions", "area_along_x"])
         timed = _result(sample_id="t", diameters=(10.0, 11.0, 12.0), arrivals_s=(0.0, 0.4, 1.2),
-                        timed_diameters=((0.0, 10.0), (0.4, 11.0), (1.2, 12.0)))
-        self.assertIn("diameter_over_time", [name for name, _ in result_charts([timed])])
+                        timed_diameters=((0.0, 10.0), (0.4, 11.0), (1.2, 12.0)), channel_width_um=125.0,
+                        timed_lengths=((0.0, 125.0), (0.4, 130.0), (1.2, 135.0)))
+        self.assertEqual([name for name, _ in result_charts([timed])][:4],
+                         ["droplet_timeline", "l_over_w_over_time", "diameter_over_time", "rate_over_time"])
         self.assertEqual(diameter_time_chart([timed])["series"][0]["data"], [[0.5, 10.5], [1.5, 12.0]])
         self.assertEqual(rate_time_chart([timed])["series"][0]["data"], [[0.5, 2.0], [1.5, 1.0]])
         self.assertEqual([name for name, _ in result_charts([imaging])],
@@ -426,8 +489,8 @@ class ChartTests(unittest.TestCase):
                 for n in (1, 2)]
         self.assertEqual([s["name"] for s in timeline_chart([replace(r, arrivals_s=(0.0, 0.1)) for r in reps])["series"]],
                          ["oil_rep1", "oil_rep2"])                                       # the built names, as given
-        chart = cv_chart([_result(sample_id=names[0], source_path="/1.avi", diameters=(1.0, 2.0)),
-                          _result(sample_id=names[1], source_path="/2.avi", diameters=(1.0, 2.0))])
+        chart = cv_chart([_result(sample_id=names[0], source_path="/1.avi", lengths=(1.0, 2.0)),
+                          _result(sample_id=names[1], source_path="/2.avi", lengths=(1.0, 2.0))])
         self.assertEqual(chart["xAxis"]["data"], ["step01_20261113_183825", "step02_20261113_184149"])
 
     def test_the_rate_falls_back_to_arrivals_when_the_gate_saw_few_droplets(self):
@@ -497,12 +560,20 @@ class ExportTests(unittest.TestCase):
 
         droplets = list(csv.reader(io.StringIO(files["droplet.csv"])))
         self.assertEqual(droplets[0], ["sample", "condition", "replicate", "source", "droplet_id", "frame",
-                                       "droplet_diameter_um", "droplet_area_um2", "pos_x_um", "pos_y_um"])   # no inclusions
-        self.assertEqual(droplets[1], ["oil_rep1", "oil", "1", "opencv", "1", "0", "40.0", "1260.0", "220.0", "100.0"])
+                                       "l_over_w", "length_um", "width_um", "channel_width_um", "volume_nl",
+                                       "projected_diameter_um", "droplet_area_um2", "pos_x_um", "pos_y_um"])   # no inclusions
+        self.assertEqual(droplets[1], ["oil_rep1", "oil", "1", "opencv", "1", "0", "1.12", "140.0", "116.0", "125",
+                                       str(round(plug_volume_nl(140.0, 116.0, 125.0), 5)), "40.0", "1260.0", "220.0",
+                                       "100.0"])
         self.assertEqual(len(droplets), 4)                                              # one per droplet, not per frame
         summary = list(csv.DictReader(io.StringIO(files["summary.csv"])))
-        self.assertEqual((summary[0]["source"], summary[0]["droplets"], summary[0]["diameter_mean_um"],
-                          summary[0]["inclusions_mean"]), ("opencv", "3", "42", ""))
+        self.assertEqual((summary[0]["source"], summary[0]["droplets"], summary[0]["l_over_w_mean"],
+                          summary[0]["length_mean_um"], summary[0]["width_mean_um"], summary[0]["channel_width_um"],
+                          summary[0]["projected_diameter_mean_um"], summary[0]["inclusions_mean"]),
+                         ("opencv", "3", "1.136", "142", "116", "125", "42", ""))
+        self.assertAlmostEqual(float(summary[0]["length_cv_percent"]), 1.15, places=2)
+        self.assertAlmostEqual(float(summary[0]["volume_nl"]), plug_volume_nl(142.0, 116.0, 125.0), places=5)
+        self.assertEqual(summary[0]["flow_volume_nl"], "")                              # no flows known
         self.assertEqual(json.loads(files["details.json"]), {"samples": []})
 
     def test_imaging_rows_follow_the_corrections_the_slide_and_the_inclusions_choice(self):
@@ -518,8 +589,8 @@ class ExportTests(unittest.TestCase):
         files = self._files([replace(result, sample_id="oil_rep1")])
 
         droplets = list(csv.DictReader(io.StringIO(files["droplet.csv"])))
-        self.assertEqual([(d["droplet_id"], d["droplet_diameter_um"], d["inclusions"]) for d in droplets],
-                         [("1", "129.713", "3"), ("2", "129.713", "1")])                # switched off: gone; unsquashed
+        self.assertEqual([(d["droplet_id"], d["projected_diameter_um"], d["l_over_w"], d["inclusions"]) for d in droplets],
+                         [("1", "129.713", "", "3"), ("2", "129.713", "", "1")])        # switched off: gone; unsquashed
         summary = list(csv.DictReader(io.StringIO(files["summary.csv"])))
         self.assertEqual((summary[0]["source"], summary[0]["inclusions_mean"], summary[0]["rate_hz"]),
                          ("cellpose", "2", ""))
@@ -535,8 +606,8 @@ class ExportTests(unittest.TestCase):
         files = self._files([], [live])
 
         summary = list(csv.DictReader(io.StringIO(files["summary.csv"])))
-        self.assertEqual([(s["source"], s["droplets"], s["diameter_mean_um"], s["rate_hz"], s["state"]) for s in summary],
-                         [("live", "7000", "124", "1420", "STABLE")])
+        self.assertEqual([(s["source"], s["droplets"], s["projected_diameter_mean_um"], s["l_over_w_mean"], s["rate_hz"],
+                           s["state"]) for s in summary], [("live", "7000", "124", "", "1420", "STABLE")])
         self.assertEqual(files["droplet.csv"].splitlines()[1:], [])                     # no droplets of its own
 
 
@@ -593,12 +664,13 @@ class LiveQCTests(unittest.TestCase):
             live = replace(live_qc(run, run / "oil_step01_x.avi"), sample_id="oil")
         result = _result(sample_id="oil", run=run.name, source_path=live.source_path,      # the same file
                          diameters=(120.0, 124.0, 128.0), arrivals_s=(0.0, 0.5, 1.0),
-                         timed_diameters=((0.0, 120.0), (0.5, 124.0), (1.0, 128.0)))
+                         timed_diameters=((0.0, 120.0), (0.5, 124.0), (1.0, 128.0)), channel_width_um=125.0,
+                         lengths=(130.0, 135.0, 140.0), timed_lengths=((0.0, 130.0), (0.5, 135.0), (1.0, 140.0)))
 
         charts = dict(result_charts([result], [live]))
 
-        self.assertEqual(list(charts), ["diameter_distribution", "cv_per_sample", "droplet_timeline",
-                                        "diameter_over_time", "rate_over_time"])
+        self.assertEqual(list(charts), ["l_over_w_distribution", "cv_per_sample", "droplet_timeline",
+                                        "l_over_w_over_time", "diameter_over_time", "rate_over_time"])
         timeline = charts["droplet_timeline"]["series"]
         self.assertEqual([series["name"] for series in timeline], ["oil", "oil live"])
         self.assertEqual(timeline[1]["data"], [[0.0, 1400.0], [1.0, 2800.0], [2.0, 4200.0], [3.0, 5600.0], [4.0, 7000.0]])
@@ -611,16 +683,18 @@ class LiveQCTests(unittest.TestCase):
         self.assertIn("decal", per_sample["series"][1]["data"][0]["itemStyle"])                # the live bar, hatched
         self.assertEqual(charts["diameter_over_time"]["series"][1]["data"][0], [0.0, 124.0])
         self.assertEqual(charts["rate_over_time"]["series"][1]["data"][-1], [4.0, 1440.0])
-        self.assertEqual([series["name"] for series in charts["diameter_distribution"]["series"]], ["oil"])
+        self.assertEqual([series["name"] for series in charts["l_over_w_distribution"]["series"]], ["oil"])
+        self.assertEqual([series["name"] for series in charts["l_over_w_over_time"]["series"]], ["oil"])   # no live L/w
         self.assertEqual(list(dict(result_charts([], [live]))),
                          ["cv_per_sample", "droplet_timeline", "diameter_over_time", "rate_over_time"])
         in_px = replace(live, diameter_unit="px")
         self.assertEqual(diameter_time_chart([], [in_px])["series"], [])
         views = {view: [name for name, _ in result_charts([result], [live], view=view)]
                  for view in ("aggregated", "opencv", "cellpose")}
-        self.assertEqual(views["aggregated"], ["diameter_per_sample", "cv_per_sample", "rate_per_sample"])
-        self.assertEqual(views["opencv"], ["diameter_distribution", "droplet_timeline", "diameter_over_time",
-                                           "rate_over_time"])
+        self.assertEqual(views["aggregated"], ["l_over_w_per_sample", "diameter_per_sample", "cv_per_sample",
+                                               "rate_per_sample"])
+        self.assertEqual(views["opencv"], ["l_over_w_distribution", "droplet_timeline", "l_over_w_over_time",
+                                           "diameter_over_time", "rate_over_time"])
         self.assertEqual(views["cellpose"], [])                                            # a video is not an image folder
         opencv = dict(result_charts([result], [live], view="opencv"))
         self.assertEqual([s["name"] for s in opencv["droplet_timeline"]["series"]], ["oil"])   # the live line stays out
@@ -686,7 +760,9 @@ class LiveQCTests(unittest.TestCase):
     def test_a_samples_line_has_a_tick_and_the_numbers_per_source(self):
         from admet.ui.series_style import series_styles
 
-        video = _result(sample_id="oil_rep1", diameters=(120.0, 124.0, 128.0))
+        video = _result(sample_id="oil_rep1", diameters=(120.0, 124.0, 128.0), lengths=(140.0, 142.0, 144.0),
+                        widths=(116.0, 116.0, 116.0), channel_width_um=125.0, volumes_nl=(1.2, 1.25, 1.3),
+                        dispersed_ul_min=80.0)
         images = _result(sample_id="oil_rep1", engine="cellpose", source_path="/imgs", diameters=(130.0, 132.0),
                          inclusion_counts=(0, 1, 2, 1))
         live = LiveQC(rate_hz=1420.0, rate_half=20.0, diameter=124.0, diameter_half=0.5, diameter_unit="um",
@@ -699,7 +775,12 @@ class LiveQCTests(unittest.TestCase):
         self.assertEqual(set(full), set(SAMPLE_FIELDS) | {"opencv_has", "cellpose_has", "live_has"})
         self.assertEqual((full["opencv"], full["cellpose"], full["live"]), (True, False, True))
         self.assertEqual((full["opencv_has"], full["cellpose_has"], full["live_has"]), (True, True, True))
-        self.assertIn("124.0", full["cv_diameter"])
+        self.assertIn("124.0", full["cv_diameter"])                                      # the projected diameter
+        self.assertIn("1.14", full["cv_l_over_w"])
+        self.assertIn("L 142.0 · W 116.0 · w 125 µm", full["cv_l_over_w"])
+        self.assertIn("1.250", full["cv_volume"])
+        self.assertIn("flow 66.667", full["cv_volume"])                                  # 80 µL/min over 20 /s
+        self.assertIn("1.1", full["cv_cv"])                                                # of L
         self.assertIn("131.0", full["cp_diameter"])
         self.assertIn("results-off", full["cp_diameter"])                                  # unticked: greyed
         self.assertIn("1.00", full["cp_inclusions"])

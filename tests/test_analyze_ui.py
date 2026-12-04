@@ -334,7 +334,7 @@ class LiveRowTests(unittest.TestCase):
             self.assertEqual([live.sample_id for live in lives], [video.name])
             self.assertEqual(len(lives[0].points), 5)
             self.assertEqual([name for name, _ in result_charts([], lives, view="aggregated")],
-                             ["diameter_per_sample", "cv_per_sample", "rate_per_sample"])
+                             ["diameter_per_sample", "cv_per_sample", "rate_per_sample"])   # live: no L/w
             self.assertEqual(len(view._live_runs()), 1)
             view.state = replace(view.state, index=2)                                        # 3. Results
             view._handle_results_tick(SimpleNamespace(args={"uid": sample["uid"], "field": "live", "value": False}))
@@ -429,7 +429,7 @@ class StoredResultTests(unittest.TestCase):
             (baked / "result.json").write_text(json.dumps({"settings": {"skip_left_pct": 10.0}, "window": "whole"}))
             self.assertEqual(view._stored_result(clip).result_dir, baked)
             self.assertEqual(view._read_settings(clip), {"skip_left_pct": 10.0, "skip_right_pct": 0.0, "gate_pct": 50.0,
-                                                     "exposure_us": 0.0, "camera_fps": 0.0, "blur_share": 0.0})
+                                                     "channel_width_um": 125.0, "exposure_us": 0.0, "camera_fps": 0.0, "blur_share": 0.0})
             (baked / "rows.jsonl").write_text(json.dumps({"engine": "opencv", "item_id": "v", "file_id": "f", "kind": "detection",
                                                           "values": {"frame": 1, "droplet_id": 1, "centroid_x": 10.0,
                                                                      "centroid_y": 5.0, "equivalent_diameter": 20.0,
