@@ -80,7 +80,7 @@ class DropletPipeline:
         start_frame, end_frame = self._frame_range(total_frames)
 
         self._report_progress(0, "Building the background...")
-        if not self._compute_background():
+        if self.background is None and not self._compute_background():     # one given is kept
             return {"error": "Background extraction failed"}
         self._report_progress(10, "Processing frames...")
         self._prepare_cache_dir()

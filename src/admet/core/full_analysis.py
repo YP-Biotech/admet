@@ -28,6 +28,8 @@ from __future__ import annotations
 import csv
 import json
 import math
+import os
+import shutil
 import tempfile
 from datetime import datetime
 from pathlib import Path
@@ -35,6 +37,10 @@ from typing import Any, Callable
 
 import numpy as np
 
+CHUNK_S = 20.0                   # video measured, and kept, at a time
+MIN_CHUNK_FRAMES = 4000
+OVERLAP_S = 0.1                  # a chunk's run starts and ends this much beyond it
+MIN_OVERLAP_FRAMES = 64
 STEADY_TOLERANCE = 0.05          # a steady second's rate is within this share of the median rate
 TRACK_COLUMNS = ("droplet_id", "first_frame", "last_frame", "t_s", "length_um", "width_um", "l_over_w", "volume_nl",
                  "mean_diameter_um", "length_px", "height_px", "speed_mm_s")
@@ -57,11 +63,19 @@ STRIP = 200                      # consecutive droplets shown as the sequence st
 
 
 def analyse_video(video: Path, fps: float, optics: dict[str, Any], wait: Callable[[], None],
-                  progress: Callable[[float], None]) -> dict[str, Any]:
+                  progress: Callable[[float], None], *, keep: Path | None = None,
+                  chunk_frames: int | None = None) -> dict[str, Any]:
     """VIDEO measured by the droplet pipeline at FPS (0: the video's own). The scale is the optics'
     µm per px, unless the walls show on the pipeline's background and the optics know the channel's
-    width. WAIT is called before each frame is read (it blocks while the analysis must pause);
-    PROGRESS gets the percent done. The tracks, the frames, the fps and the scale used, and how."""
+    width. WAIT is called before each frame is read (it blocks while the analysis must pause, and
+    raises to stop it); PROGRESS gets the percent done. The tracks, the frames, the fps and the
+    scale used, and how.
+
+    The video is measured in chunks of CHUNK_S s (CHUNK_FRAMES frames when given) against one
+    background built over the whole video. Each chunk's run starts a little before it, so the
+    droplets crossing its start are tracked already, and ends as far after it, so its last ones
+    finish; it keeps the droplets that first appear within it. With KEEP, each finished chunk's
+    tracks are kept in that folder, and a later call for the same video goes on after them."""
     from admet.engines.opencv.engine import pipeline_config
     from admet.engines.opencv.pipeline import DropletPipeline
     from admet.engines.opencv.scale import scale_from_background
@@ -75,35 +89,109 @@ def analyse_video(video: Path, fps: float, optics: dict[str, Any], wait: Callabl
         config = pipeline_config({"video_path": str(video), "fps": fps or None,
                                   "microns_per_pixel": scale["microns_per_pixel"]}, cache_dir=Path(cache))
         config["processing"]["store_preview_frames"] = False
-        pipeline = DropletPipeline(config)
-        pipeline.set_video(str(video))
+        whole = DropletPipeline(config)
+        whole.set_video(str(video))
+        try:
+            if not whole.video_reader.open():
+                raise RuntimeError("Failed to open video")
+            total = int(whole.video_reader.total_frames)
+            if not whole._compute_background():
+                raise RuntimeError("Background extraction failed")
+        finally:
+            whole.video_reader.release()
+        rate = whole._fps()
+        if width_um:
+            found = scale_from_background(whole.background, width_um)
+            if found:
+                scale.update(microns_per_pixel=found["microns_per_pixel"], scale_source="walls",
+                             wall_px=found["wall_px"])
+                config["analysis"]["microns_per_pixel"] = found["microns_per_pixel"]
+        size = int(chunk_frames or max(MIN_CHUNK_FRAMES, round(CHUNK_S * rate)))
+        overlap = max(MIN_OVERLAP_FRAMES, round(OVERLAP_S * rate))
+        chunks = [(start, min(start + size, total)) for start in range(0, total, size)]
+        mark = {**_video_mark(video), "frames": total, "chunk_frames": size, "overlap": overlap,
+                "chunks": len(chunks)}
+        done = _kept_chunks(keep, mark) if keep is not None else []
+        progress(100.0 * len(done) / len(chunks) if chunks else 0.0)
 
-        def on_progress(percent: int, _message: str) -> None:
-            if percent == 10 and width_um and pipeline.background is not None:
-                found = scale_from_background(pipeline.background, width_um)
-                if found:
-                    scale.update(microns_per_pixel=found["microns_per_pixel"], scale_source="walls",
-                                 wall_px=found["wall_px"])
-                    config["analysis"]["microns_per_pixel"] = found["microns_per_pixel"]
-            progress(float(percent))
+        for index in range(len(done), len(chunks)):
+            start, end = chunks[index]
+            config["video"] = {"start_frame": max(start - overlap, 0), "end_frame": min(end + overlap, total)}
+            pipeline = DropletPipeline(config)
+            pipeline.background = whole.background
+            pipeline.set_video(str(video))
+            pipeline.set_progress_callback(lambda percent, _message, index=index: progress(
+                100.0 * (index + max(percent - 10, 0) / 90) / len(chunks)))
+            reader = pipeline.video_reader
+            read = reader.read_frame
 
-        pipeline.set_progress_callback(on_progress)
-        reader = pipeline.video_reader
-        read = reader.read_frame
+            def gated_read(read: Callable[[], Any] = read) -> Any:
+                wait()
+                return read()
 
-        def gated_read() -> Any:
-            wait()
-            return read()
+            reader.read_frame = gated_read
+            try:
+                result = pipeline.run()
+            finally:
+                reader.release()
+            if "error" in result:
+                raise RuntimeError(result["error"])
+            geometry = result.get("droplet_geometry") or {}
+            tracks = [track | ({"volume_nl": geometry[track["droplet_id"]]["volume_nl"]}
+                               if track.get("droplet_id") in geometry else {})
+                      for track in result["tracks"] if start <= track["first_frame"] < end]
+            found = json.loads(json.dumps({"tracks": tracks, "frames": end - start,
+                                           "frequency_hz": result.get("frequency_hz")}, default=_plain))
+            if keep is not None:
+                _atomic_write(keep / f"chunk_{index:05d}.json", json.dumps(found))
+                _atomic_write(keep / "progress.json", json.dumps(mark | {"done": index + 1, "last_frame": end}))
+            done.append(found)
+    tracks = [track for chunk in done for track in chunk["tracks"]]
+    for number, track in enumerate(tracks, 1):
+        track["droplet_id"] = track["track_id"] = number
+    frames = sum(int(chunk["frames"]) for chunk in done)
+    rates = [(float(chunk["frequency_hz"]), int(chunk["frames"])) for chunk in done if chunk.get("frequency_hz")]
+    frequency = sum(r * n for r, n in rates) / sum(n for _, n in rates) if rates else None
+    return {"tracks": tracks, "frames": frames, "fps": rate, "frequency_hz": frequency, "chunks": len(chunks), **scale}
 
-        reader.read_frame = gated_read
-        result = pipeline.run()
-    if "error" in result:
-        raise RuntimeError(result["error"])
-    geometry = result.get("droplet_geometry") or {}
-    tracks = [track | ({"volume_nl": geometry[track["droplet_id"]]["volume_nl"]} if track.get("droplet_id") in geometry
-                       else {}) for track in result["tracks"]]
-    return {"tracks": tracks, "frames": int(result["frames_processed"]), "fps": pipeline._fps(),
-            "frequency_hz": result.get("frequency_hz"), **scale}
+
+def kept_share(keep: Path) -> float:
+    """The share of a video's analysis kept in KEEP (see analyse_video), 0 to 1."""
+    try:
+        mark = json.loads((keep / "progress.json").read_text(encoding="utf-8"))
+        return min(int(mark["done"]) / int(mark["chunks"]), 1.0) if int(mark["chunks"]) else 0.0
+    except (OSError, ValueError, KeyError, TypeError):
+        return 0.0
+
+
+def _video_mark(video: Path) -> dict[str, Any]:
+    stat = video.stat()
+    return {"video": video.name, "bytes": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+
+
+def _kept_chunks(keep: Path, mark: dict[str, Any]) -> list[dict[str, Any]]:
+    """The chunks kept in KEEP for the video and chunking MARK names; none, and KEEP emptied, when
+    they are of another video, chunked otherwise or unreadable."""
+    try:
+        saved = json.loads((keep / "progress.json").read_text(encoding="utf-8"))
+        if {key: saved.get(key) for key in mark} == mark:
+            return [json.loads((keep / f"chunk_{i:05d}.json").read_text(encoding="utf-8"))
+                    for i in range(int(saved["done"]))]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    shutil.rmtree(keep, ignore_errors=True)
+    keep.mkdir(parents=True, exist_ok=True)
+    return []
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    temporary = path.with_name(f"{path.name}.tmp")
+    temporary.write_text(text, encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def _plain(value: Any) -> Any:
+    return value.item() if hasattr(value, "item") else str(value)
 
 
 def read_rows(path: Path) -> list[dict[str, str]]:
