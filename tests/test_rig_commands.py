@@ -125,5 +125,24 @@ class PieceTests(unittest.TestCase):
             script("stepped", "--pressures", "790,410")
 
 
+
+
+
+class ReleaseTests(unittest.TestCase):
+    def test_the_fluidics_are_released_only_once_every_channel_reads_under_5_mbar(self):
+        from unittest import mock
+
+        from admet import rig_commands
+
+        reads = iter([[900.0, 400.0, 300.0], [120.0, 40.0, 30.0], [3.0, 1.0, 0.5]])
+        sent = []
+        with mock.patch.object(rig_commands, "set_pressures", lambda service, values: sent.append(values)), \
+                mock.patch.object(rig_commands, "readings", lambda service, seconds=1.0: {"pressures": next(reads)}), \
+                mock.patch.object(rig_commands.time, "sleep", lambda s: None):
+            pressures = rig_commands.release_at_zero(object(), timeout_s=60)
+        self.assertEqual(sent, [(0.0, 0.0, 0.0)])
+        self.assertEqual(pressures, [3.0, 1.0, 0.5])
+
+
 if __name__ == "__main__":
     unittest.main()

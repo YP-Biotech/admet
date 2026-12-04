@@ -87,6 +87,20 @@ def set_pressures(service: Any, values: tuple[float, ...]) -> None:
         service.run("acquisition", "set_channel_pressure", {"channel_index": index, "channel_pressure_mbar": float(value)})
 
 
+def release_at_zero(service: Any, timeout_s: float = 15.0, limit_mbar: float = 5.0) -> list[float]:
+    """Every channel to 0 mbar, waiting until each reads under LIMIT_MBAR before the fluidics are released,
+    so no unit is let go still holding pressure; the last pressures read."""
+    set_pressures(service, (0.0,) * CHANNELS)
+    end = time.monotonic() + timeout_s
+    pressures: list[float] = []
+    while time.monotonic() < end:
+        time.sleep(0.5)
+        pressures = readings(service, 0.5)["pressures"]
+        if pressures and all(abs(p) < limit_mbar for p in pressures):
+            break
+    return pressures
+
+
 def set_flows(service: Any, values: tuple[float, ...]) -> None:
     for index, value in enumerate(values):
         service.run("acquisition", "set_channel_flow", {"channel_index": index, "channel_flow_ul_min": float(value)})
@@ -240,10 +254,12 @@ def wash(context: Context, *, ipa_flows: tuple[float, ...] = (300, 80, 80), ipa_
             phases.append({"phase": "dry", **readings(service, MEAN_S)})
         finally:
             try:
-                set_pressures(service, (0.0,) * CHANNELS)
+                pressures = release_at_zero(service)
+                low = pressures and all(abs(p) < 5.0 for p in pressures)
+                print(f"wash: pressures {pressures} mbar" + ("" if low else ", NOT yet at 0"))
             finally:
                 service.do("disconnect_fluidics")
-                print("wash: every channel at 0, fluidics released: off")
+                print("wash: fluidics released: off")
     return {"phases": phases, "ipa_flows": list(ipa_flows), "ipa_s": ipa_s,
             "dry_pressures": list(dry_pressures), "dry_s": dry_s}
 
