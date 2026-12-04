@@ -1,7 +1,9 @@
 """Built-in rig commands: stepped runs that always end at rest, IPA corrections, the Mac client's one-line jobs."""
 
 import importlib.util
+import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,7 +13,7 @@ from admet import rig_commands
 from admet.agent import Budget, Cancelled
 from admet.core.home import AdmetHome
 from admet.core.service import Admet
-from admet.rig_commands import REST, Context, rate_hz, rig_corrections
+from admet.rig_commands import REST, Context, SessionStore, rate_hz, rig_corrections
 
 
 def load_client():
@@ -142,12 +144,143 @@ class PieceTests(unittest.TestCase):
                          "qc_method='outline', label='stepped', record=False)\n")
         self.assertEqual(script("wash"), "RESULT = rig.wash(ipa_flows=(300.0, 80.0, 80.0), ipa_s=60.0, "
                                          "dry_pressures=(2000.0, 2000.0, 2000.0), dry_s=120.0)\n")
-        self.assertEqual(script("setup", "--minutes", "2"), "RESULT = rig.setup(minutes=2.0, qc_method='caps')\n")
+        self.assertEqual(script("view", "--minutes", "2"), "RESULT = rig.view(minutes=2.0, qc_method='caps')\n")
+        self.assertEqual(script("setup", "--prime", "80,40,40", "--no-camera"),
+                         "RESULT = rig.session_setup(prime_flows=(80.0, 40.0, 40.0), reference_flows=(300.0, 40.0, 40.0), "
+                         "reference_s=15.0, position_min=10.0, roi_min=10.0, prime_timeout_s=600.0, camera=False)\n")
+        self.assertEqual(script("run-reference", "--hold", "20"),
+                         "RESULT = rig.reference(hold_s=20.0, qc_method='caps', label='reference')\n")
         with self.assertRaisesRegex(ValueError, "three values"):
             script("stepped", "--pressures", "790,410")
 
 
 
+
+
+def settings_sent(run):
+    """Each set_channel_* call as (kind, channel, value), in order."""
+    sent = []
+    for call in run.call_args_list:
+        if call.args[1] == "set_channel_pressure":
+            sent.append(("p", call.args[2]["channel_index"], call.args[2]["channel_pressure_mbar"]))
+        elif call.args[1] == "set_channel_flow":
+            sent.append(("f", call.args[2]["channel_index"], call.args[2]["channel_flow_ul_min"]))
+    return sent
+
+
+class SessionTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = AdmetHome(tmp.name).ensure()
+        self.service = Admet(home=home.root)
+        self.out = Path(tmp.name)
+        self.asked = []
+
+    def wait_for_user(self, message, timeout_s=None, *, answer=False):
+        self.asked.append(message)
+        if "STOP" in message:
+            time.sleep(0.2)
+        return True
+
+    def setup_session(self, **given):
+        options = dict(camera=False, reference_s=1.0, mean_s=0.5, settle_s=1.0, simulated=True) | given
+        return rig_commands.session_setup(Context(self.service, self.out, wait_for_user=self.wait_for_user), **options)
+
+    def test_primes_in_sequence_then_reference_and_zero_flow_rest_corrected_by_hand(self):
+        with mock.patch.object(self.service, "run", wraps=self.service.run) as run:
+            result = self.setup_session(correct=lambda measured, reference: [30.0, 20.0, 35.0])
+        sent = settings_sent(run)
+        prime_1 = [("p", 1, 0.0), ("p", 2, 0.0), ("f", 0, 100.0), ("p", 0, 0.0),
+                   ("p", 0, 0.0), ("p", 2, 0.0), ("f", 1, 50.0), ("p", 1, 0.0),
+                   ("p", 0, 0.0), ("p", 1, 0.0), ("f", 2, 50.0), ("p", 2, 0.0)]
+        self.assertEqual(sent[:12], prime_1)
+        self.assertEqual(sent[12:24], [("f", c, v) for _k, c, v in prime_1])         # held at zero flow instead
+        self.assertEqual(sent[24:], [("f", 0, 300.0), ("f", 1, 40.0), ("f", 2, 40.0), ("f", 0, 0.0), ("f", 1, 0.0),
+                                     ("f", 2, 0.0), ("p", 0, 30.0), ("p", 1, 20.0), ("p", 2, 35.0)])
+        self.assertEqual([m.split(" at ")[0] for m in self.asked if "START" in m],
+                         ["press Enter to START priming L", "press Enter to START priming M1",
+                          "press Enter to START priming M2"] * 2)
+        self.assertIn("attach the tubing to the chip, then press Enter", self.asked)
+        for records in (result["prime_1"], result["prime_2"]):
+            self.assertEqual([r["channel"] for r in records], ["L", "M1", "M2"])
+            self.assertTrue(all(r["seconds"] >= 0.2 and r["mean_pressure_mbar"] is not None for r in records))
+        self.assertEqual(result["reference"]["flows"], [300.0, 40.0, 40.0])
+        self.assertEqual(len(result["reference"]["pressures"]), 3)
+        self.assertEqual(len(result["rest"]["measured"]), 3)
+        store = SessionStore.of(self.service)
+        saved = store.latest()
+        self.assertEqual((saved["id"], saved["state"], saved["job_id"]), (result["id"], "done", self.out.name))
+        self.assertEqual(saved["rest_final"], [30.0, 20.0, 35.0])
+        self.assertEqual(saved["reference_pressures"], result["reference"]["pressures"])
+        self.assertEqual([r["channel"] for r in saved["prime2"]], ["L", "M1", "M2"])
+        self.assertTrue(saved["details"]["rest"]["edited"])
+        self.assertEqual(store.path, Path(self.service.home.control_dir) / "agent.db")
+        self.assertNotIn("session", self.service.rig())
+        self.assertEqual(rig_commands.session_rest(self.service), (30.0, 20.0, 35.0))
+        self.assertEqual(json.loads((self.out / "setup.json").read_text())["rest"]["final"], [30.0, 20.0, 35.0])
+        self.assertFalse(self.service.state()["fluidics"])
+
+    def test_the_rest_typed_in_the_console_or_kept_as_measured(self):
+        typed = iter(["37, 25", "31,21,36"])
+        context = Context(self.service, self.out, wait_for_user=lambda message, timeout_s=None, answer=False: next(typed))
+        with mock.patch.dict("sys.modules", {"tkinter": None}):
+            self.assertEqual(rig_commands._correct_rest(context, [1.0, 2.0, 3.0], [9.0, 9.0, 9.0], None, 5),
+                             [31.0, 21.0, 36.0])
+        self.assertEqual(rig_commands._correct_rest(context, [1.0, 2.0, 3.0], [9.0, 9.0, 9.0],
+                                                    lambda measured, reference: None, 5), [1.0, 2.0, 3.0])
+
+    def test_an_error_mid_setup_ends_at_zero_flow_then_rest_or_0_mbar_and_releases(self):
+        def broken(measured, reference):
+            raise RuntimeError("the window broke")
+
+        with mock.patch.object(self.service, "run", wraps=self.service.run) as run:
+            with self.assertRaisesRegex(RuntimeError, "window broke"):
+                self.setup_session(correct=broken)
+        sent = settings_sent(run)
+        measured = [v for kind, _c, v in sent[-3:]]
+        self.assertEqual(sent[-6:-3], [("f", 0, 0.0), ("f", 1, 0.0), ("f", 2, 0.0)])
+        self.assertEqual([kind for kind, _c, _v in sent[-3:]], ["p", "p", "p"])
+        self.assertEqual(len(measured), 3)
+        store = SessionStore.of(self.service)
+        self.assertIsNone(store.latest())
+        self.assertEqual((store.list()[0]["state"], store.list()[0]["notes"]), ("failed", "RuntimeError: the window broke"))
+        self.assertEqual(rig_commands.session_rest(self.service), REST)
+        self.assertFalse(self.service.state()["fluidics"])
+
+        def cancel_at_attach(message, timeout_s=None, *, answer=False):
+            if "attach" in message:
+                raise Cancelled("cancelled")
+            return True
+
+        released = []
+        with mock.patch.object(rig_commands, "release_at_zero", lambda service: released.append(1) or [0.0] * 3), \
+                mock.patch.object(self.service, "run", wraps=self.service.run) as run:
+            with self.assertRaises(Cancelled):
+                rig_commands.session_setup(Context(self.service, self.out, wait_for_user=cancel_at_attach),
+                                           camera=False, simulated=True)
+        self.assertEqual(settings_sent(run)[-3:], [("f", 0, 0.0), ("f", 1, 0.0), ("f", 2, 0.0)])
+        self.assertEqual(released, [1])
+        self.assertFalse(self.service.state()["fluidics"])
+        self.assertEqual([found["state"] for found in store.list()], ["cancelled", "failed"])
+        self.assertIsNone(store.latest())
+
+    def test_stepped_rests_at_the_session_and_a_step_a_is_its_reference(self):
+        with self.assertRaisesRegex(ValueError, "no session"):
+            rig_commands.stepped(Context(self.service, self.out), ["A"], record=False, simulated=True)
+        store = SessionStore.of(self.service)
+        store.add(state="done", reference_pressures=[500.0, 300.0, 350.0], rest_final=[30.0, 20.0, 35.0])
+        store.add(state="failed", reference_pressures=[1.0, 1.0, 1.0], rest_final=[1.0, 1.0, 1.0])
+        result = rig_commands.stepped(Context(self.service, self.out), ["A", (790, 410, 520)], hold_s=0.2,
+                                      record=False, simulated=True)
+        self.assertEqual([step["pressure"] for step in result["steps"]], [[500.0, 300.0, 350.0], [790.0, 410.0, 520.0]])
+        self.assertEqual(result["rest"]["target"], [30.0, 20.0, 35.0])
+        with self.assertRaisesRegex(ValueError, "reference"):
+            rig_commands.stepped(Context(self.service, self.out), ["A"], mode="flow", record=False, simulated=True)
+        with mock.patch.object(rig_commands, "stepped", return_value={}) as run:
+            rig_commands.bind(Context(self.service, self.out)).reference(hold_s=30)
+        self.assertEqual(run.call_args.args[1:], (["A"],))
+        self.assertEqual((run.call_args.kwargs["mode"], run.call_args.kwargs["hold_s"]), ("pressure", 30))
 
 
 class ReleaseTests(unittest.TestCase):

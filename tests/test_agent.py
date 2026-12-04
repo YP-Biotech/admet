@@ -315,7 +315,30 @@ for run_id in ("20261201_120000_a", "20261201_120100_b"):
         self.waiting(job_id)
         lines.put("\n")                                                                     # Enter at the rig
         self.assertEqual(self.wait(job_id)["result"], True)
+        job_id = self.submit("RESULT = wait_for_user('rest pressures?', answer=True)")
+        self.waiting(job_id)
+        lines.put(" 31,21,36\n")                                                           # typed at the rig
+        self.assertEqual(self.wait(job_id)["result"], "31,21,36")
+        job_id = self.submit("RESULT = wait_for_user('rest pressures?', answer=True)")
+        self.waiting(job_id)
+        self.call("POST", f"/jobs/{job_id}/continue", {"text": "30,20,35"})                 # typed on the Mac
+        self.assertEqual(self.wait(job_id)["result"], "30,20,35")
         lines.put("")
+
+    def test_the_status_shows_the_latest_finished_session_and_sessions_lists_them_all(self):
+        from admet.rig_commands import SessionStore
+
+        agent = self.start()
+        store = SessionStore.of(agent.service)
+        store.add(started_at="2026-12-04T10:00:00", state="done", reference_pressures=[500.0, 300.0, 350.0],
+                  rest_final=[30.0, 20.0, 35.0])
+        store.add(started_at="2026-12-04T11:00:00", state="cancelled")
+        status = json.loads(self.call("GET", "/status")[1])
+        self.assertEqual(status["session"], {"id": 1, "started_at": "2026-12-04T10:00:00",
+                                             "reference_pressures": [500.0, 300.0, 350.0],
+                                             "rest_final": [30.0, 20.0, 35.0]})
+        listed = json.loads(self.call("GET", "/sessions?limit=5")[1])
+        self.assertEqual([found["state"] for found in listed], ["cancelled", "done"])
 
     def test_a_wash_counts_no_liquid_waits_for_empty_tubes_and_ends_at_zero(self):
         from admet import rig_commands

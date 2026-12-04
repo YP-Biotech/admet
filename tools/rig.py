@@ -5,10 +5,14 @@
     uv run python tools/rig.py stepped --pressures "790,410,520;790,360,470" --hold 10
     uv run python tools/rig.py stepped --flows "300,40,40" --hold 30 --method outline
     uv run python tools/rig.py wash                      # IPA, wait for empty tubes, dry, off
-    uv run python tools/rig.py setup --minutes 3         # rest, live window on the rig's screen
+    uv run python tools/rig.py setup                     # the session: camera, priming, reference, rest
+    uv run python tools/rig.py run-reference --hold 30   # the session's reference pressures, recorded
+    uv run python tools/rig.py view --minutes 3          # rest, live window on the rig's screen
     uv run python tools/rig.py fetch JOB_ID --wait-analysis   # report2.png, tracks.csv, ... once measured in full
     uv run python tools/rig.py continue JOB_ID           # the person at the rig has done what it waits for
+    uv run python tools/rig.py continue JOB_ID "37,25,40"   # ... with what they would type there
     uv run python tools/rig.py status
+    uv run python tools/rig.py sessions --limit 5          # the session setups, newest first
     uv run python tools/rig.py cancel JOB_ID
     uv run python tools/rig.py estop
     uv run python tools/rig.py get runs/20261201_140000_x/run.db [OUT]
@@ -63,8 +67,20 @@ def command_script(args: argparse.Namespace) -> str:
     if args.command == "wash":
         return (f"RESULT = rig.wash(ipa_flows={triples(args.ipa)[0]!r}, ipa_s={args.ipa_s!r}, "
                 f"dry_pressures={triples(args.dry)[0]!r}, dry_s={args.dry_s!r})\n")
+    if args.command == "view":
+        return f"RESULT = rig.view(minutes={args.minutes!r}, qc_method={args.method!r})\n"
     if args.command == "setup":
-        return f"RESULT = rig.setup(minutes={args.minutes!r}, qc_method={args.method!r})\n"
+        given = (f"prime_flows={triples(args.prime)[0]!r}, reference_flows={triples(args.reference)[0]!r}, "
+                 f"reference_s={args.reference_s!r}, position_min={args.position_min!r}, roi_min={args.roi_min!r}, "
+                 f"prime_timeout_s={args.prime_timeout_min * 60!r}")
+        if args.no_camera:
+            given += ", camera=False"
+        return f"RESULT = rig.session_setup({given})\n"
+    if args.command == "run-reference":
+        given = f"hold_s={args.hold!r}, qc_method={args.method!r}, label={args.label!r}"
+        if args.no_record:
+            given += ", record=False"
+        return f"RESULT = rig.reference({given})\n"
     raise ValueError(f"{args.command} is no built-in command")
 
 
@@ -146,15 +162,28 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--method", default="caps", choices=("caps", "outline"), help="live QC method (default caps)")
     s.add_argument("--label", default="stepped", help="the recording's label")
     s.add_argument("--no-record", action="store_true", help="no camera, no recording")
+    a = sub.add_parser("run-reference", help="the session's reference pressures held and recorded, back to rest")
+    a.add_argument("--hold", type=float, default=30.0, help="s the reference is held (default 30)")
+    a.add_argument("--method", default="caps", choices=("caps", "outline"), help="live QC method (default caps)")
+    a.add_argument("--label", default="reference", help="the recording's label")
+    a.add_argument("--no-record", action="store_true", help="no camera, no recording")
     w = sub.add_parser("wash", help="IPA, wait for empty tubes, air to dry, then every channel at 0")
     w.add_argument("--ipa", default="300,80,80", help="IPA flows, uL/min, oil,m1,m2 (default 300,80,80)")
     w.add_argument("--ipa-s", type=float, default=60.0, help="s of IPA (default 60)")
     w.add_argument("--dry", default="2000,2000,2000", help="drying pressures, mbar (default 2000,2000,2000)")
     w.add_argument("--dry-s", type=float, default=120.0, help="s of drying (default 120)")
-    u = sub.add_parser("setup", help="the chip at rest and a live window on the rig's screen")
-    u.add_argument("--minutes", type=float, default=3.0)
-    u.add_argument("--method", default="caps", choices=("caps", "outline"))
-    for command in (r, s, w, u):
+    u = sub.add_parser("setup", help="the session: camera, priming, reference and rest pressures")
+    u.add_argument("--prime", default="100,50,50", help="priming flows, uL/min, oil,m1,m2 (default 100,50,50)")
+    u.add_argument("--reference", default="300,40,40", help="reference flows, uL/min (default 300,40,40)")
+    u.add_argument("--reference-s", type=float, default=15.0, help="s the reference flows are held (default 15)")
+    u.add_argument("--position-min", type=float, default=10.0, help="min the full-sensor window stays (default 10)")
+    u.add_argument("--roi-min", type=float, default=10.0, help="min the region window stays (default 10)")
+    u.add_argument("--prime-timeout-min", type=float, default=10.0, help="min each priming wait lasts (default 10)")
+    u.add_argument("--no-camera", action="store_true", help="skip the camera position")
+    v = sub.add_parser("view", help="the chip at rest and a live window on the rig's screen")
+    v.add_argument("--minutes", type=float, default=3.0)
+    v.add_argument("--method", default="caps", choices=("caps", "outline"))
+    for command in (r, s, a, w, u, v):
         command.add_argument("--name", default="")
         command.add_argument("--out", type=Path, default=Path("rig_jobs"))
     f = sub.add_parser("fetch", help="download a job's files (report2.png, tracks.csv, analysis.json, ...)")
@@ -163,7 +192,10 @@ def parser() -> argparse.ArgumentParser:
     f.add_argument("--wait-analysis", action="store_true", help="first wait until the full analysis of its videos is over")
     n = sub.add_parser("continue", help="the person at the rig has done what the job waits for")
     n.add_argument("job")
+    n.add_argument("text", nargs="?", default="", help="what the person would type at the rig")
     sub.add_parser("status")
+    e = sub.add_parser("sessions", help="the session setups kept on the rig, newest first")
+    e.add_argument("--limit", type=int, default=10)
     sub.add_parser("estop")
     c = sub.add_parser("cancel")
     c.add_argument("job")
@@ -177,7 +209,7 @@ def main() -> int:
     args = parser().parse_args()
     if args.command == "run":
         return run(args.script.read_text(encoding="utf-8"), args.name or args.script.stem, args.out)
-    if args.command in ("stepped", "wash", "setup"):
+    if args.command in ("stepped", "run-reference", "wash", "setup", "view"):
         try:
             script = command_script(args)
         except ValueError as exc:
@@ -186,7 +218,12 @@ def main() -> int:
     if args.command == "fetch":
         return fetch(args.job, args.out, args.wait_analysis)
     if args.command == "continue":
-        print(json.dumps(call("POST", f"/jobs/{args.job}/continue", {}), indent=1))
+        print(json.dumps(call("POST", f"/jobs/{args.job}/continue", {"text": args.text}), indent=1))
+    elif args.command == "sessions":
+        for found in call("GET", f"/sessions?limit={args.limit}"):
+            print(f"{found['id']:>4} {found['started_at']} {found['state']:<9} job {found['job_id']}  "
+                  f"reference {found['reference_pressures']} mbar  rest {found['rest_final']} mbar"
+                  + (f"  ({found['notes']})" if found.get("notes") else ""))
     elif args.command == "status":
         print(json.dumps(call("GET", "/status"), indent=1))
     elif args.command == "estop":

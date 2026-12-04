@@ -2,7 +2,8 @@
 
 Each command takes the job's context (the service, its folder, ``check()``, the liquid budget and
 a way to ask the person at the rig) and leaves the rig as it found it: fluidics and camera
-disconnected, the chip at rest after a stepped run, every channel at 0 after a wash.
+disconnected, the chip at rest after a stepped run or a session setup, every channel at 0 after
+a wash. The session setup keeps on the rig the reference pressures and rest pressures later runs use.
 """
 
 from __future__ import annotations
@@ -19,16 +20,17 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
 
-REST = (37.0, 25.0, 40.0)                 # mbar, oil/M1/M2: the chip at rest
+REST = (37.0, 25.0, 40.0)                 # mbar, oil/M1/M2: the chip at rest without a session
 CHANNELS = 3
+NAMES = ("L", "M1", "M2")
 UI_ONLY = {"camera_index", "camera_nerd_mode", "camera_preview_off_recording", "camera_video_fps"}
 MEAN_S = 5.0                              # the stretch of each step its means cover, s
 LEAD_S, TAIL_S = 1.0, 3.0                 # recorded before the first step and after rest, s
 
 
-def _ask(message: str, timeout_s: float | None = None) -> bool:
-    input(f"{message} [Enter] ")
-    return True
+def _ask(message: str, timeout_s: float | None = None, *, answer: bool = False) -> Any:
+    text = input(f"{message} [Enter] ")
+    return text.strip() if answer else True
 
 
 @dataclass
@@ -45,7 +47,9 @@ def bind(context: Context) -> SimpleNamespace:
     service = context.service
     return SimpleNamespace(
         REST=REST, stepped=functools.partial(stepped, context), wash=functools.partial(wash, context),
-        setup=functools.partial(setup, context), rest=functools.partial(rest, service),
+        view=functools.partial(view, context), session_setup=functools.partial(session_setup, context),
+        reference=functools.partial(reference, context), session=functools.partial(session, service),
+        rest=functools.partial(rest, service),
         rest_check=functools.partial(rest_check, service), corrections=functools.partial(rig_corrections, service),
         readings=functools.partial(readings, service))
 
@@ -144,13 +148,16 @@ def _quietly(service: Any, action: str) -> None:
 
 
 # -- camera ------------------------------------------------------------------------------------------
-def _open_camera(service: Any, qc_method: str, camera_size: tuple[int, int] | None, **qc: Any) -> None:
+def _open_camera(service: Any, qc_method: str, camera_size: tuple[int, int] | None,
+                 offsets: tuple[int, int] | None = None, **qc: Any) -> None:
+    """The camera live on the rig's saved settings: CAMERA_SIZE at the saved offsets, or at OFFSETS."""
     for action in ("stop_camera_live", "disconnect_camera"):
         _quietly(service, action)
     overrides: dict[str, Any] = {"camera_qc_method": qc_method, **qc}
     if camera_size:
-        overrides |= {"camera_width": int(camera_size[0]), "camera_height": int(camera_size[1]),
-                      "camera_offset_x": 0, "camera_offset_y": 0}
+        overrides |= {"camera_width": int(camera_size[0]), "camera_height": int(camera_size[1])}
+    if offsets is not None:
+        overrides |= {"camera_offset_x": int(offsets[0]), "camera_offset_y": int(offsets[1])}
     service.run("acquisition", "connect_camera", {"camera_index": 0})
     service.run("acquisition", "set_camera_settings", rig_camera(service, **overrides))
     service.run("acquisition", "start_camera_live", {})
@@ -164,18 +171,20 @@ def _close_camera(service: Any) -> None:
 # -- commands ----------------------------------------------------------------------------------------
 def stepped(context: Context, steps: list, *, mode: str = "pressure", hold_s: float = 10.0, record: bool = True,
             qc_method: str = "caps", qc_burst_frames: int = 16, qc_window_s: float = 5.0,
-            camera_size: tuple[int, int] | None = (320, 80), rest_pressures: tuple[float, ...] = REST,
+            camera_size: tuple[int, int] | None = (320, 80), rest_pressures: tuple[float, ...] | None = None,
             label: str = "stepped", simulated: bool = False) -> dict[str, Any]:
     """Each step's three values (pressures in mbar, or flows in µL/min) held for HOLD_S, in one
     recording with live QC from a second before the first step to a few seconds after rest; the
-    chip back at rest whatever happens. Each step's means over its last 5 s, the rest check and
-    the recording's facts. Where each step was goes to the job's steps.json (see write_steps)."""
+    chip back at rest whatever happens. A step "A" is the session's reference pressures, and the
+    rest is the session's unless given (REST without a session). Each step's means over its last
+    5 s, the rest check and the recording's facts. Where each step was goes to the job's steps.json
+    (see write_steps)."""
     if mode not in ("pressure", "flow"):
         raise ValueError(f"mode is 'pressure' or 'flow', not {mode!r}")
-    steps = [tuple(float(v) for v in step) for step in steps]
-    if not steps or any(len(step) != CHANNELS for step in steps):
-        raise ValueError("each step has three values: oil, M1, M2")
-    service, apply = context.service, set_pressures if mode == "pressure" else set_flows
+    service = context.service
+    steps = _expand(service, steps, mode)
+    rest_pressures = tuple(rest_pressures) if rest_pressures is not None else session_rest(service)
+    apply = set_pressures if mode == "pressure" else set_flows
     unit = "mbar" if mode == "pressure" else "uL/min"
     done: list[dict[str, Any]] = []
     timed: list[dict[str, Any]] = []
@@ -303,9 +312,9 @@ def wash(context: Context, *, ipa_flows: tuple[float, ...] = (300, 80, 80), ipa_
             "dry_pressures": list(dry_pressures), "dry_s": dry_s}
 
 
-def setup(context: Context, *, minutes: float = 3, qc_method: str = "caps",
-          camera_size: tuple[int, int] | None = (320, 80), rest_pressures: tuple[float, ...] = REST,
-          simulated: bool = False) -> dict[str, Any]:
+def view(context: Context, *, minutes: float = 3, qc_method: str = "caps",
+         camera_size: tuple[int, int] | None = (320, 80), rest_pressures: tuple[float, ...] | None = None,
+         simulated: bool = False) -> dict[str, Any]:
     """The chip at rest and a live window on the rig's screen for MINUTES: the frame, the walls,
     what the QC method finds, droplets per frame and a rough rate. Esc or closing the window ends
     it. The last frame and a burst of 64 consecutive frames are kept."""
@@ -316,8 +325,9 @@ def setup(context: Context, *, minutes: float = 3, qc_method: str = "caps",
     from admet.engines.opencv.scale import wall_rows
 
     service = context.service
+    rest_pressures = tuple(rest_pressures) if rest_pressures is not None else session_rest(service)
     engine = service.engine("acquisition")
-    title = "admet setup"
+    title = "admet view"
     burst: deque = deque(maxlen=64)
     recent: deque = deque(maxlen=40)
     counts: deque = deque(maxlen=30)
@@ -342,11 +352,11 @@ def setup(context: Context, *, minutes: float = 3, qc_method: str = "caps",
         rest(service, rest_pressures)
         _hold(context, 2.0)
         check = rest_check(service, rest_pressures)
-        print(f"setup: rest {check['pressures']} vs {check['target']} mbar: {'ok' if check['all_ok'] else 'OFF'}")
+        print(f"view: rest {check['pressures']} vs {check['target']} mbar: {'ok' if check['all_ok'] else 'OFF'}")
         _open_camera(service, qc_method, camera_size)
         unsubscribe = engine.subscribe_camera_frames(take)
         fps = float(engine.camera.get_resulting_framerate() or 0.0)
-        print(f"setup: live window on the rig for {minutes:g} min at {fps:.0f} fps; Esc or closing it ends it")
+        print(f"view: live window on the rig for {minutes:g} min at {fps:.0f} fps; Esc or closing it ends it")
         cv2.namedWindow(title, cv2.WINDOW_AUTOSIZE)
         end, background_at = time.monotonic() + minutes * 60, 0.0
         while (left := end - time.monotonic()) > 0:
@@ -379,9 +389,9 @@ def setup(context: Context, *, minutes: float = 3, qc_method: str = "caps",
                 break
         files, kept = [], [_gray(f) for f in latest()]
         if kept:
-            cv2.imwrite(str(context.out / "setup_last.png"), kept[-1])
-            np.save(context.out / "setup_burst.npy", np.stack(kept))
-            files = ["setup_last.png", "setup_burst.npy"]
+            cv2.imwrite(str(context.out / "view_last.png"), kept[-1])
+            np.save(context.out / "view_burst.npy", np.stack(kept))
+            files = ["view_last.png", "view_burst.npy"]
     finally:
         if unsubscribe is not None:
             unsubscribe()
@@ -393,8 +403,578 @@ def setup(context: Context, *, minutes: float = 3, qc_method: str = "caps",
     result = {"rest": check, "method": qc_method, "fps": fps, "walls": list(walls) if walls else None,
               "droplets_per_frame": round(float(np.mean(counts)), 2) if counts else None,
               "rate_hz": round(float(np.median(rates)), 1) if rates else None, "files": files}
-    print("setup:", result)
+    print("view:", result)
     return result
+
+
+# -- the session ---------------------------------------------------------------------------------
+SENSOR = (640, 480)                       # the camera's full sensor, px
+ROI = (320, 80)                           # the region runs record, px
+SENSOR_ZOOM, ROI_ZOOM = 1.5, 3            # how much bigger the windows show them
+CHANNEL_UM = 125.0                        # the channel's width when the rig's optics give none
+WALL_MARGIN_PX = 4                        # each wall at least this far inside the region
+CALM_FLOW, CALM_S = 1.0, 3.0              # zero flow is settled once every |flow| < 1 µL/min for 3 s
+ARROWS = {2424832: (-1, 0), 65361: (-1, 0), 63234: (-1, 0), 2490368: (0, -1), 65362: (0, -1), 63232: (0, -1),
+          2555904: (1, 0), 65363: (1, 0), 63235: (1, 0), 2621440: (0, 1), 65364: (0, 1), 63233: (0, 1)}
+
+
+class SessionStore:
+    """Every session setup, done or not, as a row of agent.db in the home's control folder."""
+
+    COLUMNS = ("started_at", "finished_at", "job_id", "state", "reference_flows", "reference_pressures",
+               "rest_measured", "rest_final", "prime1", "prime2", "camera", "optics", "notes", "details")
+    JSON = {"reference_flows", "reference_pressures", "rest_measured", "rest_final", "prime1", "prime2", "camera",
+            "optics", "details"}
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+
+    @classmethod
+    def of(cls, service: Any) -> SessionStore:
+        return cls(Path(service.home.control_dir) / "agent.db")
+
+    @contextlib.contextmanager
+    def _connect(self) -> Any:
+        import sqlite3
+
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        connection = sqlite3.connect(self.path, timeout=10.0)
+        connection.row_factory = sqlite3.Row
+        try:
+            with connection:
+                connection.execute("CREATE TABLE IF NOT EXISTS sessions (id INTEGER PRIMARY KEY, "
+                                   + ", ".join(f"{c} TEXT" for c in self.COLUMNS) + ")")
+                yield connection
+        finally:
+            connection.close()
+
+    def add(self, **row: Any) -> int:
+        values = [json.dumps(row.get(c)) if c in self.JSON else row.get(c) for c in self.COLUMNS]
+        with self._connect() as connection:
+            cursor = connection.execute(f"INSERT INTO sessions ({', '.join(self.COLUMNS)}) "
+                                        f"VALUES ({', '.join('?' * len(self.COLUMNS))})", values)
+            return int(cursor.lastrowid)
+
+    def list(self, limit: int = 20, *, done_only: bool = False) -> list[dict[str, Any]]:
+        """The newest sessions first."""
+        where = "WHERE state = 'done' " if done_only else ""
+        with self._connect() as connection:
+            rows = connection.execute(f"SELECT * FROM sessions {where}ORDER BY id DESC LIMIT ?", (int(limit),)).fetchall()
+        return [{k: json.loads(row[k]) if k in self.JSON and row[k] is not None else row[k] for k in row.keys()}
+                for row in rows]
+
+    def latest(self, done_only: bool = True) -> dict[str, Any] | None:
+        found = self.list(1, done_only=done_only)
+        return found[0] if found else None
+
+
+def session(service: Any) -> dict[str, Any]:
+    """The rig's latest finished session setup: its reference and rest pressures, priming, camera and optics."""
+    return SessionStore.of(service).latest() or {}
+
+
+def session_rest(service: Any) -> tuple[float, ...]:
+    """The session's final rest pressures, else REST."""
+    final = session(service).get("rest_final")
+    return tuple(float(v) for v in final) if final else REST
+
+
+def session_reference(service: Any) -> tuple[float, ...]:
+    """The session's reference pressures, mbar oil/M1/M2."""
+    pressures = session(service).get("reference_pressures")
+    if not pressures:
+        raise ValueError("the rig has no session: run tools/rig.py setup first")
+    return tuple(float(v) for v in pressures)
+
+
+def _expand(service: Any, steps: list, mode: str) -> list[tuple[float, ...]]:
+    """The steps as three values each, a step "A" as the session's reference pressures."""
+    expanded = []
+    for step in steps:
+        if isinstance(step, str):
+            if step.strip().upper() != "A" or mode != "pressure":
+                raise ValueError(f"a step given by name is 'A', the session's reference pressures, not {step!r}")
+            step = session_reference(service)
+        expanded.append(tuple(float(v) for v in step))
+    if not expanded or any(len(step) != CHANNELS for step in expanded):
+        raise ValueError("each step has three values: oil, M1, M2")
+    return expanded
+
+
+def reference(context: Context, *, hold_s: float = 30.0, label: str = "reference", **given: Any) -> dict[str, Any]:
+    """The session's reference pressures held for HOLD_S, recorded as a stepped run is."""
+    return stepped(context, ["A"], mode="pressure", hold_s=hold_s, label=label, **given)
+
+
+def session_setup(context: Context, *, position_min: float = 10.0, roi_min: float = 10.0,
+                  prime_flows: tuple[float, ...] = (100, 50, 50), prime_timeout_s: float = 600.0,
+                  attach_timeout_s: float = 1800.0, reference_flows: tuple[float, ...] = (300, 40, 40),
+                  reference_s: float = 15.0, mean_s: float = 5.0, settle_s: float = 20.0,
+                  correct_timeout_s: float = 300.0, channel_width_um: float | None = None, camera: bool = True,
+                  correct: Callable[[list[float], list[float]], Any] | None = None,
+                  simulated: bool = False) -> dict[str, Any]:
+    """The session setup at the rig, phase by phase, each step started by the person there:
+    the camera placed (full sensor, then the 320×80 region with its walls), each channel primed
+    before and after the tubing goes on the chip, the reference flows held to read their pressures,
+    zero flow to read the rest pressures, those corrected by hand, and the chip left at them. The
+    session goes to agent.db (a cut-short one too, with its state), setup.json and the result;
+    the camera's region and the optics to the rig's settings. On any error or cancel the
+    chip ends at zero flow and rest pressures when known, else at 0 mbar; camera and fluidics are
+    released. CAMERA False skips the camera, CORRECT(measured, reference) replaces the window."""
+    service = context.service
+    record: dict[str, Any] = {"started_at": datetime.now().isoformat(timespec="seconds"), "phases": []}
+    fluidics = done = False
+    known: list[float] | None = None
+    state, notes = "failed", ""
+
+    def phase(number: int, text: str) -> None:
+        print(f"===== setup {number}/8: {text} =====")
+        record["phases"].append({"phase": number, "what": text, "at": datetime.now().isoformat(timespec="seconds")})
+
+    try:
+        phase(1, "fluidics on the rig's calibration, camera")
+        service.do("connect_fluidics", {"simulated": simulated})
+        fluidics = True
+        service.do("apply_corrections", rig_corrections(service))
+        phase(2, "camera position")
+        record["camera"], record["optics"] = (
+            _place_camera(context, position_min * 60, roi_min * 60, channel_width_um) if camera else (None, None))
+        if not camera:
+            print("camera: skipped")
+        phase(3, "prime 1: tubing not on the chip, the other channels at 0 mbar")
+        record["prime_1"] = _prime(context, prime_flows, "pressure", prime_timeout_s)
+        phase(4, "tubing onto the chip")
+        if not context.wait_for_user("attach the tubing to the chip, then press Enter", attach_timeout_s):
+            raise TimeoutError("the tubing was not attached in time")
+        phase(5, "prime 2: on the chip, the other channels held at zero flow")
+        record["prime_2"] = _prime(context, prime_flows, "flow", prime_timeout_s)
+        phase(6, f"reference {_row(reference_flows).strip()} uL/min by flow for {reference_s:g} s, then zero flow")
+        record["reference"], measured = _reference(context, reference_flows, reference_s, mean_s, settle_s)
+        known = measured
+        phase(7, "rest pressures by hand")
+        final = _correct_rest(context, measured, record["reference"]["pressures"], correct, correct_timeout_s)
+        known = final
+        set_pressures(service, tuple(final))
+        print(f"rest at {_row(final).strip()} mbar")
+        _hold(context, 3.0)
+        check = rest_check(service, tuple(final))
+        print(f"rest check: {check['pressures']} vs {check['target']} mbar: {'ok' if check['all_ok'] else 'OFF'}")
+        record["rest"] = {"measured": measured, "final": final, "edited": final != measured, "check": check,
+                          "settled": record["reference"].pop("settled")}
+        phase(8, "session saved")
+        done, state = True, "done"
+    except BaseException as exc:
+        state = "cancelled" if type(exc).__name__ in ("Cancelled", "KeyboardInterrupt") else "failed"
+        notes = f"{type(exc).__name__}: {exc}"
+        raise
+    finally:
+        try:
+            if fluidics and not done:
+                _safe_end(service, known)
+        finally:
+            try:
+                if fluidics:
+                    service.do("disconnect_fluidics")
+                    print("setup: fluidics released" + ("" if done else " after the setup was cut short"))
+            finally:
+                record |= {"finished_at": datetime.now().isoformat(timespec="seconds"), "state": state, "notes": notes}
+                try:
+                    record["id"] = _keep_session(context, record)
+                except Exception:
+                    if done:
+                        raise
+                    print("setup: the cut-short session could not be kept")
+    print(f"setup: reference {record['reference']['pressures']} mbar, rest {record['rest']['final']} mbar")
+    return record
+
+
+def _keep_session(context: Context, record: dict[str, Any]) -> int:
+    """The session as a row of agent.db and as the job's setup.json; its row id."""
+    reference = record.get("reference") or {}
+    rest = record.get("rest") or {}
+    row = SessionStore.of(context.service).add(
+        started_at=record["started_at"], finished_at=record["finished_at"], job_id=context.out.name,
+        state=record["state"], reference_flows=reference.get("flows"), reference_pressures=reference.get("pressures"),
+        rest_measured=rest.get("measured"), rest_final=rest.get("final"), prime1=record.get("prime_1"),
+        prime2=record.get("prime_2"), camera=record.get("camera"), optics=record.get("optics"),
+        notes=record["notes"], details=record)
+    (context.out / "setup.json").write_text(json.dumps(record | {"id": row}, indent=1), encoding="utf-8")
+    print(f"setup: session {row} kept ({record['state']})")
+    return row
+
+
+def _safe_end(service: Any, rest_pressures: list[float] | None) -> None:
+    """Zero flow, then the rest pressures when known, else every channel at 0 mbar."""
+    try:
+        set_flows(service, (0.0,) * CHANNELS)
+    finally:
+        if rest_pressures:
+            rest(service, tuple(rest_pressures))
+            print(f"setup: zero flow, then rest at {_row(rest_pressures).strip()} mbar")
+        else:
+            print(f"setup: zero flow, then 0 mbar: {release_at_zero(service)}")
+
+
+def _prime(context: Context, flows: tuple[float, ...], others: str, timeout_s: float) -> list[dict[str, Any]]:
+    """Each channel in turn at its flow from Enter to Enter, the others at 0 mbar (OTHERS
+    "pressure") or at zero flow ("flow"): its seconds, volume pushed and mean pressure."""
+    service, primed = context.service, []
+    for index, flow in enumerate(flows):
+        name = NAMES[index]
+        if not context.wait_for_user(f"press Enter to START priming {name} at {float(flow):g} uL/min", timeout_s):
+            raise TimeoutError(f"priming {name} was not started in time")
+        for other in range(CHANNELS):
+            if other != index:
+                _hold_channel(service, other, others)
+        _set_flow(service, index, float(flow))
+        started = time.monotonic()
+        with _Sampler(service) as sampler:
+            stopped = context.wait_for_user(f"{name} priming at {float(flow):g} uL/min: press Enter to STOP", timeout_s)
+        seconds = time.monotonic() - started
+        _hold_channel(service, index, others)
+        primed.append({"channel": name, "flow_ul_min": float(flow), "timed_out": not stopped,
+                       **sampler.summary(index, seconds)})
+        p = primed[-1]
+        print(f"prime {name}: {p['seconds']:.1f} s, {p['volume_ul']:.1f} uL, mean {p['mean_pressure_mbar']} mbar, "
+              f"mean flow {p['mean_flow_ul_min']} uL/min" + (", stopped by the timeout" if not stopped else ""))
+    return primed
+
+
+def _hold_channel(service: Any, index: int, how: str) -> None:
+    if how == "flow":
+        _set_flow(service, index, 0.0)
+    else:
+        service.run("acquisition", "set_channel_pressure", {"channel_index": index, "channel_pressure_mbar": 0.0})
+
+
+def _set_flow(service: Any, index: int, flow: float) -> None:
+    service.run("acquisition", "set_channel_flow", {"channel_index": index, "channel_flow_ul_min": flow})
+
+
+class _Sampler:
+    """The fluidics' readings collected in the background while a wait for the person blocks."""
+
+    def __init__(self, service: Any) -> None:
+        self.engine, self.snaps, self._stop = service.engine("acquisition"), [], threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self) -> None:
+        while True:
+            last = self.engine.recent_snapshots(1)
+            if last and (not self.snaps or last[-1].elapsed_s > self.snaps[-1].elapsed_s):
+                self.snaps.append(last[-1])
+            if self._stop.wait(0.1):
+                return
+
+    def __enter__(self) -> _Sampler:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self._stop.set()
+        self._thread.join()
+
+    def summary(self, index: int, seconds: float) -> dict[str, Any]:
+        """Channel INDEX's mean pressure and flow, and its volume: the sensor's, else flow × time."""
+        snaps = self.snaps
+        pressure = sum(s.pressures[index] for s in snaps) / len(snaps) if snaps else None
+        flow = sum(s.flows[index] for s in snaps) / len(snaps) if snaps else None
+        volume = snaps[-1].volumes_ul[index] - snaps[0].volumes_ul[index] if len(snaps) > 1 else 0.0
+        source = "sensor"
+        if volume <= 0 and flow is not None:
+            volume, source = flow * seconds / 60.0, "flow x time"
+        return {"seconds": round(seconds, 1), "volume_ul": round(volume, 1), "volume_from": source,
+                "mean_pressure_mbar": None if pressure is None else round(pressure, 1),
+                "mean_flow_ul_min": None if flow is None else round(flow, 1)}
+
+
+def _stats(service: Any, seconds: float) -> dict[str, list[float]]:
+    """Each channel's mean and SD of pressure and flow over the last SECONDS."""
+    snaps = service.engine("acquisition").recent_snapshots()
+    snaps = [s for s in snaps if s.elapsed_s >= snaps[-1].elapsed_s - seconds] if snaps else []
+    result: dict[str, list[float]] = {}
+    for kind in ("pressures", "flows"):
+        columns = [[getattr(s, kind)[i] for s in snaps] for i in range(CHANNELS)] if snaps else []
+        means = [sum(c) / len(c) for c in columns]
+        result[kind] = [round(m, 1) for m in means]
+        result[f"{kind}_sd"] = [round((sum((v - m) ** 2 for v in c) / len(c)) ** 0.5, 2) for c, m in zip(columns, means)]
+    return result
+
+
+def _reference(context: Context, flows: tuple[float, ...], seconds: float, mean_s: float,
+               settle_s: float) -> tuple[dict[str, Any], list[float]]:
+    """The reference FLOWS held for SECONDS, its pressures the means of the last MEAN_S; then
+    every channel at zero flow until the flows settle (or SETTLE_S), its pressures the rest."""
+    service = context.service
+    set_flows(service, tuple(flows))
+    _hold(context, seconds)
+    held = _stats(service, mean_s)
+    print(f"reference: pressures {held['pressures']} mbar (SD {held['pressures_sd']}), "
+          f"flows {held['flows']} uL/min (SD {held['flows_sd']})")
+    set_flows(service, (0.0,) * CHANNELS)
+    print(f"zero flow: waiting for |flow| < {CALM_FLOW:g} uL/min for {CALM_S:g} s (at most {settle_s:g} s)")
+    end, calm_since, settled = time.monotonic() + settle_s, None, False
+    while time.monotonic() < end:
+        _hold(context, 0.25)
+        read = readings(service, 0.5)["flows"]
+        if read and all(abs(f) < CALM_FLOW for f in read):
+            calm_since = calm_since or time.monotonic()
+            if time.monotonic() - calm_since >= CALM_S:
+                settled = True
+                break
+        else:
+            calm_since = None
+    measured = readings(service, 1.0)
+    print(f"rest (zero flow{'' if settled else ', NOT settled'}): pressures {measured['pressures']} mbar, "
+          f"flows {measured['flows']} uL/min")
+    return ({"flows": [float(f) for f in flows], "seconds": seconds, "mean_s": mean_s,
+             "pressures": held["pressures"], "pressures_sd": held["pressures_sd"], "flows_read": held["flows"],
+             "flows_sd": held["flows_sd"], "settled": settled, "zero_flow_flows": measured["flows"]},
+            [float(p) for p in measured["pressures"]])
+
+
+def _correct_rest(context: Context, measured: list[float], reference_pressures: list[float],
+                  correct: Callable[[list[float], list[float]], Any] | None, timeout_s: float) -> list[float]:
+    """The rest pressures as the person at the rig leaves them: a window on the rig, or typed in
+    the agent's console without one, or CORRECT; the measured ones when cancelled."""
+    print(f"rest measured {_row(measured).strip()} mbar; reference {_row(reference_pressures).strip()} mbar")
+    if correct is not None:
+        answer = correct(list(measured), list(reference_pressures))
+    else:
+        try:
+            answer = _rest_window(measured, reference_pressures, timeout_s, context.check)
+        except _NoWindow as exc:
+            print(f"no window on the rig ({exc}): type them in the agent's console")
+            answer = _rest_typed(context, timeout_s)
+    final = [float(v) for v in answer] if answer else list(measured)
+    if len(final) != CHANNELS:
+        raise ValueError("the rest pressures are three values: oil, M1, M2")
+    print(f"rest pressures {'set by hand' if final != list(measured) else 'as measured'}: {_row(final).strip()} mbar")
+    return final
+
+
+class _NoWindow(Exception):
+    pass
+
+
+def _rest_window(measured: list[float], reference_pressures: list[float], timeout_s: float,
+                 check: Callable[[], None]) -> list[float] | None:
+    """A small window on the rig: the rest pressures to edit, the reference ones to read. OK
+    gives the edited ones, Cancel, closing it or the timeout None."""
+    try:
+        import tkinter as tk
+
+        root = tk.Tk()
+    except Exception as exc:
+        raise _NoWindow(str(exc) or type(exc).__name__) from exc
+    answer: dict[str, Any] = {"values": None, "error": None}
+    end = time.monotonic() + timeout_s
+    root.title("admet session: rest pressures")
+    with contextlib.suppress(Exception):
+        root.attributes("-topmost", True)
+    for column, text in enumerate(("channel", "rest mbar", "reference mbar")):
+        tk.Label(root, text=text, padx=8).grid(row=0, column=column)
+    fields = []
+    for i, name in enumerate(NAMES):
+        tk.Label(root, text=name).grid(row=i + 1, column=0)
+        fields.append(tk.StringVar(value=f"{measured[i]:.1f}"))
+        tk.Entry(root, textvariable=fields[-1], width=9).grid(row=i + 1, column=1, padx=8, pady=2)
+        tk.Label(root, text=f"{reference_pressures[i]:.1f}").grid(row=i + 1, column=2)
+    status = tk.Label(root, text="OK keeps these, Cancel the measured ones")
+    status.grid(row=4, column=0, columnspan=3)
+
+    def ok(*_: Any) -> None:
+        try:
+            answer["values"] = [float(v.get()) for v in fields]
+        except ValueError:
+            status.config(text="each one a number, mbar")
+            return
+        root.destroy()
+
+    def tick() -> None:
+        try:
+            check()
+        except BaseException as exc:
+            answer["error"] = exc
+            root.destroy()
+            return
+        if time.monotonic() >= end:
+            root.destroy()
+            return
+        root.after(200, tick)
+
+    tk.Button(root, text="OK", command=ok, width=8).grid(row=5, column=1, pady=6)
+    tk.Button(root, text="Cancel", command=root.destroy, width=8).grid(row=5, column=2, pady=6)
+    root.bind("<Return>", ok)
+    root.bind("<Escape>", lambda *_: root.destroy())
+    root.protocol("WM_DELETE_WINDOW", root.destroy)
+    root.after(200, tick)
+    root.mainloop()
+    if answer["error"] is not None:
+        raise answer["error"]
+    return answer["values"]
+
+
+def _rest_typed(context: Context, timeout_s: float) -> list[float] | None:
+    """The rest pressures typed in the agent's console as oil,M1,M2; None for a bare Enter."""
+    while True:
+        text = context.wait_for_user("rest pressures: type oil,M1,M2 in mbar and press Enter, "
+                                     "or just Enter to keep the measured ones", timeout_s, answer=True)
+        if not isinstance(text, str) or not text.strip():
+            return None
+        try:
+            values = [float(v) for v in str(text).replace(";", ",").split(",")]
+        except ValueError:
+            values = []
+        if len(values) == CHANNELS:
+            return values
+        print(f"{text!r} is not three numbers in mbar, oil,M1,M2")
+
+
+def _place_camera(context: Context, sensor_s: float, roi_s: float,
+                  channel_width_um: float | None) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """The full sensor with the region runs record drawn on it, then that region live with its
+    walls, moved with the arrow keys until Enter or Esc. The offsets go to the rig's camera
+    settings and the walls' scale to its optics."""
+    import cv2
+
+    service = context.service
+    engine = service.engine("acquisition")
+    saved = dict(service.rig().get("camera") or {})
+    x, y = int(saved.get("camera_offset_x") or 0), int(saved.get("camera_offset_y") or 0)
+    width_um = float(channel_width_um or (service.rig().get("optics") or {}).get("channel_width_um") or CHANNEL_UM)
+    frames: deque = deque(maxlen=2)
+    unsubscribe = None
+    titles = ("admet setup: camera position", "admet setup: region")
+
+    def take(frame: Any) -> None:
+        frames.append(frame)
+        engine.acknowledge_camera_frame()
+
+    try:
+        _open_camera(service, "caps", SENSOR, (0, 0))
+        unsubscribe = engine.subscribe_camera_frames(take)
+        print(f"camera: the full sensor with the {ROI[0]}x{ROI[1]} region at ({x}, {y}); Esc or Enter goes on "
+              f"(at most {sensor_s / 60:g} min)")
+        _sensor_window(context, titles[0], frames, (x, y), sensor_s)
+        step_x, step_y, top_x, top_y = _offset_limits(engine)
+        x, y = min(max(0, x), top_x), min(max(0, y), top_y)
+        _move_region(service, x, y)
+        frames.clear()
+        print(f"camera: the region at ({x}, {y}); arrows move it by {step_x}/{step_y} px, Enter or Esc accepts "
+              f"(at most {roi_s / 60:g} min)")
+        x, y, walls = _region_window(context, titles[1], frames, service, (x, y), (step_x, step_y, top_x, top_y),
+                                     width_um, roi_s)
+    finally:
+        if unsubscribe is not None:
+            unsubscribe()
+        for title in titles:
+            with contextlib.suppress(Exception):
+                cv2.destroyWindow(title)
+        with contextlib.suppress(Exception):
+            cv2.waitKey(1)
+        _close_camera(service)
+    camera = saved | {"camera_offset_x": x, "camera_offset_y": y, "camera_width": ROI[0], "camera_height": ROI[1]}
+    service.update_rig(camera=camera)
+    optics = None
+    if walls:
+        optics = {"channel_width_um": width_um, "frame": list(ROI), "measured_at": datetime.now().isoformat(timespec="seconds"),
+                  "method": "walls", "microns_per_pixel": round(width_um / (walls[1] - walls[0]), 4),
+                  "wall_px": [round(walls[0], 2), round(walls[1], 2)]}
+        service.update_rig(optics=optics)
+    print(f"camera: region saved at ({x}, {y}); " + (f"{optics['microns_per_pixel']} um/px from walls {optics['wall_px']}"
+                                                      if optics else "no walls found: the optics are left as they were"))
+    return {"offset_x": x, "offset_y": y, "width": ROI[0], "height": ROI[1]}, optics
+
+
+def _offset_limits(engine: Any) -> tuple[int, int, int, int]:
+    """The camera's offset increments and the largest offsets the region allows."""
+    limits = []
+    for name, room in (("OffsetX", SENSOR[0] - ROI[0]), ("OffsetY", SENSOR[1] - ROI[1])):
+        try:
+            found = engine.camera.get_parameter(name)
+        except Exception:
+            found = {}
+        step = found.get("inc")
+        limits.append((step if isinstance(step, int) and step > 0 else 16, room))
+    return limits[0][0], limits[1][0], limits[0][1], limits[1][1]
+
+
+def _move_region(service: Any, x: int, y: int) -> None:
+    _quietly(service, "stop_camera_live")
+    service.run("acquisition", "set_camera_settings", rig_camera(
+        service, camera_width=ROI[0], camera_height=ROI[1], camera_offset_x=int(x), camera_offset_y=int(y)))
+    service.run("acquisition", "start_camera_live", {})
+
+
+def _sensor_window(context: Context, title: str, frames: deque, at: tuple[int, int], seconds: float) -> None:
+    import cv2
+
+    cv2.namedWindow(title, cv2.WINDOW_AUTOSIZE)
+    end = time.monotonic() + seconds
+    while (left := end - time.monotonic()) > 0:
+        context.check()
+        if frames:
+            frame = cv2.cvtColor(_gray(frames[-1]), cv2.COLOR_GRAY2BGR)
+            cv2.rectangle(frame, at, (at[0] + ROI[0] - 1, at[1] + ROI[1] - 1), (0, 220, 255), 1)
+            image = cv2.resize(frame, None, fx=SENSOR_ZOOM, fy=SENSOR_ZOOM, interpolation=cv2.INTER_AREA)
+            cv2.putText(image, f"region {ROI[0]}x{ROI[1]} at {at}   {left:.0f} s left   Esc goes on", (8, 22),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 220, 255), 1, cv2.LINE_AA)
+            cv2.imshow(title, image)
+        if cv2.waitKeyEx(30) in (27, 13, 10) or cv2.getWindowProperty(title, cv2.WND_PROP_VISIBLE) < 1:
+            break
+    with contextlib.suppress(Exception):
+        cv2.destroyWindow(title)
+
+
+def _region_window(context: Context, title: str, frames: deque, service: Any, at: tuple[int, int],
+                   limits: tuple[int, int, int, int], width_um: float,
+                   seconds: float) -> tuple[int, int, tuple[float, float] | None]:
+    import cv2
+
+    from admet.engines.opencv.detection import percentile_background
+    from admet.engines.opencv.scale import wall_rows
+
+    (x, y), (step_x, step_y, top_x, top_y) = at, limits
+    recent: deque = deque(maxlen=20)
+    walls, background_at, seen = None, 0.0, None
+    cv2.namedWindow(title, cv2.WINDOW_AUTOSIZE)
+    end = time.monotonic() + seconds
+    while (left := end - time.monotonic()) > 0:
+        context.check()
+        if frames:
+            frame = _gray(frames[-1])
+            if frames[-1] is not seen:
+                seen = frames[-1]
+                recent.append(frame)
+            if time.monotonic() - background_at >= 1.0 and len(recent) >= 5:
+                walls, background_at = wall_rows(percentile_background(list(recent))), time.monotonic()
+            cv2.imshow(title, _draw(frame, walls, {}, _wall_lines(walls, frame.shape[0], width_um) + [
+                f"offset ({x}, {y})   arrows move it   Enter or Esc accepts   {left:.0f} s left"], ROI_ZOOM))
+        key = cv2.waitKeyEx(30)
+        if key in (27, 13, 10) or cv2.getWindowProperty(title, cv2.WND_PROP_VISIBLE) < 1:
+            break
+        if key in ARROWS:
+            dx, dy = ARROWS[key]
+            moved = (min(max(0, x + dx * step_x), top_x), min(max(0, y + dy * step_y), top_y))
+            if moved != (x, y):
+                x, y = moved
+                _move_region(service, x, y)
+                frames.clear()
+                recent.clear()
+                walls, background_at = None, 0.0
+                print(f"camera: region at ({x}, {y})")
+    return x, y, walls
+
+
+def _wall_lines(walls: tuple[float, float] | None, height: int, width_um: float) -> list[str]:
+    if not walls:
+        return ["walls NOT found"]
+    spacing = walls[1] - walls[0]
+    inside = walls[0] >= WALL_MARGIN_PX and walls[1] <= height - 1 - WALL_MARGIN_PX
+    return [f"walls at {walls[0]:.1f} and {walls[1]:.1f} px, {spacing:.1f} px apart",
+            f"{width_um / spacing:.3f} um/px ({width_um:g} um channel)   both inside with margin: "
+            f"{'yes' if inside else 'NO'}"]
 
 
 def rate_hz(previous: list[float], current: list[float], fps: float) -> float | None:
