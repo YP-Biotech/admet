@@ -235,14 +235,22 @@ class CameraController:
             self._qc_summary = None                        # nothing is measured between recordings
             self._qc_record = {}
 
+    def _offset_step(self, name: str) -> int:
+        """The camera's own increment for an offset, else 16."""
+        try:
+            step = self.camera.get_parameter(name).get("inc")
+        except Exception:
+            step = None
+        return step if isinstance(step, int) and step > 0 else 16
+
     def apply_configuration(self, settings: dict[str, Any]) -> None:
         self.qc_enabled = bool(settings.get("camera_live_qc", True))
         self.set_qc_shape(settings.get("camera_qc_burst_frames", self.qc_burst_frames),
                           settings.get("camera_qc_window_s", self.qc_window_s),
                           settings.get("camera_qc_method", self.qc_method),
                           settings.get("camera_qc_burst_interval_s", self.qc_burst_interval_s))
-        offset_x = _snap_offset(settings["camera_offset_x"])
-        offset_y = _snap_offset(settings["camera_offset_y"])
+        offset_x = _snap_offset(settings["camera_offset_x"], self._offset_step("OffsetX"))
+        offset_y = _snap_offset(settings["camera_offset_y"], self._offset_step("OffsetY"))
         if offset_x != 0 or offset_y != 0:
             self.camera.set_parameter("OffsetX", 0)
             self.camera.set_parameter("OffsetY", 0)
@@ -483,5 +491,5 @@ class CameraController:
             self._stats = dict(stats)
 
 
-def _snap_offset(value: int) -> int:
-    return round(int(value) / 16) * 16
+def _snap_offset(value: int, step: int = 16) -> int:
+    return round(int(value) / step) * step

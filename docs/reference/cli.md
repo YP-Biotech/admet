@@ -102,29 +102,75 @@ has a command for each:
 uv run python tools/rig.py stepped --pressures "790,410,520;790,360,470" --hold 10
 uv run python tools/rig.py stepped --flows "300,40,40;300,60,60" --hold 30 --method outline
 uv run python tools/rig.py wash                      # --ipa 300,80,80 --ipa-s 60 --dry 2000,2000,2000 --dry-s 120
-uv run python tools/rig.py setup --minutes 3 --method caps
+uv run python tools/rig.py setup                     # the session: camera, priming, reference, rest
+uv run python tools/rig.py run-reference --hold 30   # the session's reference pressures, recorded
+uv run python tools/rig.py view --minutes 3 --method caps
+uv run python tools/rig.py sessions --limit 5        # the session setups kept on the rig, newest first
 uv run python tools/rig.py continue <job>            # the person at the rig has done what the job waits for
+uv run python tools/rig.py continue <job> "31,21,36" # ... with what they would type at the rig
 ```
 
-- **stepped** connects the camera (the rig's saved settings at 320×80, live QC by `caps` or
-  `outline`) and the fluidics on the rig's calibration, records one video from a second before the
-  first step to a few seconds after rest, holds each step's three pressures (mbar) or flows
-  (µL/min) for `--hold` s, and prints each step's mean pressures and flows over its last 5 s. It
-  always ends at rest, 37/25/40 mbar oil/M1/M2, even when cancelled or failing. Each step's name,
+- **stepped** connects the camera (the rig's saved settings and offsets at 320×80, live QC by
+  `caps` or `outline`) and the fluidics on the rig's calibration, records one video from a second
+  before the first step to a few seconds after rest, holds each step's three pressures (mbar) or
+  flows (µL/min) for `--hold` s, and prints each step's mean pressures and flows over its last 5 s.
+  It always ends at rest, even when cancelled or failing: the latest session's rest pressures, or
+  37/25/40 mbar oil/M1/M2 when the rig has no session. In a job a step may be `"A"`, the latest
+  session's reference pressures (`rig.stepped(steps=["A", (790, 410, 520)])`). Each step's name,
   values, start and end go to the job's `steps.json`: `started_at`/`ended_at` on the rig
   computer's wall clock, the clock the run's timeline and the video's first frame are stamped on,
   and `start_s`/`end_s` in seconds from the recording's start.
 - **wash** pauses the liquid budget, runs IPA (every channel on the IPA table) at 300/80/80 µL/min
   for 60 s, zeroes the flows and waits for the person at the rig to put each channel on an empty
   tube, dries at 2000 mbar for 120 s, then sets every channel to 0 and releases the fluidics.
-- **setup** puts the chip at rest, says whether the pressures hold there, and opens a live window
+- **view** puts the chip at rest, says whether the pressures hold there, and opens a live window
   on the rig's screen for `--minutes`: the frame, the walls, what the QC method finds, droplets per
   frame and a rough rate. Esc or closing the window ends it; the last frame and 64 consecutive
-  frames (`setup_burst.npy`) come back with the job.
+  frames (`view_burst.npy`) come back with the job.
+- **run-reference** (`rig.reference(hold_s=30)` in a job) is a stepped run of one step, the
+  latest session's reference pressures, held for `--hold` s and recorded, then back to its rest.
+
+**setup** (`rig.session_setup(...)`) is the session setup, done with the person at the rig. Each
+phase is announced on the agent's console; each wait is Enter there (or `tools/rig.py continue
+<job>`), and each window ends with Esc or by closing it:
+
+1. The fluidics connect on the rig's calibration.
+2. Camera position. A live window of the full sensor (640×480) shows the 320×80 region runs
+   record, drawn at the rig's saved offsets, until Esc (`--position-min`, 10 min at most). The
+   camera then records that region and a second window (3× larger) shows it live with the two
+   walls found, their rows and spacing, µm/px (the channel's width over the spacing) and whether
+   both walls are inside with a margin. The arrow keys move the region by the camera's offset step
+   (16 px when it reports none); Enter or Esc accepts (`--roi-min`, 10 min at most). The offsets
+   go to the rig's camera settings and the walls' scale to its optics (method `walls`).
+3. Prime 1, the tubing not yet on the chip: L at 100 µL/min, then M1 at 50, then M2 at 50
+   (`--prime`), each started and stopped by Enter, the other channels at 0 mbar.
+4. A wait while the tubing is attached to the chip.
+5. Prime 2: the same sequence, the other channels held at zero flow so they do not flow back.
+   For each channel of both primes the seconds, the volume pushed (the sensor's, else flow × time)
+   and the mean pressure are kept.
+6. Reference: 300/40/40 µL/min by flow (`--reference`) for 15 s (`--reference-s`); the reference
+   pressures are the means of the last 5 s, kept with the flows and their SDs. Then every channel
+   goes to zero flow until the flows settle (each under 1 µL/min for 3 s, 20 s at most): the
+   pressures then are the measured rest pressures.
+7. A small window on the rig shows the measured rest pressures to edit (oil, M1, M2, mbar) and
+   the reference pressures; OK keeps the edited ones, Cancel the measured ones. Without a window
+   they are typed in the agent's console as `oil,M1,M2` (or sent with `tools/rig.py continue <job>
+   "31,21,36"`); a bare Enter keeps the measured ones. The chip goes to those rest pressures and
+   they are checked.
+8. The session is kept as a row of `agent.db` in the home's control folder (its own database,
+   next to `control.db`): start and end, job, state, reference flows and pressures, rest pressures
+   measured and final, both primes, the camera's region and the optics. It is also the job's
+   `setup.json` and result. `tools/rig.py sessions` lists them and `status` shows the latest.
+
+On any error or cancel the chip ends at zero flow and then at the rest pressures when they are
+known, else at 0 mbar; the camera and fluidics are released, and the session is still kept, as
+`failed` or `cancelled`. Only a `done` session is used by later runs: by pressure, at its
+reference (`"A"`, `run-reference`) and back to its rest pressures; the flows are only read.
 
 A job waits for the person at the rig with `wait_for_user(message)`: the message shows on the
 agent's console and as `waiting` in `status`, and the job goes on when Enter is pressed in the
-agent's console or `tools/rig.py continue <job>` is sent; cancelling the job ends the wait.
+agent's console or `tools/rig.py continue <job>` is sent; cancelling the job ends the wait. With
+`answer=True` it returns the line typed before Enter (or the text sent with `continue`).
 
 The **liquid budget** is the agent's own: it counts what each flow sensor delivers and, once a
 channel has given its share, zeroes every channel, stops the job and refuses any job after it

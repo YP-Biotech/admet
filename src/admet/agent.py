@@ -137,6 +137,7 @@ class Job:
     warnings: list[str] = field(default_factory=list)
     waiting: str = ""                             # what the job waits for the person at the rig to do
     proceed: threading.Event = field(default_factory=threading.Event)
+    answer: str = ""                              # the line typed with the Enter that let the job go on
     runs: list[str] = field(default_factory=list)                     # the runs it recorded
     analysis: dict[str, dict[str, Any]] = field(default_factory=dict)  # each video's full analysis, by run
 
@@ -351,19 +352,22 @@ class Agent:
             self.estop("job cancelled")
         return job
 
-    def proceed(self, job_id: str) -> Job:
-        """The person at the rig has done what the job waits for."""
+    def proceed(self, job_id: str, text: str = "") -> Job:
+        """The person at the rig has done what the job waits for, with TEXT as what they typed."""
         job = self.jobs[job_id]
         if not job.waiting:
             raise RuntimeError(f"job {job.name} is not waiting")
+        job.answer = text
         job.proceed.set()
         return job
 
     def read_console(self, readline: Any) -> None:
-        """Each line READLINE gives (Enter in the agent's console) lets the waiting job go on."""
-        for _line in iter(readline, ""):
+        """Each line READLINE gives (Enter in the agent's console) lets the waiting job go on, with
+        the line as its answer."""
+        for line in iter(readline, ""):
             job = self.current
             if job is not None and job.waiting:
+                job.answer = line.strip()
                 job.proceed.set()
 
     def estop(self, reason: str) -> dict[str, Any]:
@@ -385,14 +389,16 @@ class Agent:
             if job.cancel.is_set():
                 raise Cancelled("cancelled")
 
-        def wait_for_user(message: str, timeout_s: float | None = None) -> bool:
+        def wait_for_user(message: str, timeout_s: float | None = None, *, answer: bool = False) -> Any:
             """Wait for the person at the rig: Enter in the agent's console or `rig.py continue`.
-            Whether they answered before TIMEOUT_S."""
+            Whether they answered before TIMEOUT_S; with ANSWER, the line they typed (None when not)."""
             job.proceed.clear()
+            job.answer = ""
             job.waiting = message
             say("=" * 72)
             say(f">>> {job.name} waits: {message}")
-            say(f">>> press Enter here, or from the Mac: tools/rig.py continue {job.id}")
+            say(f">>> type the answer and press Enter here, or from the Mac: tools/rig.py continue {job.id} 'ANSWER'"
+                if answer else f">>> press Enter here, or from the Mac: tools/rig.py continue {job.id}")
             say("=" * 72)
             print(f"waiting: {message}")
             end = time.monotonic() + timeout_s if timeout_s is not None else None
@@ -400,9 +406,9 @@ class Agent:
                 while not job.proceed.wait(0.2):
                     check()
                     if end is not None and time.monotonic() >= end:
-                        return False
-                print("continued")
-                return True
+                        return None if answer else False
+                print(f"continued: {job.answer!r}" if answer else "continued")
+                return job.answer if answer else True
             finally:
                 job.waiting = ""
 
@@ -757,7 +763,13 @@ class Agent:
         with contextlib.suppress(Exception):
             state = self.service.state()
         current = self.current
-        return {"budget": self.budget.as_dict() | {"paused": self.budget.on_hold},
+        session: dict[str, Any] | None = None
+        with contextlib.suppress(Exception):
+            from admet.rig_commands import SessionStore
+
+            latest = SessionStore.of(self.service).latest()
+            session = latest and {k: latest[k] for k in ("id", "started_at", "reference_pressures", "rest_final")}
+        return {"budget": self.budget.as_dict() | {"paused": self.budget.on_hold}, "session": session,
                 "current": current.id if current else None, "waiting": current.waiting if current else "",
                 "queued": [j.id for j in self._queue], "state": _plain(state),
                 "analysis": self.analysis_status(),
@@ -909,6 +921,11 @@ def handler_for(agent: Agent) -> type[BaseHTTPRequestHandler]:
             try:
                 if parts == ["status"]:
                     return self._send(200, agent.status())
+                if parts == ["sessions"]:
+                    from admet.rig_commands import SessionStore
+
+                    limit = int(parse_qs(urlparse(self.path).query).get("limit", ["20"])[0] or 20)
+                    return self._send(200, SessionStore.of(agent.service).list(limit))
                 if len(parts) == 2 and parts[0] == "jobs":
                     job = agent.jobs[parts[1]]
                     since = int(parse_qs(urlparse(self.path).query).get("since", ["0"])[0] or 0)
@@ -944,7 +961,7 @@ def handler_for(agent: Agent) -> type[BaseHTTPRequestHandler]:
                 if len(parts) == 3 and parts[0] == "jobs" and parts[2] == "cancel":
                     return self._send(200, agent.cancel(parts[1]).summary())
                 if len(parts) == 3 and parts[0] == "jobs" and parts[2] == "continue":
-                    return self._send(200, agent.proceed(parts[1]).summary())
+                    return self._send(200, agent.proceed(parts[1], str(self._body().get("text") or "")).summary())
                 if parts == ["estop"]:
                     for job in [agent.current] if agent.current else []:
                         job.cancel.set()
