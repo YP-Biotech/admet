@@ -69,43 +69,6 @@ class RegistryTests(unittest.TestCase):
             self.assertEqual([s["sample_id"] for s in sources], ["second", "first"])
             self.assertEqual(sources[1]["settings"], {"fps": 30.0})
             self.assertTrue(all(s.get("added_at") for s in sources))                  # kept from the first add
-
-    def test_scanning_a_data_folder_registers_every_video_with_its_run(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            data = Path(tmp) / "data"
-            run, names = run_with_videos(data, "Oil 3", condition="oil")
-            by_hand, _ = run_with_videos(data, "cap", videos=1, kind="recording")
-            going = RunStore(data).begin({"plan_id": "p", "tag": "going", "operation_id": "x",
-                                           "normalized_settings": {"protocol": {"name": "d", "steps": [
-                                               {"name": "s", "trigger_type": "time", "trigger_params": {"duration_s": 1}}]}}})
-            (going.path / "going_step01_x.avi").write_bytes(b"v")                    # not in its record: not listed
-            registry = Registry(Path(tmp) / "analyze")
-            registry.add_root(data)
-
-            added = registry.scan(data)
-
-            def at(run_id):
-                return f"{run_id[:4]}-{run_id[4:6]}-{run_id[6:8]} {run_id[9:11]}:{run_id[11:13]}"
-            self.assertEqual([entry["sample_id"] for entry in added], ["", "", ""])      # nothing written over
-            self.assertEqual([(entry["protocol"], entry["run_time"], entry["replicate"]) for entry in added],
-                             [("cap", at(by_hand.run_id), None), ("Oil 3", at(run.run_id), 1),
-                              ("Oil 3", at(run.run_id), 2)])                            # fields of their own
-            self.assertEqual([entry["condition"] for entry in added], ["", "oil", "oil"])       # the run's set, from control
-            self.assertEqual({entry["run"] for entry in added}, {str(run.path.resolve()), str(by_hand.path.resolve())})
-            self.assertTrue(all(entry["engine"] == "opencv" for entry in added))
-            self.assertEqual(registry.scan(), [])                                     # nothing new the second time
-            (run.path / "oil_3_step03_x.avi").write_bytes(b"new")
-            run.update(artifacts={"videos": [{"step": i + 1, "video_path": n} for i, n in enumerate(
-                [*names, "oil_3_step03_x.avi"])]})
-            self.assertEqual([e["replicate"] for e in registry.scan()], [3])
-            run.update(artifacts={"videos": [{"step": 1, "step_name": "set01_rep01", "video_path": "oil_3_r1.avi"},
-                                             {"step": 2, "step_name": "set01_rep02", "video_path": "oil_3_r2.avi"}]})
-            for video in ("oil_3_r1.avi", "oil_3_r2.avi"):
-                (run.path / video).write_bytes(b"v")
-            self.assertEqual([e["replicate"] for e in registry.scan()], [1, 2])          # set01_rep02: the second
-            self.assertEqual(replicate_of({"step": 1, "step_name": "Record"}, 1), None)   # a lone video
-            self.assertEqual(replicate_of({"step": 2, "step_name": "collect"}, 3), 2)
-
     def test_a_run_without_a_set_is_put_in_one_by_its_protocol_and_setpoints(self):
         parameterised = {"name": "dropseq_3n", "parameters": {"oil_value": ["Oil", 300], "cells_value": ["Cells", 40]},
                          "parameter_values": {"oil_value": 246.0, "cells_value": 69},

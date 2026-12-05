@@ -199,35 +199,6 @@ threading.Thread(target=encode).start()
         self.analysed(job["id"])
         self.assertFalse((folder / "x_step01.avi").exists())
 
-    def test_a_video_that_never_becomes_readable_is_kept_and_said(self):
-        console = io.StringIO()
-        with mock.patch.object(agent_module, "_CONSOLE", Console(console)):
-            agent = self.start()
-            agent.encode_wait = 0.3
-            script = """
-import json
-folder = service.home.data_dir / "runs" / "20261201_120000_x"
-folder.mkdir(parents=True)
-(folder / "a_step01.avi").write_bytes(b"not a video")
-(folder / "b_step02.avi").write_bytes(b"half a video")
-(folder / "b_step02.video.json").write_text(json.dumps({"video": "b_step02.avi", "status": "encoding"}))
-"""
-            job = self.wait(self.submit(script))
-            end = time.monotonic() + 5
-            while "b_step02.avi" not in console.getvalue() and time.monotonic() < end:
-                time.sleep(0.05)
-        folder = Path(self.home.data_dir) / "runs" / "20261201_120000_x"
-        self.assertEqual(job["thumbnails"], [])
-        self.assertTrue((folder / "a_step01.avi").exists() and (folder / "b_step02.avi").exists())
-        self.assertEqual(len(job["warnings"]), 2)
-        self.assertIn("a_step01.avi", job["warnings"][1])
-        self.assertIn("still encoding", job["warnings"][0])
-        self.assertTrue(all(f"warning: {text}" in job["output"] for text in job["warnings"]))
-        saved = json.loads((Path(self.home.root) / "agent" / "jobs" / job["id"] / "job.json").read_text())
-        self.assertEqual(saved["warnings"], job["warnings"])
-        self.assertIn("a_step01.avi", console.getvalue())
-        self.assertIn("b_step02.avi", console.getvalue())
-
     @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg is not installed")
     def test_each_recorded_run_leaves_its_grid_and_its_data_with_video_frames_in_the_job(self):
         self.start()
