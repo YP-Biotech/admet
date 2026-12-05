@@ -131,8 +131,8 @@ uv run python tools/rig.py continue <job> "31,21,36" # ... with what they would 
   latest session's reference pressures, held for `--hold` s and recorded, then back to its rest.
 
 **setup** (`rig.session_setup(...)`) is the session setup, done with the person at the rig. Each
-phase is announced on the agent's console; each wait is Enter there (or `tools/rig.py continue
-<job>`), and each window ends with Esc or by closing it:
+phase is announced on the agent's console; each wait is Enter there (or
+`tools/rig.py continue <job>`), and each window ends with Esc or by closing it:
 
 1. The fluidics connect on the rig's calibration.
 2. Camera position. A live window of the full sensor (640×480) shows the 320×80 region runs
@@ -159,8 +159,8 @@ phase is announced on the agent's console; each wait is Enter there (or `tools/r
    comes first. `--no-camera-check` skips only this check.
 8. A small window on the rig shows the measured rest pressures to edit (oil, M1, M2, mbar) and
    the reference pressures; OK keeps the edited ones, Cancel the measured ones. Without a window
-   they are typed in the agent's console as `oil,M1,M2` (or sent with `tools/rig.py continue <job>
-   "31,21,36"`); a bare Enter keeps the measured ones. The chip goes to those rest pressures and
+   they are typed in the agent's console as `oil,M1,M2` (or sent with
+   `tools/rig.py continue <job> "31,21,36"`); a bare Enter keeps the measured ones. The chip goes to those rest pressures and
    they are checked.
 9. The session is kept as a row of `agent.db` in the home's control folder (its own database,
    next to `control.db`): start and end, job, state, reference flows and pressures, rest pressures
