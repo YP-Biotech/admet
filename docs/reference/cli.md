@@ -83,8 +83,8 @@ uv run admet agent --token <secret> --budget oil=4000,m1=700,m2=700
 
 Each job is a Python script, run one at a time with the rig's ADMET service as `service`,
 a folder of its own as `out`, `check()` to stop when the job is cancelled, and `RESULT` for
-what it hands back; its printed lines and log come back with it, and the script is kept with
-the job under `agent/jobs/`. `tools/rig.py` sends one and follows it:
+what it hands back; its printed lines and the warnings of its log come back with it, and the
+script is kept with the job under `agent/jobs/`. `tools/rig.py` sends one and follows it:
 
 ```bash
 export ADMET_RIG_URL=http://<rig ip>:8765 ADMET_RIG_TOKEN=<secret>
@@ -177,6 +177,35 @@ A job waits for the person at the rig with `wait_for_user(message)`: the message
 agent's console and as `waiting` in `status`, and the job goes on when Enter is pressed in the
 agent's console or `tools/rig.py continue <job>` is sent; cancelling the job ends the wait. With
 `answer=True` it returns the line typed before Enter (or the text sent with `continue`).
+
+The agent's own console takes **commands** too, so the person at the rig can work without the
+Mac or the network: a line typed while no job waits is a command, run with Enter (`help` lists
+them; `COMMAND --help` gives a command's options, the same as `tools/rig.py`'s). The commands that
+run liquid or hardware are sent as ordinary jobs, named `console-<command>`: the same queue,
+liquid budget and files as a job sent from the Mac, built into the same one-line script.
+
+```text
+status                     the liquid used, the session, the job under way, the analysis queue
+jobs                       the last jobs and their state
+sessions [--limit N]       the session setups kept, newest first
+setup [...]                as tools/rig.py setup
+reference [--hold S ...]   as tools/rig.py run-reference
+stepped --pressures "o,m1,m2;..." | --flows "o,m1,m2;..." [--hold S --method caps|outline --label L]
+wash [...]                 as tools/rig.py wash
+view [--minutes N --method caps|outline]
+cancel                     cancel the job under way
+estop                      every channel to zero, the job stopped
+```
+
+While a job waits for the person at the rig, Enter (or the typed answer) answers it; only `help`,
+`status`, `cancel` and `estop` run then, any other command is refused with a note. A line the
+console cannot run says why in one line. The commands are there only when the agent runs in a
+terminal (its standard input a console).
+
+The agent **logs** to `agent/agent.log` in its home (`~/.admet/agent/agent.log`; 5 MB, the last 5
+kept as `agent.log.1` ... `agent.log.5`), everything from DEBUG up with its time, each HTTP
+request included; the start banner names the file. Only warnings and errors also reach the
+agent's console, and only they reach a job's output, beside what its script prints.
 
 The **liquid budget** is the agent's own: it counts what each flow sensor delivers and, once a
 channel has given its share, zeroes every channel, stops the job and refuses any job after it

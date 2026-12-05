@@ -22,14 +22,14 @@ def get_logger(name: str) -> logging.Logger:
     Usage:
         logger = get_logger("Pipeline")
         logger.info("Starting...")
-        # Output: [12:34:56 - Pipeline - INFO] Starting...
+        # Output: [12:34:56 - admet.engines.opencv.Pipeline - INFO] Starting...
     """
     global _initialized
 
-    logger = logging.getLogger(name)
+    logger = logging.getLogger(f"admet.engines.opencv.{name}")
 
-    # Initialize root handler once
-    if not _initialized:
+    # Initialize root handler once, unless the admet logs already have their own (the agent's log file)
+    if not _initialized and not logging.getLogger("admet").handlers:
         root = logging.getLogger()
         root.setLevel(logging.INFO)
 
