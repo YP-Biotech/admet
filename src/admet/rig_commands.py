@@ -8,6 +8,7 @@ a wash. The session setup keeps on the rig the reference pressures and rest pres
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import functools
 import json
@@ -52,6 +53,88 @@ def bind(context: Context) -> SimpleNamespace:
         rest=functools.partial(rest, service),
         rest_check=functools.partial(rest_check, service), corrections=functools.partial(rig_corrections, service),
         readings=functools.partial(readings, service))
+
+
+# -- the commands as one-line jobs, for tools/rig.py and the agent's console -------------------------
+JOB_COMMANDS = ("stepped", "run-reference", "wash", "setup", "view")
+
+
+def triples(text: str) -> list[tuple[float, float, float]]:
+    """Steps of three values from text like o,m1,m2;o,m1,m2."""
+    steps = []
+    for part in filter(None, (p.strip() for p in text.split(";"))):
+        values = tuple(float(v) for v in part.split(","))
+        if len(values) != 3:
+            raise ValueError(f"a step is three values, oil,m1,m2, not {part!r}")
+        steps.append(values)
+    if not steps:
+        raise ValueError("no steps given")
+    return steps
+
+
+def add_job_commands(sub: Any, *, reference_name: str = "run-reference") -> list[argparse.ArgumentParser]:
+    """The built-in commands that run as a job, each a parser of SUB; their parsers."""
+    s = sub.add_parser("stepped", help="steps of three pressures or flows, one recording, back to rest")
+    given = s.add_mutually_exclusive_group(required=True)
+    given.add_argument("--pressures", help='mbar per step, oil,m1,m2: "790,410,520;790,360,470"')
+    given.add_argument("--flows", help='uL/min per step, oil,m1,m2: "300,40,40;300,60,60"')
+    s.add_argument("--hold", type=float, default=10.0, help="s each step is held (default 10)")
+    s.add_argument("--method", default="caps", choices=("caps", "outline"), help="live QC method (default caps)")
+    s.add_argument("--label", default="stepped", help="the recording's label")
+    s.add_argument("--no-record", action="store_true", help="no camera, no recording")
+    a = sub.add_parser(reference_name, help="the session's reference pressures held and recorded, back to rest")
+    a.add_argument("--hold", type=float, default=30.0, help="s the reference is held (default 30)")
+    a.add_argument("--method", default="caps", choices=("caps", "outline"), help="live QC method (default caps)")
+    a.add_argument("--label", default="reference", help="the recording's label")
+    a.add_argument("--no-record", action="store_true", help="no camera, no recording")
+    w = sub.add_parser("wash", help="IPA, wait for empty tubes, air to dry, then every channel at 0")
+    w.add_argument("--ipa", default="300,80,80", help="IPA flows, uL/min, oil,m1,m2 (default 300,80,80)")
+    w.add_argument("--ipa-s", type=float, default=60.0, help="s of IPA (default 60)")
+    w.add_argument("--dry", default="2000,2000,2000", help="drying pressures, mbar (default 2000,2000,2000)")
+    w.add_argument("--dry-s", type=float, default=120.0, help="s of drying (default 120)")
+    u = sub.add_parser("setup", help="the session: camera, priming, reference and rest pressures")
+    u.add_argument("--prime", default="100,50,50", help="priming flows, uL/min, oil,m1,m2 (default 100,50,50)")
+    u.add_argument("--reference", default="300,40,40", help="reference flows, uL/min (default 300,40,40)")
+    u.add_argument("--reference-s", type=float, default=15.0, help="s the reference flows are held (default 15)")
+    u.add_argument("--position-min", type=float, default=10.0, help="min the full-sensor window stays (default 10)")
+    u.add_argument("--roi-min", type=float, default=10.0, help="min the region window stays (default 10)")
+    u.add_argument("--prime-timeout-min", type=float, default=10.0, help="min each priming wait lasts (default 10)")
+    u.add_argument("--no-camera", action="store_true", help="skip the camera position and its check")
+    u.add_argument("--no-camera-check", action="store_true", help="skip the camera check after the reference")
+    v = sub.add_parser("view", help="the chip at rest and a live window on the rig's screen")
+    v.add_argument("--minutes", type=float, default=3.0, help="min the window stays (default 3)")
+    v.add_argument("--method", default="caps", choices=("caps", "outline"), help="live QC method (default caps)")
+    return [s, a, w, u, v]
+
+
+def command_script(name: str, args: argparse.Namespace) -> str:
+    """The one-line job the built-in command NAME is, with ARGS as its parser of add_job_commands gave them."""
+    if name == "stepped":
+        mode, steps = ("flow", triples(args.flows)) if args.flows else ("pressure", triples(args.pressures))
+        given = f"steps={steps!r}, mode={mode!r}, hold_s={args.hold!r}, qc_method={args.method!r}, label={args.label!r}"
+        if args.no_record:
+            given += ", record=False"
+        return f"RESULT = rig.stepped({given})\n"
+    if name == "wash":
+        return (f"RESULT = rig.wash(ipa_flows={triples(args.ipa)[0]!r}, ipa_s={args.ipa_s!r}, "
+                f"dry_pressures={triples(args.dry)[0]!r}, dry_s={args.dry_s!r})\n")
+    if name == "view":
+        return f"RESULT = rig.view(minutes={args.minutes!r}, qc_method={args.method!r})\n"
+    if name == "setup":
+        given = (f"prime_flows={triples(args.prime)[0]!r}, reference_flows={triples(args.reference)[0]!r}, "
+                 f"reference_s={args.reference_s!r}, position_min={args.position_min!r}, roi_min={args.roi_min!r}, "
+                 f"prime_timeout_s={args.prime_timeout_min * 60!r}")
+        if args.no_camera:
+            given += ", camera=False"
+        elif args.no_camera_check:
+            given += ", camera_check=False"
+        return f"RESULT = rig.session_setup({given})\n"
+    if name in ("run-reference", "reference"):
+        given = f"hold_s={args.hold!r}, qc_method={args.method!r}, label={args.label!r}"
+        if args.no_record:
+            given += ", record=False"
+        return f"RESULT = rig.reference({given})\n"
+    raise ValueError(f"{name} is no built-in command")
 
 
 # -- the rig's settings ------------------------------------------------------------------------------

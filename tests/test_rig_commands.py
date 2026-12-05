@@ -134,7 +134,8 @@ class PieceTests(unittest.TestCase):
         client = load_client()
 
         def script(*argv):
-            return client.command_script(client.parser().parse_args(list(argv)))
+            args = client.parser().parse_args(list(argv))
+            return client.command_script(args.command, args)
 
         self.assertEqual(script("stepped", "--pressures", "790,410,520;790,360,470"),
                          "RESULT = rig.stepped(steps=[(790.0, 410.0, 520.0), (790.0, 360.0, 470.0)], mode='pressure', "
@@ -153,6 +154,20 @@ class PieceTests(unittest.TestCase):
                          "RESULT = rig.reference(hold_s=20.0, qc_method='caps', label='reference')\n")
         with self.assertRaisesRegex(ValueError, "three values"):
             script("stepped", "--pressures", "790,410")
+
+    def test_the_agent_console_builds_the_same_job_as_the_client(self):
+        from admet.agent import console_parser
+
+        client, console = load_client(), console_parser()
+        for argv in (["stepped", "--pressures", "790,410,520;790,360,470", "--hold", "5", "--label", "s"],
+                     ["stepped", "--flows", "300,40,40", "--method", "outline", "--no-record"],
+                     ["wash", "--ipa", "200,60,60", "--dry-s", "90"], ["view", "--minutes", "2", "--method", "outline"],
+                     ["setup", "--prime", "80,40,40", "--no-camera-check"], ["setup", "--no-camera"],
+                     ["run-reference", "--hold", "20", "--no-record"]):
+            given = client.parser().parse_args(argv)
+            typed = console.parse_args(["reference" if argv[0] == "run-reference" else argv[0], *argv[1:]])
+            self.assertEqual(rig_commands.command_script(typed.command, typed),
+                             client.command_script(given.command, given), argv)
 
 
 

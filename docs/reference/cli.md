@@ -83,8 +83,8 @@ uv run admet agent --token <secret> --budget oil=4000,m1=700,m2=700
 
 Each job is a Python script, run one at a time with the rig's ADMET service as `service`,
 a folder of its own as `out`, `check()` to stop when the job is cancelled, and `RESULT` for
-what it hands back; its printed lines and log come back with it, and the script is kept with
-the job under `agent/jobs/`. `tools/rig.py` sends one and follows it:
+what it hands back; its printed lines and the warnings of its log come back with it, and the
+script is kept with the job under `agent/jobs/`. `tools/rig.py` sends one and follows it:
 
 ```bash
 export ADMET_RIG_URL=http://<rig ip>:8765 ADMET_RIG_TOKEN=<secret>
@@ -131,8 +131,8 @@ uv run python tools/rig.py continue <job> "31,21,36" # ... with what they would 
   latest session's reference pressures, held for `--hold` s and recorded, then back to its rest.
 
 **setup** (`rig.session_setup(...)`) is the session setup, done with the person at the rig. Each
-phase is announced on the agent's console; each wait is Enter there (or `tools/rig.py continue
-<job>`), and each window ends with Esc or by closing it:
+phase is announced on the agent's console; each wait is Enter there (or
+`tools/rig.py continue <job>`), and each window ends with Esc or by closing it:
 
 1. The fluidics connect on the rig's calibration.
 2. Camera position. A live window of the full sensor (640×480) shows the 320×80 region runs
@@ -159,8 +159,8 @@ phase is announced on the agent's console; each wait is Enter there (or `tools/r
    comes first. `--no-camera-check` skips only this check.
 8. A small window on the rig shows the measured rest pressures to edit (oil, M1, M2, mbar) and
    the reference pressures; OK keeps the edited ones, Cancel the measured ones. Without a window
-   they are typed in the agent's console as `oil,M1,M2` (or sent with `tools/rig.py continue <job>
-   "31,21,36"`); a bare Enter keeps the measured ones. The chip goes to those rest pressures and
+   they are typed in the agent's console as `oil,M1,M2` (or sent with
+   `tools/rig.py continue <job> "31,21,36"`); a bare Enter keeps the measured ones. The chip goes to those rest pressures and
    they are checked.
 9. The session is kept as a row of `agent.db` in the home's control folder (its own database,
    next to `control.db`): start and end, job, state, reference flows and pressures, rest pressures
@@ -178,6 +178,35 @@ agent's console and as `waiting` in `status`, and the job goes on when Enter is 
 agent's console or `tools/rig.py continue <job>` is sent; cancelling the job ends the wait. With
 `answer=True` it returns the line typed before Enter (or the text sent with `continue`).
 
+The agent's own console takes **commands** too, so the person at the rig can work without the
+Mac or the network: a line typed while no job waits is a command, run with Enter (`help` lists
+them; `COMMAND --help` gives a command's options, the same as `tools/rig.py`'s). The commands that
+run liquid or hardware are sent as ordinary jobs, named `console-<command>`: the same queue,
+liquid budget and files as a job sent from the Mac, built into the same one-line script.
+
+```text
+status                     the liquid used, the session, the job under way, the analysis queue
+jobs                       the last jobs and their state
+sessions [--limit N]       the session setups kept, newest first
+setup [...]                as tools/rig.py setup
+reference [--hold S ...]   as tools/rig.py run-reference
+stepped --pressures "o,m1,m2;..." | --flows "o,m1,m2;..." [--hold S --method caps|outline --label L]
+wash [...]                 as tools/rig.py wash
+view [--minutes N --method caps|outline]
+cancel                     cancel the job under way
+estop                      every channel to zero, the job stopped
+```
+
+While a job waits for the person at the rig, Enter (or the typed answer) answers it; only `help`,
+`status`, `cancel` and `estop` run then, any other command is refused with a note. A line the
+console cannot run says why in one line. The commands are there only when the agent runs in a
+terminal (its standard input a console).
+
+The agent **logs** to `agent/agent.log` in its home (`~/.admet/agent/agent.log`; 5 MB, the last 5
+kept as `agent.log.1` ... `agent.log.5`), everything from DEBUG up with its time, each HTTP
+request included; the start banner names the file. Only warnings and errors also reach the
+agent's console, and only they reach a job's output, beside what its script prints.
+
 The **liquid budget** is the agent's own: it counts what each flow sensor delivers and, once a
 channel has given its share, zeroes every channel, stops the job and refuses any job after it
 until the agent is restarted with a new `--budget`. After each job every video the job recorded
@@ -186,7 +215,8 @@ video's start and end (cosine spacing), each labelled with its frame and second 
 where the live QC row nearest it (within 1 s) measured droplets (a rate above 0 from at least 30
 of them) with a CV of the length under 5 %. While no job runs,
 the agent then measures each such video in full, every frame, as `admet analyze` does; a job that
-starts pauses it and it goes on after.
+starts pauses it and it goes on after. The agent's console says every 10 % of it (at most every 5 s), with the
+chunk under way, the time it took so far without the pauses, and a guess of the time left.
 
 Droplet size is **L/w**: the length along the channel over the channel's width (the rig optics'
 `channel_width_um`). The droplets fill the channel's width and only lengthen as they grow, so the

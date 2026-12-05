@@ -4,8 +4,12 @@ A job is a Python script sent over HTTP. It runs inside the agent with the rig's
 hand (``service``), a folder of its own for what it writes (``out``), ``check()`` to stop early when
 the job is cancelled, and ``RESULT`` for what it hands back; ``rig`` holds the built-in commands
 (admet.rig_commands) and ``wait_for_user(message)`` waits for the person at the rig to press Enter
-in the agent's console or for ``POST /jobs/<id>/continue``. Its printed lines and log come back
-with it. Every request carries the agent's token; every job is kept with its script.
+in the agent's console or for ``POST /jobs/<id>/continue``. Its printed lines and the warnings of
+its log come back with it; the agent's whole log, each request included, goes to agent/agent.log in
+the home. Every request carries the agent's token; every job is kept with its script. A line typed
+in the agent's console while no job waits is a command (``help`` lists them): the built-in jobs
+of tools/rig.py, sent as ordinary jobs, and status, cancel and estop, so the rig works without
+the network too.
 
 The liquid budget is the agent's, not the script's: it counts what the flow sensors deliver on each
 channel and, once a channel has given its share, zeroes every channel, stops the job and refuses
@@ -28,12 +32,15 @@ only, and a video left unmeasured is measured from its last kept chunk once the 
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import csv
 import io
 import json
 import logging
+import logging.handlers
 import queue
+import shlex
 import shutil
 import sys
 import threading
@@ -58,6 +65,9 @@ ENABLE_QUICK_EDIT_MODE = 0x40
 ENABLE_EXTENDED_FLAGS = 0x80
 ENCODE_WAIT_S = 600.0                             # the least time a run's recordings get to finish encoding
 ENCODE_BYTES_PER_S = 10e6                         # a slow encode, for the wait a large recording gets
+LOG_BYTES, LOG_FILES = 5_000_000, 5                # agent.log rotated at this size, this many kept
+ALWAYS_TYPED = ("help", "status", "cancel", "estop")   # console commands that work while a job waits
+ANALYSIS_SAY_S = 5.0                              # the least time between two progress lines of an analysis
 ANALYSIS_YIELD_S = 30.0                           # the longest a starting job waits for the analysis to pause
 ANALYSIS_STOP_S = 10.0                            # the longest a stopping agent waits for the analysis to leave
 
@@ -298,13 +308,114 @@ class _Lines(io.TextIOBase):
 
 class _LogLines(logging.Handler):
     def __init__(self, job: Job) -> None:
-        super().__init__(logging.INFO)
+        super().__init__(logging.WARNING)
         self.job = job
         self.setFormatter(logging.Formatter("[%(asctime)s %(name)s %(levelname)s] %(message)s", "%H:%M:%S"))
 
     def emit(self, record: logging.LogRecord) -> None:
         self.job.output.append(self.format(record))
         del self.job.output[:-OUTPUT_LINES]
+
+
+CONSOLE_COMMANDS = ("help", "status", "jobs", "sessions", "setup", "reference", "stepped", "wash", "view",
+                    "cancel", "estop")
+CONSOLE_HELP = """commands typed here, each run with Enter (a job waiting for you takes Enter or its answer first):
+  status                          the liquid used, the session, the job under way, the analysis queue
+  jobs                            the last jobs and their state
+  sessions [--limit N]            the session setups kept, newest first
+  setup [--no-camera ...]         the session: camera, priming, reference, rest
+  reference [--hold S]            the session's reference pressures held and recorded, back to rest
+  stepped --pressures "o,m1,m2;..." | --flows "o,m1,m2;..." [--hold S --method caps|outline --label L]
+  wash [--ipa o,m1,m2 --ipa-s S --dry o,m1,m2 --dry-s S]
+  view [--minutes N --method caps|outline]
+  cancel                          cancel the job under way
+  estop                           every channel to zero, the job stopped
+  COMMAND --help                  a command's options"""
+
+
+class ConsoleError(Exception):
+    """A typed line the console does not run, with what to say instead."""
+
+
+class _ConsoleParser(argparse.ArgumentParser):
+    def error(self, message: str) -> Any:
+        raise ConsoleError(f"{self.prog.split(' ', 1)[-1]}: {message}; type help for commands")
+
+    def exit(self, status: int = 0, message: str | None = None) -> Any:
+        raise ConsoleError(message or "")
+
+    def print_help(self, file: Any = None) -> None:
+        raise ConsoleError(self.format_help())
+
+
+def console_parser() -> argparse.ArgumentParser:
+    """The commands typed in the agent's console; those that run a job parse as tools/rig.py's do."""
+    from admet.rig_commands import add_job_commands
+
+    parser = _ConsoleParser(prog="agent", add_help=False)
+    sub = parser.add_subparsers(dest="command", required=True)
+    add_job_commands(sub, reference_name="reference")
+    for name in ("help", "status", "jobs", "cancel", "estop"):
+        sub.add_parser(name)
+    sub.add_parser("sessions").add_argument("--limit", type=int, default=10)
+    return parser
+
+
+class _ConsoleWarnings(logging.Handler):
+    """Warnings and errors of the admet logs on the agent's console."""
+
+    def __init__(self) -> None:
+        super().__init__(logging.WARNING)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        say(f"{record.levelname.lower()}: {record.getMessage()}")
+
+
+def log_to_file(root: Any) -> Path:
+    """The admet logs from DEBUG up in ROOT/agent/agent.log, rotated, and their warnings on the agent's
+    console; nothing else of them reaches stdout or stderr. The log file."""
+    path = Path(root) / "agent" / "agent.log"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    file = logging.handlers.RotatingFileHandler(path, maxBytes=LOG_BYTES, backupCount=LOG_FILES, encoding="utf-8")
+    file.setLevel(logging.DEBUG)
+    file.setFormatter(logging.Formatter("%(asctime)s %(threadName)s %(name)s %(levelname)s %(message)s"))
+    logger = logging.getLogger("admet")
+    logger.setLevel(logging.DEBUG)
+    logger.propagate = False
+    logger.addHandler(file)
+    logger.addHandler(_ConsoleWarnings())
+    return path
+
+
+class _Progress:
+    """An analysis's progress kept in its entry, and said on the console every 10 %, ANALYSIS_SAY_S
+    apart at least, with the time it took so far (pauses left out) and a guess of the time left."""
+
+    def __init__(self, item: Analysis, started: float) -> None:
+        self.item, self.started = item, started
+        self.first: float | None = None                 # the percent it started at, kept chunks counted
+        self.said, self.said_at = 0, started
+
+    def __call__(self, percent: float, chunk: int | None = None, chunks: int | None = None) -> None:
+        percent = float(percent)
+        self.item.entry["progress"] = round(percent, 1)
+        if self.first is None:
+            self.first, self.said = percent, int(percent // 10) * 10
+        step = int(percent // 10) * 10
+        now = time.monotonic()
+        if step <= self.said or step >= 100 or now - self.said_at < ANALYSIS_SAY_S:
+            return
+        self.said, self.said_at = step, now
+        elapsed = now - self.started - self.item.paused_s
+        left = elapsed * (100 - percent) / (percent - self.first) if percent > self.first else 0.0
+        where = f"chunk {chunk} of {chunks}, " if chunk and chunks else ""
+        say(f"analysis of {self.item.name} {step} % ({where}{_clock(elapsed)} elapsed, ~{_clock(left)} left)")
+
+
+def _clock(seconds: float) -> str:
+    minutes, second = divmod(int(max(seconds, 0.0)), 60)
+    hours, minute = divmod(minutes, 60)
+    return f"{hours}:{minute:02d}:{second:02d}" if hours else f"{minute}:{second:02d}"
 
 
 class Agent:
@@ -369,13 +480,98 @@ class Agent:
         return job
 
     def read_console(self, readline: Any) -> None:
-        """Each line READLINE gives (Enter in the agent's console) lets the waiting job go on, with
-        the line as its answer."""
+        """Each line READLINE gives (Enter in the agent's console): the answer of the job waiting for
+        the person at the rig, else a command (``help`` lists them)."""
+        parser = console_parser()
         for line in iter(readline, ""):
-            job = self.current
-            if job is not None and job.waiting:
-                job.answer = line.strip()
-                job.proceed.set()
+            try:
+                self.typed(line, parser)
+            except Exception as exc:
+                log.debug("the console line %r failed", line, exc_info=True)
+                say(f"{exc}; type help for commands")
+
+    def typed(self, line: str, parser: argparse.ArgumentParser | None = None) -> None:
+        """A line typed in the agent's console: the waiting job's answer, or a command run."""
+        text = line.strip()
+        first = text.split()[0] if text else ""
+        job = self.current
+        if job is not None and job.waiting and first not in CONSOLE_COMMANDS:
+            job.answer = text
+            job.proceed.set()
+            return
+        if not text:
+            return
+        if first not in CONSOLE_COMMANDS:
+            say(f"no command {first!r}; type help for commands")
+            return
+        if job is not None and job.waiting and first not in ALWAYS_TYPED:
+            say(f"{job.name} waits for you: press Enter (or type its answer) first; "
+                f"{', '.join(ALWAYS_TYPED)} work meanwhile")
+            return
+        try:
+            args = (parser or console_parser()).parse_args(shlex.split(text))
+        except ConsoleError as exc:
+            for row in str(exc).rstrip().splitlines():
+                say(row)
+            return
+        name = args.command
+        if name == "help":
+            for row in CONSOLE_HELP.splitlines():
+                say(row)
+        elif name == "status":
+            self._say_status()
+        elif name == "jobs":
+            for found in list(self.jobs.values())[-10:]:
+                say(f"  {found.id} {found.name:<20} {found.state}" + (f", waits: {found.waiting}" if found.waiting else ""))
+            if not self.jobs:
+                say("no jobs yet")
+        elif name == "sessions":
+            from admet.rig_commands import SessionStore
+
+            kept = SessionStore.of(self.service).list(args.limit)
+            for found in kept:
+                say(f"  {found['id']:>4} {found['started_at']} {found['state']:<9} job {found['job_id']}  "
+                    f"reference {found['reference_pressures']} mbar  rest {found['rest_final']} mbar")
+            if not kept:
+                say("no sessions kept yet")
+        elif name == "cancel":
+            if job is None:
+                say("no job runs")
+            else:
+                self.cancel(job.id)
+                say(f"job {job.name} ({job.id}) cancelled")
+        elif name == "estop":
+            if job is not None:
+                job.cancel.set()
+            say(f"emergency stop: {_plain(self.estop('emergency stop typed in the agent console'))}")
+        else:
+            from admet.rig_commands import command_script
+
+            try:
+                self.submit(command_script(name, args), f"console-{name}")
+            except (ValueError, RuntimeError) as exc:
+                say(f"{name}: {exc}")
+
+    def _say_status(self) -> None:
+        status = self.status()
+        budget = status["budget"]
+        used = ", ".join(f"{name} {spent['used_ul']:g}/{spent['limit_ul']:g} uL" for name, spent in budget.items()
+                         if isinstance(spent, dict))
+        say(f"liquid used: {used}" + (f"; spent on {', '.join(budget['tripped'])}, jobs refused" if budget["tripped"]
+                                      else "") + ("; paused" if budget["paused"] else ""))
+        found = status["session"]
+        say(f"session {found['id']} of {found['started_at']}: reference {found['reference_pressures']} mbar, "
+            f"rest {found['rest_final']} mbar" if found else "no session set up yet")
+        job = self.current
+        say((f"job {job.name} ({job.id}) {job.state}" + (f", waits: {job.waiting}" if job.waiting else ""))
+            if job else "no job runs")
+        if status["queued"]:
+            say(f"{len(status['queued'])} job(s) queued")
+        analysis = status["analysis"]
+        under_way = analysis["current"]
+        say(f"analysis: {analysis['queued']} video(s) queued"
+            + (f"; {under_way['run']}/{under_way['video']} at {under_way['progress']:g}%"
+               + (" (paused)" if under_way["paused"] else "") if under_way else ""))
 
     def estop(self, reason: str) -> dict[str, Any]:
         try:
@@ -626,9 +822,7 @@ class Agent:
         say(f"analysis of {item.name} started ({size:.0f} MB)")
         started = time.monotonic()
         try:
-            result = self.analyse(item.video, fps, optics, self._hold,
-                                  lambda percent: entry.__setitem__("progress", round(float(percent), 1)),
-                                  keep=item.kept)
+            result = self.analyse(item.video, fps, optics, self._hold, _Progress(item, started), keep=item.kept)
             self._hold()
             info = self._write_analysis(item, result | {"first_frame_at": tag.get("first_frame_at"),
                                                         "channel_width_um": result.get("channel_width_um")
@@ -912,7 +1106,7 @@ def handler_for(agent: Agent) -> type[BaseHTTPRequestHandler]:
         server_version = "admet-agent"
 
         def log_message(self, fmt: str, *args: Any) -> None:
-            log.info("%s %s", self.address_string(), fmt % args)
+            log.debug("%s %s", self.address_string(), fmt % args)
 
         def _send(self, code: int, payload: Any = None, *, raw: bytes | None = None, kind: str = "application/json") -> None:
             body = raw if raw is not None else json.dumps(payload, default=str).encode()
