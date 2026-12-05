@@ -148,6 +148,7 @@ class PieceTests(unittest.TestCase):
         self.assertEqual(script("setup", "--prime", "80,40,40", "--no-camera"),
                          "RESULT = rig.session_setup(prime_flows=(80.0, 40.0, 40.0), reference_flows=(300.0, 40.0, 40.0), "
                          "reference_s=15.0, position_min=10.0, roi_min=10.0, prime_timeout_s=600.0, camera=False)\n")
+        self.assertTrue(script("setup", "--no-camera-check").endswith("prime_timeout_s=600.0, camera_check=False)\n"))
         self.assertEqual(script("run-reference", "--hold", "20"),
                          "RESULT = rig.reference(hold_s=20.0, qc_method='caps', label='reference')\n")
         with self.assertRaisesRegex(ValueError, "three values"):
@@ -220,6 +221,70 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(rig_commands.session_rest(self.service), (30.0, 20.0, 35.0))
         self.assertEqual(json.loads((self.out / "setup.json").read_text())["rest"]["final"], [30.0, 20.0, 35.0])
         self.assertFalse(self.service.state()["fluidics"])
+
+    def test_the_camera_is_checked_again_after_the_reference_and_before_the_rest_by_hand(self):
+        events = []
+        placed = iter([({"offset_x": 160, "offset_y": 192}, {"microns_per_pixel": 2.0}),
+                       ({"offset_x": 176, "offset_y": 224}, {"microns_per_pixel": 2.1})])
+
+        def place(context, sensor_s, roi_s, width_um, *, again=False):
+            events.append(("camera", again))
+            return next(placed)
+
+        def correct(measured, reference):
+            events.append(("rest", None))
+            return measured
+
+        measure = rig_commands._reference
+
+        def reference(*given):
+            events.append(("reference", None))
+            return measure(*given)
+
+        with mock.patch.object(rig_commands, "_place_camera", place), \
+                mock.patch.object(rig_commands, "_reference", reference):
+            result = self.setup_session(camera=True, correct=correct)
+        self.assertEqual(events, [("camera", False), ("reference", None), ("camera", True), ("rest", None)])
+        self.assertEqual([p["phase"] for p in result["phases"]], list(range(1, 10)))
+        self.assertIn("camera check", result["phases"][6]["what"])
+        saved = SessionStore.of(self.service).latest()
+        self.assertEqual((saved["camera"], saved["optics"]), ({"offset_x": 176, "offset_y": 224}, {"microns_per_pixel": 2.1}))
+        self.assertEqual(saved["details"]["camera_first"], {"offset_x": 160, "offset_y": 192})
+        self.assertEqual(saved["details"]["optics_first"], {"microns_per_pixel": 2.0})
+
+        events.clear()
+        with mock.patch.object(rig_commands, "_place_camera", place):
+            placed = iter([({"offset_x": 1, "offset_y": 2}, None)])
+            result = self.setup_session(camera=True, camera_check=False, correct=correct)
+        self.assertEqual(events, [("camera", False), ("rest", None)])
+        self.assertNotIn("camera_first", result)
+        events.clear()
+        with mock.patch.object(rig_commands, "_place_camera", place):
+            result = self.setup_session(correct=correct)
+        self.assertEqual(events, [("rest", None)])
+        self.assertIsNone(result["camera"])
+
+    def test_the_second_camera_check_starts_at_the_saved_region_and_shows_the_sensor_only_without_walls(self):
+        self.service.update_rig(camera={"camera_offset_x": 160, "camera_offset_y": 192, "camera_exposure_us": 59})
+        context = Context(self.service, self.out)
+        for walls, sensor_shown in (((20.0, 60.0), []), (None, [1])):
+            shown, opened = [], []
+            with mock.patch.object(rig_commands, "_open_camera", lambda service, method, size, at: opened.append((size, at))), \
+                    mock.patch.object(rig_commands, "_close_camera", lambda service: None), \
+                    mock.patch.object(rig_commands, "_move_region", lambda service, x, y, size=rig_commands.ROI: None), \
+                    mock.patch.object(rig_commands, "_walls_seen", lambda context, frames: walls), \
+                    mock.patch.object(rig_commands, "_sensor_window", lambda *a: shown.append(1)), \
+                    mock.patch.object(rig_commands, "_region_window",
+                                      lambda context, title, frames, service, at, limits, width_um, seconds:
+                                      (at[0] + 16, at[1] - 32, (20.0, 60.0))):
+                camera, optics = rig_commands._place_camera(context, 1.0, 1.0, 125.0, again=True)
+            self.assertEqual(opened, [(rig_commands.ROI, (160, 192) if walls else (176, 160))])
+            self.assertEqual(shown, sensor_shown)
+            self.assertEqual(optics["microns_per_pixel"], 3.125)
+            saved = self.service.rig()["camera"]
+            self.assertEqual((saved["camera_offset_x"], saved["camera_offset_y"], saved["camera_exposure_us"]),
+                             (camera["offset_x"], camera["offset_y"], 59))
+        self.assertEqual((camera["offset_x"], camera["offset_y"]), (192, 128))
 
     def test_the_rest_typed_in_the_console_or_kept_as_measured(self):
         typed = iter(["37, 25", "31,21,36"])

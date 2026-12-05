@@ -75,6 +75,8 @@ def command_script(args: argparse.Namespace) -> str:
                  f"prime_timeout_s={args.prime_timeout_min * 60!r}")
         if args.no_camera:
             given += ", camera=False"
+        elif args.no_camera_check:
+            given += ", camera_check=False"
         return f"RESULT = rig.session_setup({given})\n"
     if args.command == "run-reference":
         given = f"hold_s={args.hold!r}, qc_method={args.method!r}, label={args.label!r}"
@@ -179,7 +181,8 @@ def parser() -> argparse.ArgumentParser:
     u.add_argument("--position-min", type=float, default=10.0, help="min the full-sensor window stays (default 10)")
     u.add_argument("--roi-min", type=float, default=10.0, help="min the region window stays (default 10)")
     u.add_argument("--prime-timeout-min", type=float, default=10.0, help="min each priming wait lasts (default 10)")
-    u.add_argument("--no-camera", action="store_true", help="skip the camera position")
+    u.add_argument("--no-camera", action="store_true", help="skip the camera position and its check")
+    u.add_argument("--no-camera-check", action="store_true", help="skip the camera check after the reference")
     v = sub.add_parser("view", help="the chip at rest and a live window on the rig's screen")
     v.add_argument("--minutes", type=float, default=3.0)
     v.add_argument("--method", default="caps", choices=("caps", "outline"))

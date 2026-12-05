@@ -511,16 +511,18 @@ def session_setup(context: Context, *, position_min: float = 10.0, roi_min: floa
                   attach_timeout_s: float = 1800.0, reference_flows: tuple[float, ...] = (300, 40, 40),
                   reference_s: float = 15.0, mean_s: float = 5.0, settle_s: float = 20.0,
                   correct_timeout_s: float = 300.0, channel_width_um: float | None = None, camera: bool = True,
-                  correct: Callable[[list[float], list[float]], Any] | None = None,
+                  camera_check: bool = True, correct: Callable[[list[float], list[float]], Any] | None = None,
                   simulated: bool = False) -> dict[str, Any]:
     """The session setup at the rig, phase by phase, each step started by the person there:
     the camera placed (full sensor, then the 320×80 region with its walls), each channel primed
     before and after the tubing goes on the chip, the reference flows held to read their pressures,
-    zero flow to read the rest pressures, those corrected by hand, and the chip left at them. The
+    zero flow to read the rest pressures, the region checked again (the tubing may have moved the
+    chip), the rest pressures corrected by hand, and the chip left at them. The
     session goes to agent.db (a cut-short one too, with its state), setup.json and the result;
     the camera's region and the optics to the rig's settings. On any error or cancel the
     chip ends at zero flow and rest pressures when known, else at 0 mbar; camera and fluidics are
-    released. CAMERA False skips the camera, CORRECT(measured, reference) replaces the window."""
+    released. CAMERA False skips the camera, CAMERA_CHECK False only its second check,
+    CORRECT(measured, reference) replaces the window."""
     service = context.service
     record: dict[str, Any] = {"started_at": datetime.now().isoformat(timespec="seconds"), "phases": []}
     fluidics = done = False
@@ -528,7 +530,7 @@ def session_setup(context: Context, *, position_min: float = 10.0, roi_min: floa
     state, notes = "failed", ""
 
     def phase(number: int, text: str) -> None:
-        print(f"===== setup {number}/8: {text} =====")
+        print(f"===== setup {number}/9: {text} =====")
         record["phases"].append({"phase": number, "what": text, "at": datetime.now().isoformat(timespec="seconds")})
 
     try:
@@ -551,7 +553,15 @@ def session_setup(context: Context, *, position_min: float = 10.0, roi_min: floa
         phase(6, f"reference {_row(reference_flows).strip()} uL/min by flow for {reference_s:g} s, then zero flow")
         record["reference"], measured = _reference(context, reference_flows, reference_s, mean_s, settle_s)
         known = measured
-        phase(7, "rest pressures by hand")
+        phase(7, "camera check: the region again after the tubing went on")
+        if camera and camera_check:
+            record["camera_first"], record["optics_first"] = record["camera"], record["optics"]
+            record["camera"], optics = _place_camera(context, position_min * 60, roi_min * 60, channel_width_um,
+                                                     again=True)
+            record["optics"] = optics or record["optics"]
+        else:
+            print("camera check: skipped")
+        phase(8, "rest pressures by hand")
         final = _correct_rest(context, measured, record["reference"]["pressures"], correct, correct_timeout_s)
         known = final
         set_pressures(service, tuple(final))
@@ -561,7 +571,7 @@ def session_setup(context: Context, *, position_min: float = 10.0, roi_min: floa
         print(f"rest check: {check['pressures']} vs {check['target']} mbar: {'ok' if check['all_ok'] else 'OFF'}")
         record["rest"] = {"measured": measured, "final": final, "edited": final != measured, "check": check,
                           "settled": record["reference"].pop("settled")}
-        phase(8, "session saved")
+        phase(9, "session saved")
         done, state = True, "done"
     except BaseException as exc:
         state = "cancelled" if type(exc).__name__ in ("Cancelled", "KeyboardInterrupt") else "failed"
@@ -845,11 +855,12 @@ def _rest_typed(context: Context, timeout_s: float) -> list[float] | None:
         print(f"{text!r} is not three numbers in mbar, oil,M1,M2")
 
 
-def _place_camera(context: Context, sensor_s: float, roi_s: float,
-                  channel_width_um: float | None) -> tuple[dict[str, Any], dict[str, Any] | None]:
+def _place_camera(context: Context, sensor_s: float, roi_s: float, channel_width_um: float | None, *,
+                  again: bool = False) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """The full sensor with the region runs record drawn on it, then that region live with its
     walls, moved with the arrow keys until Enter or Esc. The offsets go to the rig's camera
-    settings and the walls' scale to its optics."""
+    settings and the walls' scale to its optics. AGAIN starts at the region and shows the full
+    sensor first only when the region shows no walls."""
     import cv2
 
     service = context.service
@@ -866,11 +877,17 @@ def _place_camera(context: Context, sensor_s: float, roi_s: float,
         engine.acknowledge_camera_frame()
 
     try:
-        _open_camera(service, "caps", SENSOR, (0, 0))
+        _open_camera(service, "caps", ROI if again else SENSOR, (x, y) if again else (0, 0))
         unsubscribe = engine.subscribe_camera_frames(take)
-        print(f"camera: the full sensor with the {ROI[0]}x{ROI[1]} region at ({x}, {y}); Esc or Enter goes on "
-              f"(at most {sensor_s / 60:g} min)")
-        _sensor_window(context, titles[0], frames, (x, y), sensor_s)
+        if again and _walls_seen(context, frames) is None:
+            print(f"camera: no walls in the region at ({x}, {y}): the full sensor first")
+            _move_region(service, 0, 0, SENSOR)
+            frames.clear()
+            again = False
+        if not again:
+            print(f"camera: the full sensor with the {ROI[0]}x{ROI[1]} region at ({x}, {y}); Esc or Enter goes on "
+                  f"(at most {sensor_s / 60:g} min)")
+            _sensor_window(context, titles[0], frames, (x, y), sensor_s)
         step_x, step_y, top_x, top_y = _offset_limits(engine)
         x, y = min(max(0, x), top_x), min(max(0, y), top_y)
         _move_region(service, x, y)
@@ -914,11 +931,26 @@ def _offset_limits(engine: Any) -> tuple[int, int, int, int]:
     return limits[0][0], limits[1][0], limits[0][1], limits[1][1]
 
 
-def _move_region(service: Any, x: int, y: int) -> None:
+def _move_region(service: Any, x: int, y: int, size: tuple[int, int] = ROI) -> None:
     _quietly(service, "stop_camera_live")
     service.run("acquisition", "set_camera_settings", rig_camera(
-        service, camera_width=ROI[0], camera_height=ROI[1], camera_offset_x=int(x), camera_offset_y=int(y)))
+        service, camera_width=size[0], camera_height=size[1], camera_offset_x=int(x), camera_offset_y=int(y)))
     service.run("acquisition", "start_camera_live", {})
+
+
+def _walls_seen(context: Context, frames: deque, seconds: float = 3.0) -> tuple[float, float] | None:
+    """The walls in up to 20 of the region's frames taken within SECONDS, None when not found."""
+    from admet.engines.opencv.detection import percentile_background
+    from admet.engines.opencv.scale import wall_rows
+
+    seen: list = []
+    end = time.monotonic() + seconds
+    while time.monotonic() < end and len(seen) < 20:
+        context.check()
+        if frames and (not seen or frames[-1] is not seen[-1]):
+            seen.append(frames[-1])
+        time.sleep(0.02)
+    return wall_rows(percentile_background([_gray(f) for f in seen])) if len(seen) >= 5 else None
 
 
 def _sensor_window(context: Context, title: str, frames: deque, at: tuple[int, int], seconds: float) -> None:

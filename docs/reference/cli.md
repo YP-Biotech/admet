@@ -142,6 +142,7 @@ phase is announced on the agent's console; each wait is Enter there (or `tools/r
    both walls are inside with a margin. The arrow keys move the region by the camera's offset step
    (16 px when it reports none); Enter or Esc accepts (`--roi-min`, 10 min at most). The offsets
    go to the rig's camera settings and the walls' scale to its optics (method `walls`).
+   `--no-camera` skips this phase and the camera check (7).
 3. Prime 1, the tubing not yet on the chip: L at 100 µL/min, then M1 at 50, then M2 at 50
    (`--prime`), each started and stopped by Enter, the other channels at 0 mbar.
 4. A wait while the tubing is attached to the chip.
@@ -152,14 +153,19 @@ phase is announced on the agent's console; each wait is Enter there (or `tools/r
    pressures are the means of the last 5 s, kept with the flows and their SDs. Then every channel
    goes to zero flow until the flows settle (each under 1 µL/min for 3 s, 20 s at most): the
    pressures then are the measured rest pressures.
-7. A small window on the rig shows the measured rest pressures to edit (oil, M1, M2, mbar) and
+7. Camera check: attaching the tubing can move the chip, so the region window opens again at the
+   offsets saved in phase 2, with its walls, µm/px and arrows as before; Enter or Esc accepts and
+   the offsets and optics are saved again. When the region shows no walls the full-sensor window
+   comes first. `--no-camera-check` skips only this check.
+8. A small window on the rig shows the measured rest pressures to edit (oil, M1, M2, mbar) and
    the reference pressures; OK keeps the edited ones, Cancel the measured ones. Without a window
    they are typed in the agent's console as `oil,M1,M2` (or sent with `tools/rig.py continue <job>
    "31,21,36"`); a bare Enter keeps the measured ones. The chip goes to those rest pressures and
    they are checked.
-8. The session is kept as a row of `agent.db` in the home's control folder (its own database,
+9. The session is kept as a row of `agent.db` in the home's control folder (its own database,
    next to `control.db`): start and end, job, state, reference flows and pressures, rest pressures
-   measured and final, both primes, the camera's region and the optics. It is also the job's
+   measured and final, both primes, the camera's region and the optics after the check (those of
+   phase 2 are kept in its details as `camera_first` and `optics_first`). It is also the job's
    `setup.json` and result. `tools/rig.py sessions` lists them and `status` shows the latest.
 
 On any error or cancel the chip ends at zero flow and then at the rest pressures when they are
@@ -177,7 +183,8 @@ channel has given its share, zeroes every channel, stops the job and refuses any
 until the agent is restarted with a new `--budget`. After each job every video the job recorded
 becomes a grid of 128 of its frames (`<video>.grid.png`, 16 × 8), spaced more densely towards the
 video's start and end (cosine spacing), each labelled with its frame and second and tinted green
-where the live QC row nearest it (within 1 s) had a CV of the length under 5 %. While no job runs,
+where the live QC row nearest it (within 1 s) measured droplets (a rate above 0 from at least 30
+of them) with a CV of the length under 5 %. While no job runs,
 the agent then measures each such video in full, every frame, as `admet analyze` does; a job that
 starts pauses it and it goes on after.
 
