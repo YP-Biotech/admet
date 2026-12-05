@@ -649,8 +649,8 @@ import json
             writer.release()
             held = []
             walls = analyse_video(video, 100.0, {"microns_per_pixel": 1.5, "channel_width_um": 120.0},
-                                  lambda: held.append(1), lambda percent: None)
-            optics = analyse_video(video, 100.0, {"microns_per_pixel": 1.5}, lambda: None, lambda percent: None)
+                                  lambda: held.append(1), lambda *_: None)
+            optics = analyse_video(video, 100.0, {"microns_per_pixel": 1.5}, lambda: None, lambda *_: None)
         self.assertEqual(walls["scale_source"], "walls")
         self.assertAlmostEqual(walls["microns_per_pixel"], 4.0, delta=0.2)
         self.assertEqual((optics["scale_source"], optics["microns_per_pixel"], optics["fps"]), ("optics", 1.5, 100.0))
@@ -687,7 +687,7 @@ class ChunkedAnalysisTests(unittest.TestCase):
 
         with mock.patch.object(DropletPipeline, "run", run):
             result = analyse_video(video, 100.0, {"microns_per_pixel": 1.0, "channel_width_um": 72.0}, wait,
-                                   lambda percent: None, keep=keep, chunk_frames=chunk)
+                                   lambda *_: None, keep=keep, chunk_frames=chunk)
         return result, len(runs)
 
     def test_a_video_measured_in_chunks_matches_one_pass(self):
@@ -793,6 +793,45 @@ class AgentChunkTests(AgentCase):
         third = self.agent(other)
         third._analyse(third._analyses.pop(0))
         self.assertEqual(self.outputs(self.home), self.outputs(other))
+
+    def test_the_console_shows_every_10_percent_of_the_analysis_and_nothing_while_paused(self):
+        self.video(self.home)
+        agent, reads = self.agent(self.home), []
+        analyse = agent.analyse
+
+        def pausing(video, fps, optics, wait, progress, keep=None):
+            def counted():
+                reads.append(1)
+                if len(reads) == ChunkedAnalysisTests.CHUNK + 2 * 64 + 10:
+                    agent._job_active = True                                             # a job starts
+                    threading.Timer(0.6, resume).start()
+                wait()
+            return analyse(video, fps, optics, counted, progress, keep=keep)
+
+        def resume():
+            with agent._gate:
+                agent._job_active = False
+                agent._gate.notify_all()
+
+        agent.analyse = pausing
+        console = io.StringIO()
+        with mock.patch.object(agent_module, "_CONSOLE", Console(console)), \
+                mock.patch.object(agent_module, "ANALYSIS_SAY_S", 0.0):
+            agent._working, agent.analysing = True, agent._analyses.pop(0)
+            agent._analyse(agent.analysing)
+            end = time.monotonic() + 5
+            while " done in " not in console.getvalue() and time.monotonic() < end:
+                time.sleep(0.02)
+        lines = [line.split("] ", 1)[1] for line in console.getvalue().splitlines()]
+        name = f"analysis of {self.RUN}/x_step01.avi"
+        steps = [line for line in lines if line.startswith(f"{name} ") and " % (chunk " in line]
+        self.assertEqual([int(line.split()[3]) for line in steps], list(range(10, 100, 10)), lines)
+        self.assertEqual([line.split("(chunk ")[1].split(",")[0] for line in steps],
+                         ["1 of 4", "1 of 4", "2 of 4", "2 of 4", "2 of 4", "3 of 4", "3 of 4", "4 of 4", "4 of 4"])
+        self.assertRegex(steps[0], r"elapsed, ~\d+:\d\d left\)$")
+        paused = next(i for i, line in enumerate(lines) if "paused for job" in line)
+        resumed = next(i for i, line in enumerate(lines) if "resumed at" in line)
+        self.assertEqual(resumed, paused + 1)                                            # nothing said while paused
 
     def test_stopping_a_paused_analysis_keeps_its_chunks(self):
         self.video(self.home)

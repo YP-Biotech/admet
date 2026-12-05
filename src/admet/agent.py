@@ -67,6 +67,7 @@ ENCODE_WAIT_S = 600.0                             # the least time a run's recor
 ENCODE_BYTES_PER_S = 10e6                         # a slow encode, for the wait a large recording gets
 LOG_BYTES, LOG_FILES = 5_000_000, 5                # agent.log rotated at this size, this many kept
 ALWAYS_TYPED = ("help", "status", "cancel", "estop")   # console commands that work while a job waits
+ANALYSIS_SAY_S = 5.0                              # the least time between two progress lines of an analysis
 ANALYSIS_YIELD_S = 30.0                           # the longest a starting job waits for the analysis to pause
 ANALYSIS_STOP_S = 10.0                            # the longest a stopping agent waits for the analysis to leave
 
@@ -384,6 +385,37 @@ def log_to_file(root: Any) -> Path:
     logger.addHandler(file)
     logger.addHandler(_ConsoleWarnings())
     return path
+
+
+class _Progress:
+    """An analysis's progress kept in its entry, and said on the console every 10 %, ANALYSIS_SAY_S
+    apart at least, with the time it took so far (pauses left out) and a guess of the time left."""
+
+    def __init__(self, item: Analysis, started: float) -> None:
+        self.item, self.started = item, started
+        self.first: float | None = None                 # the percent it started at, kept chunks counted
+        self.said, self.said_at = 0, started
+
+    def __call__(self, percent: float, chunk: int | None = None, chunks: int | None = None) -> None:
+        percent = float(percent)
+        self.item.entry["progress"] = round(percent, 1)
+        if self.first is None:
+            self.first, self.said = percent, int(percent // 10) * 10
+        step = int(percent // 10) * 10
+        now = time.monotonic()
+        if step <= self.said or step >= 100 or now - self.said_at < ANALYSIS_SAY_S:
+            return
+        self.said, self.said_at = step, now
+        elapsed = now - self.started - self.item.paused_s
+        left = elapsed * (100 - percent) / (percent - self.first) if percent > self.first else 0.0
+        where = f"chunk {chunk} of {chunks}, " if chunk and chunks else ""
+        say(f"analysis of {self.item.name} {step} % ({where}{_clock(elapsed)} elapsed, ~{_clock(left)} left)")
+
+
+def _clock(seconds: float) -> str:
+    minutes, second = divmod(int(max(seconds, 0.0)), 60)
+    hours, minute = divmod(minutes, 60)
+    return f"{hours}:{minute:02d}:{second:02d}" if hours else f"{minute}:{second:02d}"
 
 
 class Agent:
@@ -790,9 +822,7 @@ class Agent:
         say(f"analysis of {item.name} started ({size:.0f} MB)")
         started = time.monotonic()
         try:
-            result = self.analyse(item.video, fps, optics, self._hold,
-                                  lambda percent: entry.__setitem__("progress", round(float(percent), 1)),
-                                  keep=item.kept)
+            result = self.analyse(item.video, fps, optics, self._hold, _Progress(item, started), keep=item.kept)
             self._hold()
             info = self._write_analysis(item, result | {"first_frame_at": tag.get("first_frame_at"),
                                                         "channel_width_um": result.get("channel_width_um")

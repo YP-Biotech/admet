@@ -215,7 +215,8 @@ video's start and end (cosine spacing), each labelled with its frame and second 
 where the live QC row nearest it (within 1 s) measured droplets (a rate above 0 from at least 30
 of them) with a CV of the length under 5 %. While no job runs,
 the agent then measures each such video in full, every frame, as `admet analyze` does; a job that
-starts pauses it and it goes on after.
+starts pauses it and it goes on after. The agent's console says every 10 % of it (at most every 5 s), with the
+chunk under way, the time it took so far without the pauses, and a guess of the time left.
 
 Droplet size is **L/w**: the length along the channel over the channel's width (the rig optics'
 `channel_width_um`). The droplets fill the channel's width and only lengthen as they grow, so the
