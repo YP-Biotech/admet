@@ -1,11 +1,12 @@
 """Talk to `admet agent` on the rig: run a script there, follow it, fetch what it wrote.
 
     export ADMET_RIG_URL=http://192.168.1.50:8765 ADMET_RIG_TOKEN=...
-    uv run python tools/rig.py run tools/newtest.py      # send, follow, download into rig_jobs/<id>/
+    uv run python tools/rig.py session etrack            # a new session folder: rig_jobs/etrack_<time>/
+    uv run python tools/rig.py run tools/newtest.py      # send, follow, download into the session's newtest_<id>/
     uv run python tools/rig.py stepped --pressures "790,410,520;790,360,470" --hold 10
     uv run python tools/rig.py stepped --flows "300,40,40" --hold 30 --method outline
     uv run python tools/rig.py wash                      # IPA, wait for empty tubes, dry, off
-    uv run python tools/rig.py setup                     # the session: camera, priming, reference, rest
+    uv run python tools/rig.py setup --session etrack    # the session: camera, priming, reference, rest
     uv run python tools/rig.py run-reference --hold 30   # the session's reference pressures, recorded
     uv run python tools/rig.py view --minutes 3          # rest, live window on the rig's screen
     uv run python tools/rig.py fetch JOB_ID --wait-analysis   # report2.png, tracks.csv, ... once measured in full
@@ -16,6 +17,10 @@
     uv run python tools/rig.py cancel JOB_ID
     uv run python tools/rig.py estop
     uv run python tools/rig.py get runs/20261201_140000_x/run.db [OUT]
+
+Each job's files go to rig_jobs/<session>_<time>/<name>_<job id>/: every setup starts a session
+folder (named by --session), as does `session NAME`; rig_jobs/.current_session keeps the one later
+jobs go into, and the first job without one starts session_<time>.
 """
 
 from __future__ import annotations
@@ -23,10 +28,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 
 from admet.rig_commands import JOB_COMMANDS, add_job_commands, command_script
@@ -45,9 +52,59 @@ def call(method: str, path: str, body: dict | None = None, *, raw: bool = False)
     return payload if raw else json.loads(payload)
 
 
+CURRENT = ".current_session"               # in OUT: the path of the session folder jobs go into
+
+
+def safe(name: str) -> str:
+    """NAME as a folder name: letters, digits, '.', '-' and '_' only."""
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._") or "job"
+
+
+def new_session(out: Path, name: str, now: datetime | None = None) -> Path:
+    """A new session folder OUT/<name>_<YYYYmmdd_HHMMSS>, now the current one."""
+    folder = out / f"{safe(name)}_{now or datetime.now():%Y%m%d_%H%M%S}"
+    folder.mkdir(parents=True, exist_ok=True)
+    (out / CURRENT).write_text(str(folder.resolve()), encoding="utf-8")
+    return folder
+
+
+def current_session(out: Path, now: datetime | None = None) -> Path:
+    """The session folder jobs go into: the one OUT/.current_session names, else a new session_<time>."""
+    try:
+        text = (out / CURRENT).read_text(encoding="utf-8").strip()
+    except OSError:
+        text = ""
+    if text and Path(text).is_dir():
+        return Path(text)
+    return new_session(out, "session", now)
+
+
+def find_job(out: Path, job: str) -> Path | None:
+    """The folder under OUT already holding JOB: OUT/<job> (the old flat layout) or a session's <name>_<job>."""
+    if (out / job).is_dir():
+        return out / job
+    found = sorted(path for path in out.glob(f"*/*_{job}") if path.is_dir())
+    return found[0] if found else None
+
+
+def job_folder(out: Path, job: str, name: str) -> Path:
+    """Where JOB's files go: its folder if one exists, else <name>_<job> in the current session's."""
+    return find_job(out, job) or current_session(out) / f"{safe(name)}_{job}"
+
+
+def job_name(args: argparse.Namespace) -> str:
+    """--name, else the command's (the script's stem for run)."""
+    if args.name:
+        return args.name
+    if args.command == "run":
+        return args.script.stem
+    return "reference" if args.command == "run-reference" else args.command
+
+
 def run(script: str, name: str, out: Path) -> int:
     job = call("POST", "/jobs", {"script": script, "name": name})["id"]
-    print(f"job {job}", flush=True)
+    folder = job_folder(out, job, name)
+    print(f"job {job}; files to {folder}", flush=True)
     shown, waiting = 0, ""
     while True:
         state = call("GET", f"/jobs/{job}?since={shown}")
@@ -61,7 +118,7 @@ def run(script: str, name: str, out: Path) -> int:
         if state["state"] in ("done", "failed", "cancelled"):
             break
         time.sleep(1)
-    folder = download(state, out)
+    download(state, folder)
     print(f"{state['state']}: result {json.dumps(state['result'])}; files in {folder}")
     if state["error"]:
         print(state["error"], file=sys.stderr)
@@ -77,9 +134,8 @@ def unfinished(state: dict) -> list[str]:
     return [name for name, entry in (state.get("analysis") or {}).items() if entry["state"] in ("pending", "running")]
 
 
-def download(state: dict, out: Path) -> Path:
-    """The job's files and its job.json in OUT/<job>; the folder."""
-    folder = out / state["id"]
+def download(state: dict, folder: Path) -> Path:
+    """The job's files and its job.json in FOLDER; the folder."""
     folder.mkdir(parents=True, exist_ok=True)
     for name in state["files"]:
         (folder / name).write_bytes(call("GET", f"/jobs/{state['id']}/files/{name}", raw=True))
@@ -102,7 +158,7 @@ def fetch(job: str, out: Path, wait_analysis: bool) -> int:
             print(f"analysis: {line}", flush=True)
             shown = line
         time.sleep(5)
-    folder = download(state, out)
+    folder = download(state, job_folder(out, job, state.get("name") or "job"))
     for name, entry in (state.get("analysis") or {}).items():
         done = f", {entry['droplets']} droplets in {entry['seconds']:g} s" if entry["state"] == "done" else ""
         print(f"analysis of {name}: {entry['state']}{done}" + (f": {entry['error']}" if entry.get("error") else ""))
@@ -117,8 +173,13 @@ def parser() -> argparse.ArgumentParser:
     r.add_argument("script", type=Path)
     commands = add_job_commands(sub)
     for command in (r, *commands):
-        command.add_argument("--name", default="")
+        command.add_argument("--name", default="", help="the job's name and its folder's (default: the command)")
         command.add_argument("--out", type=Path, default=Path("rig_jobs"))
+    next(c for c in commands if c.prog.endswith(" setup")).add_argument(
+        "--session", default="session", help="the new session folder's name (default: session)")
+    o = sub.add_parser("session", help="start a new session folder the jobs after it go into")
+    o.add_argument("session_name", metavar="NAME")
+    o.add_argument("--out", type=Path, default=Path("rig_jobs"))
     f = sub.add_parser("fetch", help="download a job's files (report2.png, tracks.csv, analysis.json, ...)")
     f.add_argument("job")
     f.add_argument("--out", type=Path, default=Path("rig_jobs"))
@@ -140,14 +201,19 @@ def parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     args = parser().parse_args()
+    if args.command == "session":
+        print(f"session folder {new_session(args.out, args.session_name)}")
+        return 0
     if args.command == "run":
-        return run(args.script.read_text(encoding="utf-8"), args.name or args.script.stem, args.out)
+        return run(args.script.read_text(encoding="utf-8"), job_name(args), args.out)
     if args.command in JOB_COMMANDS:
         try:
             script = command_script(args.command, args)
         except ValueError as exc:
             sys.exit(str(exc))
-        return run(script, args.name or args.command, args.out)
+        if args.command == "setup":
+            print(f"session folder {new_session(args.out, args.session)}")
+        return run(script, job_name(args), args.out)
     if args.command == "fetch":
         return fetch(args.job, args.out, args.wait_analysis)
     if args.command == "continue":
