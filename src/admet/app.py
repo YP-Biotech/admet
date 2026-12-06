@@ -67,6 +67,10 @@ def build_parser() -> argparse.ArgumentParser:
     agent.add_argument("--home", help="the home the agent runs on (default: ~/.admet)")
     agent.add_argument("--budget", default="", help="µL each channel may deliver, e.g. oil=4000,m1=700,m2=700 (the default)")
     agent.add_argument("--keep-videos", action="store_true", help="keep each video after its frame grid and full analysis")
+    agent.add_argument("--simulated", action="store_true",
+                       help="a simulated camera and simulated Fluigent instruments: no hardware is touched")
+    agent.add_argument("--temp", action="store_true",
+                       help="a fresh temporary home, deleted when the agent stops: nothing is kept (not with --home)")
 
     return parser
 
@@ -134,6 +138,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "agent":
+        if args.temp and args.home:
+            parser.error("--temp makes its own home: leave out --home")
         return run_agent(args)
 
     parser.error(f"unknown command {args.command!r}")
@@ -142,16 +148,36 @@ def main(argv: list[str] | None = None) -> int:
 
 def run_agent(args: argparse.Namespace) -> int:
     import os
+    import signal
+
+    from admet.agent import remove_temp_home, seed_simulated_rig, temp_home
+    from admet.core.home import AdmetHome
+
+    if not args.temp:
+        return _serve_agent(args, AdmetHome.resolve(args.home).ensure())
+    home = AdmetHome(temp_home()).ensure()
+    terminate = signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))     # a kill goes through the clean-up too
+    try:
+        if args.simulated:
+            seed_simulated_rig(home)
+        return _serve_agent(args, home)
+    finally:
+        signal.signal(signal.SIGTERM, terminate)
+        remove_temp_home(home.root)
+        print(f"temporary home {home.root} deleted" if not os.path.exists(home.root)
+              else f"temporary home {home.root} could not be deleted in full")
+
+
+def _serve_agent(args: argparse.Namespace, home: Any) -> int:
+    import os
     import time
 
     from admet.agent import Agent, log_to_file, parse_budget, quick_edit_off, serve
-    from admet.core.home import AdmetHome
 
     token = args.token or os.environ.get("ADMET_AGENT_TOKEN", "")
-    home = AdmetHome.resolve(args.home).ensure()
     log_file = log_to_file(home.root)
     try:
-        agent = Agent(home, token, parse_budget(args.budget), keep_videos=args.keep_videos)
+        agent = Agent(home, token, parse_budget(args.budget), keep_videos=args.keep_videos, simulated=args.simulated)
     except ValueError as exc:
         print(f"Could not start the agent: {exc}", file=sys.stderr)
         return 2
@@ -159,6 +185,11 @@ def run_agent(args: argparse.Namespace) -> int:
         print("QuickEdit is off in this console: a click in it no longer pauses the agent")
     server = serve(agent, args.host, args.port)
     limits = ", ".join(f"{name} {value:g} µL" for name, value in agent.budget.limits.items())
+    if args.simulated:
+        print("=" * 72 + "\nSIMULATED: a simulated camera and simulated Fluigent instruments; no hardware is used\n"
+              + "=" * 72)
+    if args.temp:
+        print(f"TEMPORARY home {home.root}: deleted when the agent stops, nothing is kept")
     print(f"admet agent on {args.host}:{args.port}; liquid budget {limits}; log in {log_file}; Ctrl+C stops it")
     if sys.stdin is not None and sys.stdin.isatty():
         import threading

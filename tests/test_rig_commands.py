@@ -155,6 +155,42 @@ class PieceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "three values"):
             script("stepped", "--pressures", "790,410")
 
+    def test_the_client_keeps_each_job_in_its_session_s_folder(self):
+        from datetime import datetime
+
+        client = load_client()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        out = Path(tmp.name).resolve() / "rig_jobs"
+        first = client.current_session(out, datetime(2026, 6, 12, 8, 0, 0))           # no session yet
+        self.assertEqual(first, out / "session_20260612_080000")
+        self.assertEqual(client.job_folder(out, "20260612_080100_aaaaaa", "view"),
+                         first / "view_20260612_080100_aaaaaa")
+        session = client.new_session(out, "etrack", datetime(2026, 6, 12, 8, 13, 45))   # what setup does
+        self.assertEqual(session, out / "etrack_20260612_081345")
+        self.assertEqual(Path((out / ".current_session").read_text()), session)
+        self.assertEqual(client.job_folder(out, "20260612_081456_3e41d6", "setup"),
+                         session / "setup_20260612_081456_3e41d6")
+        self.assertEqual(client.job_folder(out, "20260612_082000_bbbbbb", "a run/1"),
+                         session / "a_run_1_20260612_082000_bbbbbb")
+        self.assertEqual(client.new_session(out, "after lunch", datetime(2026, 6, 12, 13, 0)).name,
+                         "after_lunch_20260612_130000")
+
+        (out / "20260601_100000_cccccc").mkdir()                                       # the old flat layout
+        (first / "view_20260612_080100_aaaaaa").mkdir()
+        self.assertEqual(client.find_job(out, "20260601_100000_cccccc"), out / "20260601_100000_cccccc")
+        self.assertEqual(client.job_folder(out, "20260612_080100_aaaaaa", "other"), first / "view_20260612_080100_aaaaaa")
+        self.assertIsNone(client.find_job(out, "20260612_090000_dddddd"))
+
+        def name(*argv):
+            return client.job_name(client.parser().parse_args(list(argv)))
+
+        self.assertEqual([name("wash"), name("run-reference"), name("run", "tools/newtest.py"),
+                          name("stepped", "--flows", "1,1,1", "--name", "dose")],
+                         ["wash", "reference", "newtest", "dose"])
+        self.assertEqual(client.parser().parse_args(["setup", "--session", "etrack"]).session, "etrack")
+        self.assertEqual(client.parser().parse_args(["session", "etrack"]).session_name, "etrack")
+
     def test_the_agent_console_builds_the_same_job_as_the_client(self):
         from admet.agent import console_parser
 

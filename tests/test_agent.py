@@ -19,7 +19,8 @@ from unittest import mock
 import numpy as np
 
 from admet import agent as agent_module
-from admet.agent import Agent, Budget, Console, log_to_file, parse_budget, quick_edit_off, serve
+from admet.agent import (Agent, Budget, Console, log_to_file, parse_budget, quick_edit_off, remove_temp_home,
+                         seed_simulated_rig, serve, temp_home)
 from admet.core.home import AdmetHome
 
 TOKEN = "test-token-123"
@@ -31,8 +32,8 @@ class AgentCase(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.home = AdmetHome(tmp.name).ensure()
 
-    def start(self, budget=None, analyse=None):
-        agent = Agent(self.home, TOKEN, budget)
+    def start(self, budget=None, analyse=None, simulated=False):
+        agent = Agent(self.home, TOKEN, budget, simulated=simulated)
         if analyse is not None:
             agent.analyse = analyse
         server = serve(agent, "127.0.0.1", 0)
@@ -870,6 +871,46 @@ class GridTests(unittest.TestCase):
             green = float(np.mean(tile[:, :, 1] - tile[:, :, 2]))
             self.assertEqual(green > 20, index <= 190, index)          # a real measurement, CV of L 3 %, within 1 s
         self.assertLess(float(np.abs(untinted[:, :, 1] - untinted[:, :, 2]).mean()), 5)
+
+
+class SimulatedAgentTests(AgentCase):
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg is not installed")
+    def test_a_simulated_agent_records_a_stepped_run_on_its_own_camera_and_fluidics(self):
+        from admet import rig_commands
+        from admet.engines.acquisition.camera import simulated
+        from admet.engines.acquisition.camera.tags import read_recording_tag
+
+        seed_simulated_rig(self.home)
+        self.enterContext(mock.patch.object(simulated, "FPS", 400.0))       # fewer frames, the same path
+        self.enterContext(mock.patch.multiple(rig_commands, LEAD_S=0.2, TAIL_S=0.3))
+        agent = self.start(simulated=True, analyse=fake_analyser())
+        agent.keep_videos = True
+        with mock.patch.object(agent.service, "do", wraps=agent.service.do) as do:
+            job = self.wait(self.submit("RESULT = rig.stepped(steps=[(790, 410, 520)], hold_s=0.5)"), seconds=60)
+        self.assertEqual(job["state"], "done", job["error"])
+        self.assertIn(mock.call("connect_fluidics", {"simulated": True}), do.call_args_list)
+        recording = job["result"]["recording"]
+        self.assertGreater(recording["frames_recorded"], 100)
+        self.assertAlmostEqual(recording["acquisition_fps"], 400.0, delta=40)
+        self.assertEqual(job["thumbnails"], ["grid.png"])
+        run = Path(self.home.data_dir) / "runs" / job["runs"][0]
+        tag = read_recording_tag(next(run.glob("*.avi")))
+        self.assertEqual(tag["frames_written"], recording["frames_recorded"])
+        self.assertAlmostEqual(tag["acquisition_fps"], recording["acquisition_fps"], delta=20)
+
+    def test_a_temporary_home_is_made_fresh_and_removed_with_its_log(self):
+        root = temp_home()
+        self.assertTrue(root.is_dir() and root.name.startswith("admet-temp-"))
+        self.assertEqual(list(root.iterdir()), [])
+        home = AdmetHome(root).ensure()
+        seed_simulated_rig(home)
+        self.assertEqual(home.rig()["optics"]["microns_per_pixel"], 2.5)
+        handlers = list(logging.getLogger("admet").handlers)
+        self.addCleanup(lambda: logging.getLogger("admet").handlers.__setitem__(slice(None), handlers))
+        log_to_file(root)
+        remove_temp_home(root)
+        self.assertFalse(root.exists())
+        self.assertFalse(any(isinstance(h, logging.FileHandler) for h in logging.getLogger("admet").handlers))
 
 
 class BudgetTests(unittest.TestCase):

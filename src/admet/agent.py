@@ -43,6 +43,7 @@ import queue
 import shlex
 import shutil
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -387,6 +388,34 @@ def log_to_file(root: Any) -> Path:
     return path
 
 
+def temp_home() -> Path:
+    """A fresh temporary folder for the agent's home (admet agent --temp), removed by remove_temp_home."""
+    return Path(tempfile.mkdtemp(prefix="admet-temp-"))
+
+
+def remove_temp_home(root: Any) -> None:
+    """ROOT and everything in it gone, the log files written there closed first (Windows deletes no
+    open file); what cannot be removed is left."""
+    root = Path(root).resolve()
+    logger = logging.getLogger("admet")
+    for handler in list(logger.handlers):
+        if isinstance(handler, logging.FileHandler) and Path(handler.baseFilename).resolve().is_relative_to(root):
+            logger.removeHandler(handler)
+            handler.close()
+    shutil.rmtree(root, ignore_errors=True)
+
+
+def seed_simulated_rig(home: Any) -> None:
+    """Rig settings for the simulated camera in a fresh home: the 320×80 region at (0, 0) and the scale
+    its walls give a 125 µm channel, so the camera steps work without a session setup first."""
+    from admet.engines.acquisition.camera.simulated import WALLS
+
+    width_um = 125.0
+    home.update_rig(camera={"camera_width": 320, "camera_height": 80, "camera_offset_x": 0, "camera_offset_y": 0},
+                    optics={"channel_width_um": width_um, "frame": [320, 80], "method": "simulated",
+                            "microns_per_pixel": round(width_um / (WALLS[1] - WALLS[0]), 4), "wall_px": list(WALLS)})
+
+
 class _Progress:
     """An analysis's progress kept in its entry, and said on the console every 10 %, ANALYSIS_SAY_S
     apart at least, with the time it took so far (pauses left out) and a guess of the time left."""
@@ -419,14 +448,20 @@ def _clock(seconds: float) -> str:
 
 
 class Agent:
-    def __init__(self, home: Any, token: str, budget: dict[str, float] | None = None, *, keep_videos: bool = False) -> None:
+    def __init__(self, home: Any, token: str, budget: dict[str, float] | None = None, *, keep_videos: bool = False,
+                 simulated: bool = False) -> None:
         from admet.core.service import Admet
 
         if not token or len(token) < 8:
             raise ValueError("the agent needs a token of 8 characters at least")
-        self.home, self.token, self.keep_videos = home, token, keep_videos
+        self.home, self.token, self.keep_videos, self.simulated = home, token, keep_videos, simulated
         self.encode_wait = ENCODE_WAIT_S
         self.service = Admet(home=home.root)
+        if simulated:
+            from admet.engines.acquisition.camera.camera import Camera
+            from admet.engines.acquisition.camera.simulated import simulated_pylon
+
+            self.service.engine("acquisition").camera = Camera(pylon_module=simulated_pylon())
         self.budget = Budget(budget or DEFAULT_BUDGET)
         self.jobs: dict[str, Job] = {}
         self.jobs_dir = Path(home.root) / "agent" / "jobs"
@@ -620,7 +655,7 @@ class Agent:
         namespace = {"__name__": "__job__", "service": self.service, "out": job.folder, "check": check,
                      "budget": self.budget, "wait_for_user": wait_for_user, "RESULT": None}
         namespace["rig"] = rig_commands.bind(rig_commands.Context(self.service, job.folder, check, self.budget,
-                                                                  wait_for_user))
+                                                                  wait_for_user, self.simulated))
         handler = _LogLines(job)
         logging.getLogger("admet").addHandler(handler)
         state = "failed"                                   # the job ends once its recordings are settled
