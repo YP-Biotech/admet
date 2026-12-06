@@ -9,7 +9,7 @@ admet rig      [--home PATH]
 admet export   --tar FILE [--run RUN_ID ...] [--home PATH]
 admet describe [TARGET]
 admet install-sdk [--version TAG] [--force]
-admet agent    --token TOKEN [--port 8765] [--budget oil=4000,m1=700,m2=700] [--keep-videos]
+admet agent    --token TOKEN [--port 8765] [--budget oil=4000,m1=700,m2=700] [--keep-videos] [--simulated] [--temp]
 ```
 
 ## admet control
@@ -79,7 +79,20 @@ they recorded. Run it instead of `admet control`: it owns the camera and the Flu
 ```bash
 uv run admet agent --token <secret>                       # every request must carry the token
 uv run admet agent --token <secret> --budget oil=4000,m1=700,m2=700
+uv run admet agent --token <secret> --simulated --temp    # no hardware, nothing kept: a test on any computer
 ```
+
+`--simulated` runs every job on a simulated camera and simulated Fluigent instruments, without
+touching any hardware: the built-in commands need no `simulated=True`. The camera gives Mono8 frames
+of an empty straight channel (two dark walls 50 px apart, centred in the 320×80 region at offset
+(0, 0) of a 640×480 sensor) at 3640 frames a second (fewer on a taller region), so live view,
+recordings, frame grids and the full analysis run as on the rig; a wash keeps the simulated M units on
+water, as they have no IPA table. `--temp` gives the agent a fresh temporary home (`admet-temp-…` in
+the system's temporary folder), deleted when the agent stops (Ctrl+C, a kill, a crash as far as
+possible): runs, videos, `agent.db`, the jobs and `agent.log` go with it. It does not go with
+`--home`. With both, the temporary rig settings start with the camera at 320×80, offsets (0, 0),
+and the optics of a 125 µm channel at 2.5 µm/px, so the camera steps work at once. The start
+banner says SIMULATED and names the temporary home.
 
 Each job is a Python script, run one at a time with the rig's ADMET service as `service`,
 a folder of its own as `out`, `check()` to stop when the job is cancelled, and `RESULT` for
@@ -88,11 +101,22 @@ script is kept with the job under `agent/jobs/`. `tools/rig.py` sends one and fo
 
 ```bash
 export ADMET_RIG_URL=http://<rig ip>:8765 ADMET_RIG_TOKEN=<secret>
-uv run python tools/rig.py run tools/newtest.py      # output as it comes, files into rig_jobs/<id>/
+uv run python tools/rig.py session etrack            # a new session folder for the jobs after it
+uv run python tools/rig.py run tools/newtest.py      # output as it comes, files into the session's folder
 uv run python tools/rig.py fetch <job> --wait-analysis   # its files once its videos are measured in full
 uv run python tools/rig.py status                    # what runs, the liquid left, the analysis queue
 uv run python tools/rig.py estop                     # zero every channel, stop the job
 ```
+
+Each job's files go to `rig_jobs/<session>_<YYYYmmdd_HHMMSS>/<name>_<job id>/` on the Mac, for
+example `rig_jobs/etrack_20260612_081345/setup_20260612_081456_3e41d6/`. Every `setup` starts a
+new session folder, named by `--session NAME` (`session` by default), and so does
+`tools/rig.py session NAME`; `rig_jobs/.current_session` holds the path of the current one, and
+every later job (run, stepped, wash, view, run-reference, fetch) goes into it. The first job with
+no session yet starts `session_<time>`. A job's name is `--name`, else the command's (the script's
+name for `run`). `fetch` writes into the job's folder wherever it already is under `rig_jobs`
+(older jobs in `rig_jobs/<id>/` too), else into the current session's. `--out` sets another root
+than `rig_jobs`; folders already there are never moved.
 
 The rig's usual jobs are built in: a job script sees them as `rig`, so a job is one line
 (`RESULT = rig.stepped(steps=[(790, 410, 520), (790, 360, 470)], hold_s=10)`), and `tools/rig.py`
@@ -102,7 +126,7 @@ has a command for each:
 uv run python tools/rig.py stepped --pressures "790,410,520;790,360,470" --hold 10
 uv run python tools/rig.py stepped --flows "300,40,40;300,60,60" --hold 30 --method outline
 uv run python tools/rig.py wash                      # --ipa 300,80,80 --ipa-s 60 --dry 2000,2000,2000 --dry-s 120
-uv run python tools/rig.py setup                     # the session: camera, priming, reference, rest
+uv run python tools/rig.py setup --session etrack    # the session: camera, priming, reference, rest
 uv run python tools/rig.py run-reference --hold 30   # the session's reference pressures, recorded
 uv run python tools/rig.py view --minutes 3 --method caps
 uv run python tools/rig.py sessions --limit 5        # the session setups kept on the rig, newest first
