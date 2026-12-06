@@ -203,6 +203,16 @@ class SessionTests(unittest.TestCase):
         options = dict(camera=False, reference_s=1.0, mean_s=0.5, settle_s=1.0, simulated=True) | given
         return rig_commands.session_setup(Context(self.service, self.out, wait_for_user=self.wait_for_user), **options)
 
+    def test_a_rest_pressure_below_zero_is_held_at_0_mbar_not_refused(self):
+        self.assertEqual(rig_commands._not_below_zero([-0.4, 25.0, -2.0], "rest"), [0.0, 25.0, 0.0])
+        with mock.patch.object(rig_commands, "_reference",
+                               lambda context, *a: ({"pressures": [550.0, 270.0, 297.0], "flows": [300.0, 40.0, 40.0],
+                                                     "settled": True}, [-0.3, 24.0, -1.2])):
+            result = self.setup_session(correct=lambda measured, reference: None)
+        self.assertEqual(result["rest"]["measured"], [0.0, 24.0, 0.0])
+        self.assertEqual(result["rest"]["final"], [0.0, 24.0, 0.0])
+        self.assertEqual(SessionStore.of(self.service).latest()["rest_final"], [0.0, 24.0, 0.0])
+
     def test_primes_in_sequence_then_reference_and_zero_flow_rest_corrected_by_hand(self):
         with mock.patch.object(self.service, "run", wraps=self.service.run) as run:
             result = self.setup_session(correct=lambda measured, reference: [30.0, 20.0, 35.0])

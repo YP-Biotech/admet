@@ -635,6 +635,7 @@ def session_setup(context: Context, *, position_min: float = 10.0, roi_min: floa
         record["prime_2"] = _prime(context, prime_flows, "flow", prime_timeout_s)
         phase(6, f"reference {_row(reference_flows).strip()} uL/min by flow for {reference_s:g} s, then zero flow")
         record["reference"], measured = _reference(context, reference_flows, reference_s, mean_s, settle_s)
+        measured = _not_below_zero(measured, "measured rest")
         known = measured
         phase(7, "camera check: the region again after the tubing went on")
         if camera and camera_check:
@@ -842,8 +843,18 @@ def _correct_rest(context: Context, measured: list[float], reference_pressures: 
     final = [float(v) for v in answer] if answer else list(measured)
     if len(final) != CHANNELS:
         raise ValueError("the rest pressures are three values: oil, M1, M2")
+    final = _not_below_zero(final, "rest")
     print(f"rest pressures {'set by hand' if final != list(measured) else 'as measured'}: {_row(final).strip()} mbar")
     return final
+
+
+def _not_below_zero(pressures: list[float], what: str) -> list[float]:
+    """PRESSURES with none under 0 mbar, the lowest a channel can be set to: a reading at zero flow
+    can come out a little below 0 (sensor noise, an outlet below the chip), and setting it would fail."""
+    held = [max(0.0, float(p)) for p in pressures]
+    if held != [float(p) for p in pressures]:
+        print(f"{what} below 0 mbar ({_row(pressures).strip()}): held at {_row(held).strip()} mbar")
+    return held
 
 
 class _NoWindow(Exception):
