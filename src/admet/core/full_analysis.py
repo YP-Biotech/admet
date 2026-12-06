@@ -63,12 +63,13 @@ STRIP = 200                      # consecutive droplets shown as the sequence st
 
 
 def analyse_video(video: Path, fps: float, optics: dict[str, Any], wait: Callable[[], None],
-                  progress: Callable[[float], None], *, keep: Path | None = None,
+                  progress: Callable[..., None], *, keep: Path | None = None,
                   chunk_frames: int | None = None) -> dict[str, Any]:
     """VIDEO measured by the droplet pipeline at FPS (0: the video's own). The scale is the optics'
     µm per px, unless the walls show on the pipeline's background and the optics know the channel's
     width. WAIT is called before each frame is read (it blocks while the analysis must pause, and
-    raises to stop it); PROGRESS gets the percent done. The tracks, the frames, the fps and the
+    raises to stop it); PROGRESS gets the percent done, the chunk under way and how many chunks there
+    are. The tracks, the frames, the fps and the
     scale used, and how.
 
     The video is measured in chunks of CHUNK_S s (CHUNK_FRAMES frames when given) against one
@@ -112,7 +113,7 @@ def analyse_video(video: Path, fps: float, optics: dict[str, Any], wait: Callabl
         mark = {**_video_mark(video), "frames": total, "chunk_frames": size, "overlap": overlap,
                 "chunks": len(chunks)}
         done = _kept_chunks(keep, mark) if keep is not None else []
-        progress(100.0 * len(done) / len(chunks) if chunks else 0.0)
+        progress(100.0 * len(done) / len(chunks) if chunks else 0.0, min(len(done) + 1, len(chunks)), len(chunks))
 
         for index in range(len(done), len(chunks)):
             start, end = chunks[index]
@@ -121,7 +122,7 @@ def analyse_video(video: Path, fps: float, optics: dict[str, Any], wait: Callabl
             pipeline.background = whole.background
             pipeline.set_video(str(video))
             pipeline.set_progress_callback(lambda percent, _message, index=index: progress(
-                100.0 * (index + max(percent - 10, 0) / 90) / len(chunks)))
+                100.0 * (index + max(percent - 10, 0) / 90) / len(chunks), index + 1, len(chunks)))
             reader = pipeline.video_reader
             read = reader.read_frame
 

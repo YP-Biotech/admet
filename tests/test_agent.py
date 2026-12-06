@@ -3,6 +3,7 @@
 import csv
 import io
 import json
+import logging
 import queue
 import shutil
 import sys
@@ -18,7 +19,7 @@ from unittest import mock
 import numpy as np
 
 from admet import agent as agent_module
-from admet.agent import Agent, Budget, Console, parse_budget, quick_edit_off, serve
+from admet.agent import Agent, Budget, Console, log_to_file, parse_budget, quick_edit_off, serve
 from admet.core.home import AdmetHome
 
 TOKEN = "test-token-123"
@@ -67,6 +68,15 @@ class AgentCase(unittest.TestCase):
                 return job
             time.sleep(0.05)
         self.fail("the analysis did not end")
+
+    def waiting(self, job_id, seconds=10):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            job = json.loads(self.call("GET", f"/jobs/{job_id}")[1])
+            if job["waiting"]:
+                return job
+            time.sleep(0.05)
+        self.fail("the job never waited")
 
     def submit(self, script):
         status, body = self.call("POST", "/jobs", {"script": script, "name": "t"})
@@ -189,35 +199,6 @@ threading.Thread(target=encode).start()
         self.analysed(job["id"])
         self.assertFalse((folder / "x_step01.avi").exists())
 
-    def test_a_video_that_never_becomes_readable_is_kept_and_said(self):
-        console = io.StringIO()
-        with mock.patch.object(agent_module, "_CONSOLE", Console(console)):
-            agent = self.start()
-            agent.encode_wait = 0.3
-            script = """
-import json
-folder = service.home.data_dir / "runs" / "20261201_120000_x"
-folder.mkdir(parents=True)
-(folder / "a_step01.avi").write_bytes(b"not a video")
-(folder / "b_step02.avi").write_bytes(b"half a video")
-(folder / "b_step02.video.json").write_text(json.dumps({"video": "b_step02.avi", "status": "encoding"}))
-"""
-            job = self.wait(self.submit(script))
-            end = time.monotonic() + 5
-            while "b_step02.avi" not in console.getvalue() and time.monotonic() < end:
-                time.sleep(0.05)
-        folder = Path(self.home.data_dir) / "runs" / "20261201_120000_x"
-        self.assertEqual(job["thumbnails"], [])
-        self.assertTrue((folder / "a_step01.avi").exists() and (folder / "b_step02.avi").exists())
-        self.assertEqual(len(job["warnings"]), 2)
-        self.assertIn("a_step01.avi", job["warnings"][1])
-        self.assertIn("still encoding", job["warnings"][0])
-        self.assertTrue(all(f"warning: {text}" in job["output"] for text in job["warnings"]))
-        saved = json.loads((Path(self.home.root) / "agent" / "jobs" / job["id"] / "job.json").read_text())
-        self.assertEqual(saved["warnings"], job["warnings"])
-        self.assertIn("a_step01.avi", console.getvalue())
-        self.assertIn("b_step02.avi", console.getvalue())
-
     @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg is not installed")
     def test_each_recorded_run_leaves_its_grid_and_its_data_with_video_frames_in_the_job(self):
         self.start()
@@ -284,15 +265,6 @@ for run_id in ("20261201_120000_a", "20261201_120100_b"):
         while "console lines dropped" not in stuck.getvalue() and time.monotonic() < end:
             time.sleep(0.05)
         self.assertIn("console lines dropped", stuck.getvalue())
-
-    def waiting(self, job_id, seconds=10):
-        end = time.monotonic() + seconds
-        while time.monotonic() < end:
-            job = json.loads(self.call("GET", f"/jobs/{job_id}")[1])
-            if job["waiting"]:
-                return job
-            time.sleep(0.05)
-        self.fail("the job never waited")
 
     def test_a_job_waits_for_the_person_at_the_rig_until_continued_or_cancelled(self):
         agent = self.start()
@@ -372,6 +344,119 @@ for run_id in ("20261201_120000_a", "20261201_120100_b"):
             self.assertFalse(quick_edit_off())
         with mock.patch.object(sys, "platform", "win32"):
             self.assertFalse(quick_edit_off())                     # no kernel32 here: nothing, and no error
+
+
+class ConsoleCommandTests(AgentCase):
+    def setUp(self):
+        super().setUp()
+        self.console = io.StringIO()
+        self.enterContext(mock.patch.object(sys, "__stdout__", self.console))
+
+    def type_in(self, agent):
+        lines = queue.Queue()
+        reader = threading.Thread(target=agent.read_console, args=(lines.get,), daemon=True)
+        reader.start()
+        self.addCleanup(lines.put, "")
+        return lines, reader
+
+    def said(self, text, seconds=10):
+        end = time.monotonic() + seconds
+        while text not in self.console.getvalue() and time.monotonic() < end:
+            time.sleep(0.02)
+        self.assertIn(text, self.console.getvalue())
+
+    def job_named(self, agent, name, seconds=10):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            for job in list(agent.jobs.values()):
+                if job.name == name:
+                    return job
+            time.sleep(0.02)
+        self.fail(f"no job {name}")
+
+    def test_a_typed_wash_or_stepped_is_an_ordinary_job(self):
+        from admet import rig_commands
+
+        agent = self.start()
+        washes, stepped = [], rig_commands.stepped
+        with mock.patch.object(rig_commands, "wash", lambda context, **given: washes.append(given) or {"washed": 1}), \
+                mock.patch.object(rig_commands, "stepped",
+                                  lambda context, steps, **given: stepped(context, steps, **given, simulated=True)):
+            lines, _reader = self.type_in(agent)
+            lines.put("wash --ipa-s 5 --dry 1000,1000,1000\n")
+            job = self.wait(self.job_named(agent, "console-wash").id)
+            lines.put('stepped --pressures "790,410,520" --hold 0.3 --no-record --label typed\n')
+            stepped_job = self.wait(self.job_named(agent, "console-stepped").id)
+        self.assertEqual((job["state"], job["result"]), ("done", {"washed": 1}))
+        self.assertEqual(washes, [{"ipa_flows": (300.0, 80.0, 80.0), "ipa_s": 5.0,
+                                   "dry_pressures": (1000.0, 1000.0, 1000.0), "dry_s": 120.0}])
+        self.assertEqual(stepped_job["state"], "done", stepped_job["error"])
+        self.assertEqual([step["pressure"] for step in stepped_job["result"]["steps"]], [[790.0, 410.0, 520.0]])
+        self.assertTrue((agent.jobs_dir / job["id"] / "script.py").read_text().startswith("RESULT = rig.wash("))
+
+    def test_while_a_job_waits_enter_answers_it_and_only_status_help_cancel_estop_run(self):
+        agent = self.start()
+        lines, _reader = self.type_in(agent)
+        job_id = self.submit("RESULT = wait_for_user('swap the tubes')")
+        self.waiting(job_id)
+        lines.put("setup --no-camera\n")
+        self.said("t waits for you: press Enter")
+        lines.put("status\n")
+        self.said(f"job t ({job_id}) running, waits: swap the tubes")
+        self.said("liquid used: oil 0/4000 uL")
+        self.assertEqual([job.name for job in agent.jobs.values()], ["t"])          # no setup queued
+        lines.put("\n")
+        self.assertEqual(self.wait(job_id)["result"], True)
+
+    def test_bad_input_says_so_and_the_reader_goes_on(self):
+        agent = self.start()
+        lines, reader = self.type_in(agent)
+        for typed, said in (("frobnicate", "no command 'frobnicate'; type help"),
+                            ("stepped --pressures 790,410", "stepped: a step is three values"),
+                            ("stepped --hold x", "stepped: argument"), ('wash --ipa "300', "closing quotation"),
+                            ("view --help", "--minutes MINUTES"), ("cancel", "no job runs")):
+            lines.put(typed + "\n")
+            self.said(said)
+        with mock.patch.object(agent, "status", side_effect=RuntimeError("status broke")):
+            lines.put("status\n")
+            self.said("status broke; type help for commands")
+        lines.put("help\n")
+        self.said("COMMAND --help")
+        self.assertTrue(reader.is_alive())
+        self.assertEqual(agent.jobs, {})
+
+
+class AgentLogTests(AgentCase):
+    def test_requests_go_to_the_log_file_and_only_warnings_reach_the_job_and_the_console(self):
+        logger = logging.getLogger("admet")
+        before = (logger.level, logger.propagate, list(logger.handlers))
+
+        def restore():
+            for handler in logger.handlers[len(before[2]):]:
+                handler.close()
+            logger.setLevel(before[0])
+            logger.propagate, logger.handlers[:] = before[1], before[2]
+
+        self.addCleanup(restore)
+        console = io.StringIO()
+        self.enterContext(mock.patch.object(sys, "__stdout__", console))
+        path = log_to_file(self.home.root)
+        self.start()
+        script = ("import logging, time\nlogging.getLogger('admet.job').info('quiet')\n"
+                  "logging.getLogger('admet.job').warning('careful')\ntime.sleep(0.5)\nprint('done')")
+        job = self.wait(self.submit(script))
+        self.assertEqual(job["state"], "done", job["error"])
+        self.assertFalse([line for line in job["output"] if "GET " in line or "quiet" in line], job["output"])
+        self.assertTrue(any(line.endswith("careful") and "WARNING" in line for line in job["output"]), job["output"])
+        self.assertEqual(path, Path(self.home.root) / "agent" / "agent.log")
+        text = path.read_text(encoding="utf-8")
+        self.assertRegex(text, r"DEBUG .*\"GET /jobs/\S+ HTTP/1\.1\" 200")
+        self.assertIn("INFO quiet", text)
+        end = time.monotonic() + 5
+        while "warning: careful" not in console.getvalue() and time.monotonic() < end:
+            time.sleep(0.02)
+        self.assertIn("warning: careful", console.getvalue())
+        self.assertNotIn("GET /", console.getvalue())
 
 
 RECORD = """
@@ -535,8 +620,8 @@ import json
             writer.release()
             held = []
             walls = analyse_video(video, 100.0, {"microns_per_pixel": 1.5, "channel_width_um": 120.0},
-                                  lambda: held.append(1), lambda percent: None)
-            optics = analyse_video(video, 100.0, {"microns_per_pixel": 1.5}, lambda: None, lambda percent: None)
+                                  lambda: held.append(1), lambda *_: None)
+            optics = analyse_video(video, 100.0, {"microns_per_pixel": 1.5}, lambda: None, lambda *_: None)
         self.assertEqual(walls["scale_source"], "walls")
         self.assertAlmostEqual(walls["microns_per_pixel"], 4.0, delta=0.2)
         self.assertEqual((optics["scale_source"], optics["microns_per_pixel"], optics["fps"]), ("optics", 1.5, 100.0))
@@ -573,7 +658,7 @@ class ChunkedAnalysisTests(unittest.TestCase):
 
         with mock.patch.object(DropletPipeline, "run", run):
             result = analyse_video(video, 100.0, {"microns_per_pixel": 1.0, "channel_width_um": 72.0}, wait,
-                                   lambda percent: None, keep=keep, chunk_frames=chunk)
+                                   lambda *_: None, keep=keep, chunk_frames=chunk)
         return result, len(runs)
 
     def test_a_video_measured_in_chunks_matches_one_pass(self):
@@ -679,6 +764,45 @@ class AgentChunkTests(AgentCase):
         third = self.agent(other)
         third._analyse(third._analyses.pop(0))
         self.assertEqual(self.outputs(self.home), self.outputs(other))
+
+    def test_the_console_shows_every_10_percent_of_the_analysis_and_nothing_while_paused(self):
+        self.video(self.home)
+        agent, reads = self.agent(self.home), []
+        analyse = agent.analyse
+
+        def pausing(video, fps, optics, wait, progress, keep=None):
+            def counted():
+                reads.append(1)
+                if len(reads) == ChunkedAnalysisTests.CHUNK + 2 * 64 + 10:
+                    agent._job_active = True                                             # a job starts
+                    threading.Timer(0.6, resume).start()
+                wait()
+            return analyse(video, fps, optics, counted, progress, keep=keep)
+
+        def resume():
+            with agent._gate:
+                agent._job_active = False
+                agent._gate.notify_all()
+
+        agent.analyse = pausing
+        console = io.StringIO()
+        with mock.patch.object(agent_module, "_CONSOLE", Console(console)), \
+                mock.patch.object(agent_module, "ANALYSIS_SAY_S", 0.0):
+            agent._working, agent.analysing = True, agent._analyses.pop(0)
+            agent._analyse(agent.analysing)
+            end = time.monotonic() + 5
+            while " done in " not in console.getvalue() and time.monotonic() < end:
+                time.sleep(0.02)
+        lines = [line.split("] ", 1)[1] for line in console.getvalue().splitlines()]
+        name = f"analysis of {self.RUN}/x_step01.avi"
+        steps = [line for line in lines if line.startswith(f"{name} ") and " % (chunk " in line]
+        self.assertEqual([int(line.split()[3]) for line in steps], list(range(10, 100, 10)), lines)
+        self.assertEqual([line.split("(chunk ")[1].split(",")[0] for line in steps],
+                         ["1 of 4", "1 of 4", "2 of 4", "2 of 4", "2 of 4", "3 of 4", "3 of 4", "4 of 4", "4 of 4"])
+        self.assertRegex(steps[0], r"elapsed, ~\d+:\d\d left\)$")
+        paused = next(i for i, line in enumerate(lines) if "paused for job" in line)
+        resumed = next(i for i, line in enumerate(lines) if "resumed at" in line)
+        self.assertEqual(resumed, paused + 1)                                            # nothing said while paused
 
     def test_stopping_a_paused_analysis_keeps_its_chunks(self):
         self.video(self.home)

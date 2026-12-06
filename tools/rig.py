@@ -29,6 +29,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from admet.rig_commands import JOB_COMMANDS, add_job_commands, command_script
+
 
 def call(method: str, path: str, body: dict | None = None, *, raw: bool = False):
     url = os.environ.get("ADMET_RIG_URL", "http://127.0.0.1:8765").rstrip("/") + path
@@ -41,49 +43,6 @@ def call(method: str, path: str, body: dict | None = None, *, raw: bool = False)
     except urllib.error.HTTPError as exc:
         sys.exit(f"{exc.code}: {exc.read().decode(errors='replace')}")
     return payload if raw else json.loads(payload)
-
-
-def triples(text: str) -> list[tuple[float, float, float]]:
-    """Steps of three values from text like o,m1,m2;o,m1,m2."""
-    steps = []
-    for part in filter(None, (p.strip() for p in text.split(";"))):
-        values = tuple(float(v) for v in part.split(","))
-        if len(values) != 3:
-            raise ValueError(f"a step is three values, oil,m1,m2, not {part!r}")
-        steps.append(values)
-    if not steps:
-        raise ValueError("no steps given")
-    return steps
-
-
-def command_script(args: argparse.Namespace) -> str:
-    """The one-line job a built-in command is."""
-    if args.command == "stepped":
-        mode, steps = ("flow", triples(args.flows)) if args.flows else ("pressure", triples(args.pressures))
-        given = f"steps={steps!r}, mode={mode!r}, hold_s={args.hold!r}, qc_method={args.method!r}, label={args.label!r}"
-        if args.no_record:
-            given += ", record=False"
-        return f"RESULT = rig.stepped({given})\n"
-    if args.command == "wash":
-        return (f"RESULT = rig.wash(ipa_flows={triples(args.ipa)[0]!r}, ipa_s={args.ipa_s!r}, "
-                f"dry_pressures={triples(args.dry)[0]!r}, dry_s={args.dry_s!r})\n")
-    if args.command == "view":
-        return f"RESULT = rig.view(minutes={args.minutes!r}, qc_method={args.method!r})\n"
-    if args.command == "setup":
-        given = (f"prime_flows={triples(args.prime)[0]!r}, reference_flows={triples(args.reference)[0]!r}, "
-                 f"reference_s={args.reference_s!r}, position_min={args.position_min!r}, roi_min={args.roi_min!r}, "
-                 f"prime_timeout_s={args.prime_timeout_min * 60!r}")
-        if args.no_camera:
-            given += ", camera=False"
-        elif args.no_camera_check:
-            given += ", camera_check=False"
-        return f"RESULT = rig.session_setup({given})\n"
-    if args.command == "run-reference":
-        given = f"hold_s={args.hold!r}, qc_method={args.method!r}, label={args.label!r}"
-        if args.no_record:
-            given += ", record=False"
-        return f"RESULT = rig.reference({given})\n"
-    raise ValueError(f"{args.command} is no built-in command")
 
 
 def run(script: str, name: str, out: Path) -> int:
@@ -156,37 +115,8 @@ def parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     r = sub.add_parser("run")
     r.add_argument("script", type=Path)
-    s = sub.add_parser("stepped", help="steps of three pressures or flows, one recording, back to rest")
-    given = s.add_mutually_exclusive_group(required=True)
-    given.add_argument("--pressures", help='mbar per step, oil,m1,m2: "790,410,520;790,360,470"')
-    given.add_argument("--flows", help='uL/min per step, oil,m1,m2: "300,40,40;300,60,60"')
-    s.add_argument("--hold", type=float, default=10.0, help="s each step is held (default 10)")
-    s.add_argument("--method", default="caps", choices=("caps", "outline"), help="live QC method (default caps)")
-    s.add_argument("--label", default="stepped", help="the recording's label")
-    s.add_argument("--no-record", action="store_true", help="no camera, no recording")
-    a = sub.add_parser("run-reference", help="the session's reference pressures held and recorded, back to rest")
-    a.add_argument("--hold", type=float, default=30.0, help="s the reference is held (default 30)")
-    a.add_argument("--method", default="caps", choices=("caps", "outline"), help="live QC method (default caps)")
-    a.add_argument("--label", default="reference", help="the recording's label")
-    a.add_argument("--no-record", action="store_true", help="no camera, no recording")
-    w = sub.add_parser("wash", help="IPA, wait for empty tubes, air to dry, then every channel at 0")
-    w.add_argument("--ipa", default="300,80,80", help="IPA flows, uL/min, oil,m1,m2 (default 300,80,80)")
-    w.add_argument("--ipa-s", type=float, default=60.0, help="s of IPA (default 60)")
-    w.add_argument("--dry", default="2000,2000,2000", help="drying pressures, mbar (default 2000,2000,2000)")
-    w.add_argument("--dry-s", type=float, default=120.0, help="s of drying (default 120)")
-    u = sub.add_parser("setup", help="the session: camera, priming, reference and rest pressures")
-    u.add_argument("--prime", default="100,50,50", help="priming flows, uL/min, oil,m1,m2 (default 100,50,50)")
-    u.add_argument("--reference", default="300,40,40", help="reference flows, uL/min (default 300,40,40)")
-    u.add_argument("--reference-s", type=float, default=15.0, help="s the reference flows are held (default 15)")
-    u.add_argument("--position-min", type=float, default=10.0, help="min the full-sensor window stays (default 10)")
-    u.add_argument("--roi-min", type=float, default=10.0, help="min the region window stays (default 10)")
-    u.add_argument("--prime-timeout-min", type=float, default=10.0, help="min each priming wait lasts (default 10)")
-    u.add_argument("--no-camera", action="store_true", help="skip the camera position and its check")
-    u.add_argument("--no-camera-check", action="store_true", help="skip the camera check after the reference")
-    v = sub.add_parser("view", help="the chip at rest and a live window on the rig's screen")
-    v.add_argument("--minutes", type=float, default=3.0)
-    v.add_argument("--method", default="caps", choices=("caps", "outline"))
-    for command in (r, s, a, w, u, v):
+    commands = add_job_commands(sub)
+    for command in (r, *commands):
         command.add_argument("--name", default="")
         command.add_argument("--out", type=Path, default=Path("rig_jobs"))
     f = sub.add_parser("fetch", help="download a job's files (report2.png, tracks.csv, analysis.json, ...)")
@@ -212,9 +142,9 @@ def main() -> int:
     args = parser().parse_args()
     if args.command == "run":
         return run(args.script.read_text(encoding="utf-8"), args.name or args.script.stem, args.out)
-    if args.command in ("stepped", "run-reference", "wash", "setup", "view"):
+    if args.command in JOB_COMMANDS:
         try:
-            script = command_script(args)
+            script = command_script(args.command, args)
         except ValueError as exc:
             sys.exit(str(exc))
         return run(script, args.name or args.command, args.out)
