@@ -43,6 +43,25 @@ class SurfaceTests(unittest.TestCase):
                 main(["control", "--help"])
         self.assertEqual(caught.exception.code, 0)
 
+    def test_agent_temp_makes_its_own_home_and_removes_it_however_the_agent_ends(self):
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
+            main(["agent", "--temp", "--home", "somewhere"])
+        self.assertEqual(caught.exception.code, 2)
+        seen = []
+
+        def serve(args, home):
+            seen.append((home.root, home.rig()))
+            raise KeyboardInterrupt
+
+        with patch("admet.app._serve_agent", serve), redirect_stdout(io.StringIO()) as out, \
+                self.assertRaises(KeyboardInterrupt):
+            main(["agent", "--temp", "--simulated"])
+        root, rig = seen[0]
+        self.assertTrue(root.name.startswith("admet-temp-"))
+        self.assertFalse(root.exists())
+        self.assertEqual((rig["camera"]["camera_height"], rig["optics"]["wall_px"]), (80, [15.0, 65.0]))
+        self.assertIn("deleted", out.getvalue())
+
     def test_control_rejects_server_options(self):
         for option in (["--runtime", "runtime"], ["--create-project"]):
             with self.subTest(option=option), redirect_stderr(io.StringIO()):

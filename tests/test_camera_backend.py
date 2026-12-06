@@ -733,3 +733,35 @@ class BlockWriterTests(unittest.TestCase):
         self.assertEqual(block_frames((60, 320), 0.0), (16 << 20) // (60 * 320))
         limit = default_memory_limit()
         self.assertTrue(0 < limit <= 8 << 30)
+
+
+class SimulatedCameraTests(unittest.TestCase):
+    def test_the_simulated_camera_shows_an_empty_channel_its_walls_moved_by_the_offsets(self):
+        from admet.engines.acquisition.camera.simulated import simulated_pylon
+        from admet.engines.opencv.scale import wall_rows
+
+        camera = Camera(pylon_module=simulated_pylon())
+        self.assertEqual(camera.preflight().camera_count, 1)
+        self.assertTrue(camera.open(0))
+        self.assertTrue(camera.apply_settings({"Width": 320, "Height": 80, "OffsetX": 0, "OffsetY": 0,
+                                               "ExposureTime": 59.0, "Gain": 1.0}))
+        self.assertAlmostEqual(camera.get_resulting_framerate(), 3640.0)
+        camera.start_grabbing()
+        frame, ticks, number = camera.grab(100)
+        later = camera.grab(100)
+        self.assertEqual((frame.shape, frame.dtype), ((80, 320), np.uint8))
+        self.assertEqual(later[2], number + 1)
+        self.assertAlmostEqual((later[1] - ticks) / 1e9, 1 / 3640, places=6)
+        top, bottom = wall_rows(frame)
+        self.assertAlmostEqual(bottom - top, 50, delta=1)
+        self.assertAlmostEqual((top + bottom) / 2, 40, delta=2)
+        self.assertGreater(float(np.median(frame[30:50])), float(np.median(frame[round(top)])) + 50)
+
+        camera.apply_settings({"OffsetY": 6})
+        moved = wall_rows(camera.grab(100)[0])
+        self.assertAlmostEqual(moved[0], top - 6, delta=0.5)
+        camera.apply_settings({"Width": 640, "Height": 480, "OffsetY": 0})
+        sensor = camera.grab(100)[0]
+        self.assertEqual(sensor.shape, (480, 640))
+        np.testing.assert_allclose(wall_rows(sensor[:80, :320]), (top, bottom), atol=0.5)
+        camera.close()

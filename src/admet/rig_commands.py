@@ -41,6 +41,7 @@ class Context:
     check: Callable[[], None] = lambda: None
     budget: Any = None
     wait_for_user: Callable[..., bool] = _ask
+    simulated: bool = False                   # simulated fluidics for every command (admet agent --simulated)
 
 
 def bind(context: Context) -> SimpleNamespace:
@@ -225,6 +226,11 @@ def _hold(context: Context, seconds: float) -> None:
     context.check()
 
 
+def _simulated(context: Context, simulated: bool | None) -> bool:
+    """SIMULATED as given, else the context's."""
+    return context.simulated if simulated is None else bool(simulated)
+
+
 def _quietly(service: Any, action: str) -> None:
     with contextlib.suppress(Exception):
         service.run("acquisition", action, {})
@@ -255,7 +261,7 @@ def _close_camera(service: Any) -> None:
 def stepped(context: Context, steps: list, *, mode: str = "pressure", hold_s: float = 10.0, record: bool = True,
             qc_method: str = "caps", qc_burst_frames: int = 16, qc_window_s: float = 5.0,
             camera_size: tuple[int, int] | None = (320, 80), rest_pressures: tuple[float, ...] | None = None,
-            label: str = "stepped", simulated: bool = False) -> dict[str, Any]:
+            label: str = "stepped", simulated: bool | None = None) -> dict[str, Any]:
     """Each step's three values (pressures in mbar, or flows in µL/min) held for HOLD_S, in one
     recording with live QC from a second before the first step to a few seconds after rest; the
     chip back at rest whatever happens. A step "A" is the session's reference pressures, and the
@@ -279,7 +285,7 @@ def stepped(context: Context, steps: list, *, mode: str = "pressure", hold_s: fl
         if record:
             _open_camera(service, qc_method, camera_size, camera_qc_burst_frames=int(qc_burst_frames),
                          camera_qc_window_s=float(qc_window_s))
-        service.do("connect_fluidics", {"simulated": simulated})
+        service.do("connect_fluidics", {"simulated": _simulated(context, simulated)})
         fluidics = True
         service.do("apply_corrections", rig_corrections(service))
         _hold(context, 1.0)
@@ -361,17 +367,23 @@ def write_steps(out: Path, timed: list[dict[str, Any]], origin: datetime | None,
 
 def wash(context: Context, *, ipa_flows: tuple[float, ...] = (300, 80, 80), ipa_s: float = 60,
          dry_pressures: tuple[float, ...] = (2000, 2000, 2000), dry_s: float = 120,
-         simulated: bool = False) -> dict[str, Any]:
+         simulated: bool | None = None) -> dict[str, Any]:
     """IPA through every channel, a pause for the person at the rig to put each channel on an empty
     tube, air to dry them, then every channel at 0 and the fluidics released. The liquid budget
     counts none of it."""
+    from admet.engines.acquisition.fluidics.config import FLUIDIC_CHANNEL_UNITS
+
     service = context.service
     phases: list[dict[str, Any]] = []
     paused = context.budget.paused() if context.budget is not None else contextlib.nullcontext()
+    simulated = _simulated(context, simulated)
+    ipa = rig_corrections(service, table="IPA")
+    if simulated:                         # the simulated M units have no IPA table: they stay on water
+        ipa |= {f"{prefix}_calibration": "H2O" for prefix, unit in FLUIDIC_CHANNEL_UNITS.items() if unit == "M"}
     with paused:
         service.do("connect_fluidics", {"simulated": simulated})
         try:
-            service.do("apply_corrections", rig_corrections(service, table="IPA"))
+            service.do("apply_corrections", ipa)
             print(f"wash: IPA at {list(ipa_flows)} uL/min for {ipa_s:g} s (the budget is paused)")
             set_flows(service, tuple(ipa_flows))
             _hold(context, ipa_s)
@@ -397,7 +409,7 @@ def wash(context: Context, *, ipa_flows: tuple[float, ...] = (300, 80, 80), ipa_
 
 def view(context: Context, *, minutes: float = 3, qc_method: str = "caps",
          camera_size: tuple[int, int] | None = (320, 80), rest_pressures: tuple[float, ...] | None = None,
-         simulated: bool = False) -> dict[str, Any]:
+         simulated: bool | None = None) -> dict[str, Any]:
     """The chip at rest and a live window on the rig's screen for MINUTES: the frame, the walls,
     what the QC method finds, droplets per frame and a rough rate. Esc or closing the window ends
     it. The last frame and a burst of 64 consecutive frames are kept."""
@@ -429,7 +441,7 @@ def view(context: Context, *, minutes: float = 3, qc_method: str = "caps",
         with lock:
             return list(burst)
 
-    service.do("connect_fluidics", {"simulated": simulated})
+    service.do("connect_fluidics", {"simulated": _simulated(context, simulated)})
     try:
         service.do("apply_corrections", rig_corrections(service))
         rest(service, rest_pressures)
@@ -595,7 +607,7 @@ def session_setup(context: Context, *, position_min: float = 10.0, roi_min: floa
                   reference_s: float = 15.0, mean_s: float = 5.0, settle_s: float = 20.0,
                   correct_timeout_s: float = 300.0, channel_width_um: float | None = None, camera: bool = True,
                   camera_check: bool = True, correct: Callable[[list[float], list[float]], Any] | None = None,
-                  simulated: bool = False) -> dict[str, Any]:
+                  simulated: bool | None = None) -> dict[str, Any]:
     """The session setup at the rig, phase by phase, each step started by the person there:
     the camera placed (full sensor, then the 320×80 region with its walls), each channel primed
     before and after the tubing goes on the chip, the reference flows held to read their pressures,
@@ -618,7 +630,7 @@ def session_setup(context: Context, *, position_min: float = 10.0, roi_min: floa
 
     try:
         phase(1, "fluidics on the rig's calibration, camera")
-        service.do("connect_fluidics", {"simulated": simulated})
+        service.do("connect_fluidics", {"simulated": _simulated(context, simulated)})
         fluidics = True
         service.do("apply_corrections", rig_corrections(service))
         phase(2, "camera position")
