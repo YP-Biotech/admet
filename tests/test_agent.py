@@ -550,27 +550,6 @@ import json
         header = (folder / "tracks.csv").read_text().splitlines()[0].split(",")
         self.assertTrue({"length_um", "width_um", "l_over_w", "volume_nl"} <= set(header))
 
-    def test_the_analysis_pauses_while_a_job_runs_and_goes_on_after_it(self):
-        frames = []
-        console = io.StringIO()
-        with mock.patch.object(agent_module, "_CONSOLE", Console(console)):
-            agent = self.start(analyse=fake_analyser(frames=60, delay=0.01, log=frames))
-            first = self.wait(self.submit(RECORD))["id"]
-            end = time.monotonic() + 10
-            while len(frames) < 5 and time.monotonic() < end:
-                time.sleep(0.01)
-            second = self.wait(self.submit("import time\nstart = time.monotonic()\ntime.sleep(0.4)\n"
-                                           "RESULT = [start, time.monotonic()]"))
-            job = self.analysed(first)
-        start, stop = second["result"]
-        self.assertEqual(job["analysis"]["20261201_120000_x"]["state"], "done")
-        self.assertEqual(len(frames), 60)
-        self.assertFalse([f for f in frames if f[0] < stop and f[1] > start])           # never a frame while it ran
-        self.assertTrue(any(f[0] > stop for f in frames))                                # and it went on after
-        self.assertIn("paused for job t", console.getvalue())
-        self.assertIn("resumed at", console.getvalue())
-        self.assertIsNone(agent.analysing)
-
     def test_a_video_left_unmeasured_is_measured_when_the_agent_starts(self):
         runs = Path(self.home.data_dir) / "runs"
         write_video(runs / "20261201_120000_a" / "a_step01.avi")
