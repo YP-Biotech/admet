@@ -125,6 +125,7 @@ has a command for each:
 ```bash
 uv run python tools/rig.py stepped --pressures "790,410,520;790,360,470" --hold 10
 uv run python tools/rig.py stepped --flows "300,40,40;300,60,60" --hold 30 --method outline
+uv run python tools/rig.py stepped --pressures "790,410,520" --no-guards   # no drift check, no camera guard
 uv run python tools/rig.py wash                      # --ipa 300,80,80 --ipa-s 60 --dry 2000,2000,2000 --dry-s 120
 uv run python tools/rig.py setup --session etrack    # the session: camera, priming, reference, rest
 uv run python tools/rig.py run-reference --hold 30   # the session's reference pressures, recorded
@@ -153,6 +154,32 @@ uv run python tools/rig.py continue <job> "31,21,36" # ... with what they would 
   frames (`view_burst.npy`) come back with the job.
 - **run-reference** (`rig.reference(hold_s=30)` in a job) is a stepped run of one step, the
   latest session's reference pressures, held for `--hold` s and recorded, then back to its rest.
+
+**Run guards.** `stepped` and `run-reference` run two guards by default; `--no-guards`
+(`guards=False` in a job, the same in the agent's console) turns both off.
+
+- **Drift check** (runs by pressure with a session; flow runs skip it). Before the steps, and
+  recorded: 15 s at the session's reference pressures A (a warm-up), then 15 s at the session's
+  reference flows (300/40/40 µL/min unless setup kept others) by flow. The mean pressures of its
+  last 5 s are "A now". Each channel's ratio is r = (A now − rest) / (A session − rest), and every
+  step's pressure p is run as rest + r·(p − rest), so A becomes A now. A now, the ratios and the
+  corrected steps are printed and go to the result and to `steps.json` (`drift`). When any ratio is
+  more than 10 % from 1 the chip goes to rest and the job waits at the rig: Enter goes on with the
+  corrected steps, `cancel` ends it; no answer in 10 min ends the job at rest (`cancelled`).
+- **Camera guard** (recorded runs). Several times a second the two channel walls are found on the
+  live frames (the background of the last 5 frames, 0.1 s apart) and compared with the session's
+  saved walls (its optics' `wall_px`), else with the first walls the run finds. It trips when, for
+  2 s without a break, either wall moved more than 3 px, the walls' spacing (the scale) changed
+  more than 2 %, or no walls are found; a shorter blip does nothing. On a trip the step stops, the
+  chip goes to rest, the recording's segment is stopped and kept, and the console says what moved
+  (`camera moved: top wall +6 px, bottom wall +6 px, scale +0.0 %`). Setup's region window opens on
+  the rig (arrows move the region, Enter or Esc accepts); the new offsets go to the rig's camera
+  settings and the walls to the rig's optics and the session's. Then a new segment is recorded:
+  15 s at the interrupted step's values, and the step again from its start. A window not accepted
+  in 10 min ends the job at rest (`cancelled`, with the reason). Each segment is a run of its own
+  (its own video, grid, `data.csv`, `report.png` and full analysis); in `steps.json` each step names
+  its `segment` and video, the cut-short one is named `step N (interrupted)`, and `pauses` keeps
+  when, why, the step, and the walls before, at the trip and after.
 
 **setup** (`rig.session_setup(...)`) is the session setup, done with the person at the rig. Each
 phase is announced on the agent's console; each wait is Enter there (or
@@ -213,8 +240,8 @@ status                     the liquid used, the session, the job under way, the 
 jobs                       the last jobs and their state
 sessions [--limit N]       the session setups kept, newest first
 setup [...]                as tools/rig.py setup
-reference [--hold S ...]   as tools/rig.py run-reference
-stepped --pressures "o,m1,m2;..." | --flows "o,m1,m2;..." [--hold S --method caps|outline --label L]
+reference [--hold S ...]   as tools/rig.py run-reference (--no-guards too)
+stepped --pressures "o,m1,m2;..." | --flows "o,m1,m2;..." [--hold S --method caps|outline --label L --no-guards]
 wash [...]                 as tools/rig.py wash
 view [--minutes N --method caps|outline]
 cancel                     cancel the job under way

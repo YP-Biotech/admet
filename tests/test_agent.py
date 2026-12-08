@@ -898,6 +898,53 @@ class SimulatedAgentTests(AgentCase):
         self.assertEqual(tag["frames_written"], recording["frames_recorded"])
         self.assertAlmostEqual(tag["acquisition_fps"], recording["acquisition_fps"], delta=20)
 
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg is not installed")
+    def test_a_camera_moved_mid_step_pauses_at_rest_and_restarts_the_step_in_a_new_segment(self):
+        from admet import rig_commands
+        from admet.engines.acquisition.camera import simulated
+
+        seed_simulated_rig(self.home)
+        self.enterContext(mock.patch.object(simulated, "FPS", 400.0))
+        self.enterContext(mock.patch.multiple(rig_commands, LEAD_S=0.2, TAIL_S=0.3, GUARD_S=0.4, WARMUP_S=0.3))
+        agent = self.start(simulated=True, analyse=fake_analyser())
+        events, set_pressures = [], rig_commands.set_pressures
+
+        def apply(service, values):
+            values = tuple(float(v) for v in values)
+            events.append(values)
+            set_pressures(service, values)
+            if values == (790.0, 410.0, 520.0) and events.count(values) == 1:     # the chip moves under the camera
+                agent.service.engine("acquisition").camera.device._frames = simulated.frames_at(320, 80, 0, 8)
+
+        def window(context, sensor_s, roi_s, width_um, *, again=False, must_accept=False):
+            events.append(("window", again, must_accept))
+            return ({"offset_x": 0, "offset_y": 0}, {"channel_width_um": 125.0, "frame": [320, 80],
+                                                     "microns_per_pixel": 2.5, "wall_px": [15.0, 65.0]})
+
+        self.enterContext(mock.patch.object(rig_commands, "set_pressures", apply))
+        self.enterContext(mock.patch.object(rig_commands, "_place_camera", window))
+        job = self.wait(self.submit("RESULT = rig.stepped(steps=[(700, 300, 400), (790, 410, 520)], hold_s=2.0)"),
+                        seconds=60)
+        self.assertEqual(job["state"], "done", job["error"])
+        rest = tuple(rig_commands.REST)
+        self.assertEqual(events, [(700.0, 300.0, 400.0), (790.0, 410.0, 520.0), rest, ("window", True, True),
+                                  (790.0, 410.0, 520.0), (790.0, 410.0, 520.0), rest])     # warm-up, then the step
+        pause, = job["result"]["pauses"]
+        self.assertTrue(pause["why"].startswith("camera moved: "), pause)
+        self.assertEqual((pause["step"], pause["segment_before"], pause["segment_after"]), (2, 1, 2))
+        self.assertEqual(([round(w) for w in pause["walls_before"]], pause["walls_after"]), ([15, 65], [15.0, 65.0]))
+        self.assertEqual([step["step"] for step in job["result"]["steps"]], [1, 2])
+        self.assertEqual(len(job["result"]["recording"]["segments"]), 2)
+        document = json.loads((agent.jobs_dir / job["id"] / "steps.json").read_text())
+        self.assertEqual([(s["name"], s["segment"]) for s in document["steps"]],
+                         [("step 1", 1), ("step 2 (interrupted)", 1), ("step 2", 2)])
+        self.assertEqual([s["segment"] for s in document["segments"]], [1, 2])
+        self.assertEqual(document["pauses"][0]["step"], 2)
+        self.assertEqual(len(job["runs"]), 2)                                          # each segment a run of its own
+        self.assertEqual(len(job["thumbnails"]), 2)
+        analysed = self.analysed(job["id"])
+        self.assertEqual(sorted(a["state"] for a in analysed["analysis"].values()), ["done", "done"])
+
     def test_a_temporary_home_is_made_fresh_and_removed_with_its_log(self):
         root = temp_home()
         self.assertTrue(root.is_dir() and root.name.startswith("admet-temp-"))

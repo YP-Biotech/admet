@@ -663,7 +663,7 @@ class Agent:
             with contextlib.redirect_stdout(_Lines(job)):
                 exec(compile(job.script, f"{job.name}.py", "exec"), namespace)
             job.result, state = _plain(namespace.get("RESULT")), "done"
-        except Cancelled as exc:
+        except (Cancelled, rig_commands.RunStopped) as exc:
             state, job.error = "cancelled", str(exc)
         except BaseException as exc:                       # a script's SystemExit too: the agent stays up
             job.error = "".join(traceback.format_exception(exc))[-4000:]

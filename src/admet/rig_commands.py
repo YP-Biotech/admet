@@ -83,11 +83,15 @@ def add_job_commands(sub: Any, *, reference_name: str = "run-reference") -> list
     s.add_argument("--method", default="caps", choices=("caps", "outline"), help="live QC method (default caps)")
     s.add_argument("--label", default="stepped", help="the recording's label")
     s.add_argument("--no-record", action="store_true", help="no camera, no recording")
+    s.add_argument("--guards", action=argparse.BooleanOptionalAction, default=True,
+                   help="the drift check (by pressure) and the camera guard (default on)")
     a = sub.add_parser(reference_name, help="the session's reference pressures held and recorded, back to rest")
     a.add_argument("--hold", type=float, default=30.0, help="s the reference is held (default 30)")
     a.add_argument("--method", default="caps", choices=("caps", "outline"), help="live QC method (default caps)")
     a.add_argument("--label", default="reference", help="the recording's label")
     a.add_argument("--no-record", action="store_true", help="no camera, no recording")
+    a.add_argument("--guards", action=argparse.BooleanOptionalAction, default=True,
+                   help="the drift check and the camera guard (default on)")
     w = sub.add_parser("wash", help="IPA, wait for empty tubes, air to dry, then every channel at 0")
     w.add_argument("--ipa", default="300,80,80", help="IPA flows, uL/min, oil,m1,m2 (default 300,80,80)")
     w.add_argument("--ipa-s", type=float, default=60.0, help="s of IPA (default 60)")
@@ -115,6 +119,8 @@ def command_script(name: str, args: argparse.Namespace) -> str:
         given = f"steps={steps!r}, mode={mode!r}, hold_s={args.hold!r}, qc_method={args.method!r}, label={args.label!r}"
         if args.no_record:
             given += ", record=False"
+        if not args.guards:
+            given += ", guards=False"
         return f"RESULT = rig.stepped({given})\n"
     if name == "wash":
         return (f"RESULT = rig.wash(ipa_flows={triples(args.ipa)[0]!r}, ipa_s={args.ipa_s!r}, "
@@ -134,6 +140,8 @@ def command_script(name: str, args: argparse.Namespace) -> str:
         given = f"hold_s={args.hold!r}, qc_method={args.method!r}, label={args.label!r}"
         if args.no_record:
             given += ", record=False"
+        if not args.guards:
+            given += ", guards=False"
         return f"RESULT = rig.reference({given})\n"
     raise ValueError(f"{name} is no built-in command")
 
@@ -218,10 +226,12 @@ def rest_check(service: Any, pressures: tuple[float, ...] = REST, tolerance: flo
     return {"pressures": read, "target": list(pressures), "ok": ok, "all_ok": bool(read) and all(ok)}
 
 
-def _hold(context: Context, seconds: float) -> None:
+def _hold(context: Context, seconds: float, watch: Any = None) -> None:
     end = time.monotonic() + seconds
     while (left := end - time.monotonic()) > 0:
         context.check()
+        if watch is not None:
+            watch.check()
         time.sleep(min(0.2, left))
     context.check()
 
@@ -257,17 +267,189 @@ def _close_camera(service: Any) -> None:
         _quietly(service, action)
 
 
+# -- run guards --------------------------------------------------------------------------------------
+GUARD_MOVE_PX, GUARD_SCALE_PERCENT = 3.0, 2.0  # a wall moved more, or the walls' spacing changed more
+GUARD_S = 2.0                             # off this long without a break: the camera moved
+GUARD_FRAMES, GUARD_EVERY_S = 5, 0.1      # the walls on the last 5 frames, one kept every 0.1 s
+GUARD_WINDOW_S = 600.0                    # the region window waits this long for the person at the rig
+WARMUP_S = 15.0                           # at a step's values before it starts again; each part of the drift check
+DRIFT_LIMIT = 0.10                        # a channel's drift beyond this pauses the run
+REFERENCE_FLOWS = (300.0, 40.0, 40.0)     # µL/min: setup's reference flows when the session keeps none
+
+
+class RunStopped(Exception):
+    """A guard ended the run with the chip at rest: the region window or the drift question went unanswered."""
+
+
+class _CameraMoved(Exception):
+    def __init__(self, reason: str, walls: tuple[float, float] | None) -> None:
+        super().__init__(reason)
+        self.reason, self.walls = reason, walls
+
+
+class CameraGuard:
+    """The channel's two walls against WALLS (the first ones found when none are given): off when
+    either wall moved more than GUARD_MOVE_PX, their spacing changed more than GUARD_SCALE_PERCENT
+    or no walls are found; tripped once off for GUARD_S without a break."""
+
+    def __init__(self, walls: tuple[float, float] | None = None) -> None:
+        self.walls = (float(walls[0]), float(walls[1])) if walls else None
+        self._off_since: float | None = None
+
+    def off(self, walls: tuple[float, float] | None) -> str | None:
+        """How WALLS differ from the guard's, None when within the limits."""
+        if walls is None:
+            return "walls lost"
+        if self.walls is None:
+            return None
+        top, bottom = walls[0] - self.walls[0], walls[1] - self.walls[1]
+        scale = ((walls[1] - walls[0]) / (self.walls[1] - self.walls[0]) - 1.0) * 100.0
+        if max(abs(top), abs(bottom)) > GUARD_MOVE_PX or abs(scale) > GUARD_SCALE_PERCENT:
+            return f"top wall {top:+.0f} px, bottom wall {bottom:+.0f} px, scale {scale:+.1f} %"
+        return None
+
+    def feed(self, walls: tuple[float, float] | None, now: float) -> str | None:
+        """WALLS found at NOW (monotonic s); the reason once the guard trips, else None."""
+        if self.walls is None and walls is not None:
+            self.walls = (float(walls[0]), float(walls[1]))
+        reason = self.off(walls)
+        if reason is None:
+            self._off_since = None
+            return None
+        self._off_since = now if self._off_since is None else self._off_since
+        return reason if now - self._off_since >= GUARD_S else None
+
+
+class _WallWatch:
+    """The camera guard fed from the live frames: one kept every GUARD_EVERY_S, the walls on the
+    background of the last GUARD_FRAMES."""
+
+    def __init__(self, service: Any, walls: tuple[float, float] | None) -> None:
+        self.guard = CameraGuard(walls)
+        self.engine = service.engine("acquisition")
+        self.frames: deque = deque(maxlen=GUARD_FRAMES)
+        self._at, self._lock = 0.0, threading.Lock()
+        self._unsubscribe = self.engine.subscribe_camera_frames(self._take)
+
+    def _take(self, frame: Any) -> None:
+        now = time.monotonic()
+        if now - self._at >= GUARD_EVERY_S:
+            with self._lock:
+                self.frames.append(frame)
+                self._at = now
+        self.engine.acknowledge_camera_frame()
+
+    def check(self) -> None:
+        from admet.engines.opencv.detection import percentile_background
+        from admet.engines.opencv.scale import wall_rows
+
+        with self._lock:
+            frames = list(self.frames)
+        if len(frames) < GUARD_FRAMES or len({frame.shape for frame in frames}) != 1:
+            return
+        walls = wall_rows(percentile_background([_gray(frame) for frame in frames]))
+        reason = self.guard.feed(walls, time.monotonic())
+        if reason is not None:
+            raise _CameraMoved(reason, walls)
+
+    def close(self) -> None:
+        self._unsubscribe()
+
+
+def drift_ratios(a_session: tuple[float, ...], a_now: list[float], rest_pressures: tuple[float, ...]) -> list[float]:
+    """Each channel's (A now − rest) / (A session − rest); 1 where the session's A is at rest."""
+    return [round((now - low) / (then - low), 4) if then != low else 1.0
+            for then, now, low in zip(a_session, a_now, rest_pressures)]
+
+
+def drift_steps(steps: list[tuple[float, ...]], ratios: list[float],
+                rest_pressures: tuple[float, ...]) -> list[tuple[float, ...]]:
+    """Each step's pressure p as rest + ratio·(p − rest), so the session's A becomes A now."""
+    return [tuple(round(low + r * (p - low), 1) for p, r, low in zip(step, ratios, rest_pressures)) for step in steps]
+
+
+def _drift_check(context: Context, steps: list[tuple[float, ...]], rest_pressures: tuple[float, ...],
+                 timeout_s: float) -> tuple[list[tuple[float, ...]], dict[str, Any] | None]:
+    """WARMUP_S at the session's reference pressures A, then WARMUP_S at its reference flows by flow;
+    the pressures of the last MEAN_S are A now, and the steps are mapped by each channel's drift.
+    Beyond DRIFT_LIMIT the chip goes to rest and the person at the rig is asked whether to go on."""
+    service = context.service
+    known = session(service)
+    if not known.get("reference_pressures"):
+        print("drift check: skipped, the rig has no session")
+        return steps, None
+    a_session = tuple(float(v) for v in known["reference_pressures"])
+    flows = tuple(float(v) for v in (known.get("reference_flows") or REFERENCE_FLOWS))
+    print(f"drift check: {WARMUP_S:g} s at the session's A {_row(a_session).strip()} mbar, then {WARMUP_S:g} s at "
+          f"{_row(flows).strip()} uL/min by flow")
+    started = datetime.now()
+    set_pressures(service, a_session)
+    _hold(context, WARMUP_S)
+    by_flow = datetime.now()
+    set_flows(service, flows)
+    _hold(context, WARMUP_S)
+    a_now = readings(service, MEAN_S)["pressures"]
+    if len(a_now) != CHANNELS:
+        print("drift check: no pressures read, the steps stay as given")
+        return steps, None
+    ratios = drift_ratios(a_session, a_now, rest_pressures)
+    corrected = drift_steps(steps, ratios, rest_pressures)
+    worst = max(abs(r - 1.0) for r in ratios)
+    record = {"a_session": list(a_session), "a_now": list(a_now), "rest": list(rest_pressures),
+              "reference_flows": list(flows), "ratios": ratios, "steps_given": [list(s) for s in steps],
+              "steps_corrected": [list(s) for s in corrected], "paused": False,
+              "started_at": started.isoformat(timespec="milliseconds"),
+              "flows_at": by_flow.isoformat(timespec="milliseconds"),
+              "ended_at": datetime.now().isoformat(timespec="milliseconds")}
+    print(f"drift check: A now {_row(a_now).strip()} mbar, ratios {ratios}")
+    for given, mapped in zip(steps, corrected):
+        print(f"  {_row(given)}  ->  {_row(mapped)} mbar")
+    if worst > DRIFT_LIMIT:
+        record["paused"] = True
+        rest(service, rest_pressures)
+        print(f"drift check: {worst * 100:.1f} % off (limit {DRIFT_LIMIT * 100:g} %): the chip at rest, "
+              f"waiting at the rig")
+        if not context.wait_for_user(f"the chip drifted {worst * 100:.1f} % from the session: press Enter to go on "
+                                     f"with the corrected steps, or cancel the job", timeout_s):
+            raise RunStopped(f"the drift of {worst * 100:.1f} % was not confirmed at the rig in time: "
+                             "the run ended at rest")
+    return corrected, record
+
+
+def _session_walls(service: Any, camera_size: tuple[int, int] | None) -> tuple[float, float] | None:
+    """The walls the session's optics saved, when they were found on a region of CAMERA_SIZE."""
+    optics = session(service).get("optics") or {}
+    walls, frame = optics.get("wall_px"), optics.get("frame")
+    if not walls or len(walls) != 2 or (frame and camera_size and list(frame) != list(camera_size)):
+        return None
+    return float(walls[0]), float(walls[1])
+
+
+def _keep_optics(service: Any, optics: dict[str, Any]) -> None:
+    """OPTICS as the latest session's (the rig's are saved by the region window)."""
+    latest = session(service)
+    if latest.get("id"):
+        SessionStore.of(service).update(latest["id"], optics=optics)
+
+
 # -- commands ----------------------------------------------------------------------------------------
 def stepped(context: Context, steps: list, *, mode: str = "pressure", hold_s: float = 10.0, record: bool = True,
             qc_method: str = "caps", qc_burst_frames: int = 16, qc_window_s: float = 5.0,
             camera_size: tuple[int, int] | None = (320, 80), rest_pressures: tuple[float, ...] | None = None,
-            label: str = "stepped", simulated: bool | None = None) -> dict[str, Any]:
+            label: str = "stepped", guards: bool = True, guard_window_s: float = GUARD_WINDOW_S,
+            simulated: bool | None = None) -> dict[str, Any]:
     """Each step's three values (pressures in mbar, or flows in µL/min) held for HOLD_S, in one
     recording with live QC from a second before the first step to a few seconds after rest; the
     chip back at rest whatever happens. A step "A" is the session's reference pressures, and the
     rest is the session's unless given (REST without a session). Each step's means over its last
     5 s, the rest check and the recording's facts. Where each step was goes to the job's steps.json
-    (see write_steps)."""
+    (see write_steps).
+
+    GUARDS (on by default): a pressure run first checks the chip's drift against the session
+    (_drift_check) and maps its steps; a recorded run watches the channel's walls (CameraGuard), and
+    when the camera moved it rests the chip, stops the recording's segment, opens the region window
+    (GUARD_WINDOW_S to accept it, else RunStopped), then records a new segment: WARMUP_S at the
+    step's values and the step again from its start."""
     if mode not in ("pressure", "flow"):
         raise ValueError(f"mode is 'pressure' or 'flow', not {mode!r}")
     service = context.service
@@ -275,49 +457,114 @@ def stepped(context: Context, steps: list, *, mode: str = "pressure", hold_s: fl
     rest_pressures = tuple(rest_pressures) if rest_pressures is not None else session_rest(service)
     apply = set_pressures if mode == "pressure" else set_flows
     unit = "mbar" if mode == "pressure" else "uL/min"
+    qc = {"camera_qc_burst_frames": int(qc_burst_frames), "camera_qc_window_s": float(qc_window_s)}
     done: list[dict[str, Any]] = []
     timed: list[dict[str, Any]] = []
-    stopped: dict[str, Any] = {}
-    fluidics = recording = rested = False
+    segments: list[dict[str, Any]] = []
+    stops: list[dict[str, Any]] = []
+    pauses: list[dict[str, Any]] = []
+    drift: dict[str, Any] | None = None
+    watch: _WallWatch | None = None
+    fluidics = rested = False
     origin: datetime | None = None
-    print(f"stepped: {len(steps)} steps of {hold_s:g} s by {mode} ({unit}), rest at {list(rest_pressures)} mbar")
+    print(f"stepped: {len(steps)} steps of {hold_s:g} s by {mode} ({unit}), rest at {list(rest_pressures)} mbar"
+          + ("" if guards else ", no guards"))
+
+    def start_segment() -> None:
+        service.run("acquisition", "start_recording", {"recording_label": label, "include_video": True})
+        segments.append({"segment": len(segments) + 1, "started_at": datetime.now().isoformat(timespec="milliseconds"),
+                         "video": ""})
+
+    def stop_segment() -> None:
+        segments[-1]["ended_at"] = datetime.now().isoformat(timespec="milliseconds")
+        stopped = service.run("acquisition", "stop_recording", {}).metadata or {}
+        segments[-1]["video"] = str(stopped.get("video_path") or "")
+        stops.append(stopped)
+
+    def pause(moved: _CameraMoved, number: int) -> None:
+        nonlocal watch
+        print(f"camera moved: {moved.reason}")
+        note = {"at": datetime.now().isoformat(timespec="milliseconds"), "step": number,
+                  "why": f"camera moved: {moved.reason}", "walls_before": list(watch.guard.walls or []) or None,
+                  "walls_seen": list(moved.walls) if moved.walls else None, "segment_before": len(segments)}
+        pauses.append(note)
+        watch.close()
+        watch = None
+        rest(service, rest_pressures)
+        print(f"rest at {list(rest_pressures)} mbar; the region window opens on the rig")
+        stop_segment()
+        try:
+            _camera, optics = _place_camera(context, guard_window_s, guard_window_s, None, again=True, must_accept=True)
+        except TimeoutError as exc:
+            note["ended"] = str(exc)
+            raise RunStopped(f"camera moved ({moved.reason}) and {exc}: the run ended at rest") from exc
+        if optics:
+            _keep_optics(service, optics)
+        walls = tuple(optics["wall_px"]) if optics else None
+        _open_camera(service, qc_method, camera_size, **qc)
+        watch = _WallWatch(service, walls)
+        start_segment()
+        note |= {"walls_after": list(walls) if walls else None, "segment_after": len(segments),
+                   "resumed_at": datetime.now().isoformat(timespec="milliseconds")}
+
     try:
         if record:
-            _open_camera(service, qc_method, camera_size, camera_qc_burst_frames=int(qc_burst_frames),
-                         camera_qc_window_s=float(qc_window_s))
+            _open_camera(service, qc_method, camera_size, **qc)
         service.do("connect_fluidics", {"simulated": _simulated(context, simulated)})
         fluidics = True
         service.do("apply_corrections", rig_corrections(service))
         _hold(context, 1.0)
         if record:
             origin = datetime.now()
-            service.run("acquisition", "start_recording", {"recording_label": label, "include_video": True})
-            recording = True
+            start_segment()
             _hold(context, LEAD_S)
+        if guards and mode == "pressure":
+            steps, drift = _drift_check(context, steps, rest_pressures, guard_window_s)
+        if guards and record:
+            watch = _WallWatch(service, _session_walls(service, camera_size))
         print(f"{'step':>4} {'set':>22} {'pressure mbar':>24} {'flow uL/min':>24}")
-        for number, values in enumerate(steps, 1):
-            started_at = datetime.now()
-            origin = origin or started_at
-            timed.append({"name": f"step {number}", "mode": mode, "values": list(values), "started_at": started_at})
-            apply(service, values)
-            _hold(context, hold_s)
+        number, resume = 1, False
+        while number <= len(steps):
+            values, started = steps[number - 1], False
+            try:
+                if resume:
+                    print(f"warm-up: {WARMUP_S:g} s at step {number}'s values, then the step from its start")
+                    apply(service, values)
+                    _hold(context, WARMUP_S, watch)
+                started_at = datetime.now()
+                origin = origin or started_at
+                timed.append({"name": f"step {number}", "mode": mode, "values": list(values), "started_at": started_at,
+                              "segment": len(segments) or None})
+                started = True
+                apply(service, values)
+                _hold(context, hold_s, watch)
+            except _CameraMoved as moved:
+                if started:
+                    timed[-1] |= {"ended_at": datetime.now(), "name": f"step {number} (interrupted)",
+                                  "interrupted": f"camera moved: {moved.reason}"}
+                pause(moved, number)
+                resume = True
+                continue
             timed[-1]["ended_at"] = datetime.now()
             means = readings(service, MEAN_S)
             done.append({"step": number, mode: list(values), **means})
             print(f"{number:>4} {_row(values):>22} {_row(means['pressures']):>24} {_row(means['flows']):>24}")
+            number, resume = number + 1, False
         rest(service, rest_pressures)
         rested = True
         print(f"rest at {list(rest_pressures)} mbar")
         _hold(context, TAIL_S if record else 1.0)
     finally:
         try:
+            if watch is not None:
+                watch.close()
             if fluidics and not rested:
                 rest(service, rest_pressures)
                 print(f"rest at {list(rest_pressures)} mbar")
         finally:
             try:
-                if recording:
-                    stopped = service.run("acquisition", "stop_recording", {}).metadata or {}
+                if segments and "ended_at" not in segments[-1]:
+                    stop_segment()
             finally:
                 end = rest_check(service, rest_pressures) if fluidics else {}
                 if end:
@@ -327,14 +574,19 @@ def stepped(context: Context, steps: list, *, mode: str = "pressure", hold_s: fl
                     service.do("disconnect_fluidics")
                 if record:
                     _close_camera(service)
-                if timed:
-                    write_steps(context.out, timed, origin, label, str(stopped.get("video_path") or ""))
-    facts = stopped.get("recording") or {}
-    kept = {k: facts.get(k) for k in ("frames_recorded", "acquisition_fps", "duration_s", "stopped_by")}
+                if timed or pauses or drift:
+                    write_steps(context.out, timed, origin, label, segments[-1]["video"] if segments else "",
+                                segments=segments, pauses=pauses, drift=drift)
+    keys = ("frames_recorded", "acquisition_fps", "duration_s", "stopped_by")
+    kept = [{k: (stopped.get("recording") or {}).get(k) for k in keys} | {"video": str(stopped.get("video_path") or "")}
+            for stopped in stops]
     if record:
-        print("recording:", kept)
-    return {"mode": mode, "hold_s": hold_s, "steps": done, "rest": end,
-            "recording": kept | {"video": str(stopped.get("video_path") or "")} if record else None}
+        print("recording:", {k: v for k, v in kept[-1].items() if k != "video"} if len(kept) == 1 else kept)
+    result = {"mode": mode, "hold_s": hold_s, "steps": done, "rest": end,
+              "recording": kept[-1] | ({"segments": kept} if len(kept) > 1 else {}) if record else None}
+    if guards:
+        result |= {"drift": drift, "pauses": pauses}
+    return result
 
 
 STEPS_CLOCK = ("started_at/ended_at: the rig computer's wall clock (datetime.now()), the clock the run's timeline "
@@ -342,9 +594,13 @@ STEPS_CLOCK = ("started_at/ended_at: the rig computer's wall clock (datetime.now
                "start_recording call (from the first step without a recording)")
 
 
-def write_steps(out: Path, timed: list[dict[str, Any]], origin: datetime | None, label: str, video: str) -> Path:
+def write_steps(out: Path, timed: list[dict[str, Any]], origin: datetime | None, label: str, video: str, *,
+                segments: list[dict[str, Any]] | None = None, pauses: list[dict[str, Any]] | None = None,
+                drift: dict[str, Any] | None = None) -> Path:
     """Each step's name, mode, values and its start and end into OUT/steps.json, after the steps an
-    earlier stepped call of the job left there. A step cut short ends now."""
+    earlier stepped call of the job left there. A step cut short ends now. A step recorded in one of
+    several SEGMENTS (the recording stopped and started again) names its segment and that one's
+    video; the PAUSES between them and the DRIFT check are kept beside the steps."""
     path = out / "steps.json"
     try:
         document = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
@@ -352,14 +608,27 @@ def write_steps(out: Path, timed: list[dict[str, Any]], origin: datetime | None,
         document = {}
     now = datetime.now()
     origin = origin or now
+    videos = {segment["segment"]: segment.get("video") or "" for segment in segments or []}
+    several = len(videos) > 1
     for step in timed:
         ended = step.get("ended_at") or now
-        document.setdefault("steps", []).append({
-            "name": step["name"], "mode": step["mode"], "values": step["values"], "label": label, "video": video,
-            "started_at": step["started_at"].isoformat(timespec="milliseconds"),
-            "ended_at": ended.isoformat(timespec="milliseconds"),
-            "start_s": round((step["started_at"] - origin).total_seconds(), 3),
-            "end_s": round((ended - origin).total_seconds(), 3)})
+        entry = {"name": step["name"], "mode": step["mode"], "values": step["values"], "label": label,
+                 "video": videos.get(step.get("segment"), video) if several else video,
+                 "started_at": step["started_at"].isoformat(timespec="milliseconds"),
+                 "ended_at": ended.isoformat(timespec="milliseconds"),
+                 "start_s": round((step["started_at"] - origin).total_seconds(), 3),
+                 "end_s": round((ended - origin).total_seconds(), 3)}
+        if several:
+            entry["segment"] = step.get("segment")
+        if step.get("interrupted"):
+            entry["interrupted"] = step["interrupted"]
+        document.setdefault("steps", []).append(entry)
+    if several:
+        document.setdefault("segments", []).extend({"label": label, **segment} for segment in segments)
+    if pauses:
+        document.setdefault("pauses", []).extend({"label": label, **pause} for pause in pauses)
+    if drift:
+        document.setdefault("drift", []).append({"label": label, **drift})
     document["clock"] = STEPS_CLOCK
     path.write_text(json.dumps(document, indent=1), encoding="utf-8")
     return path
@@ -549,6 +818,14 @@ class SessionStore:
             cursor = connection.execute(f"INSERT INTO sessions ({', '.join(self.COLUMNS)}) "
                                         f"VALUES ({', '.join('?' * len(self.COLUMNS))})", values)
             return int(cursor.lastrowid)
+
+    def update(self, row_id: int, **fields: Any) -> None:
+        """The session ROW_ID's FIELDS replaced."""
+        names = [name for name in fields if name in self.COLUMNS]
+        values = [json.dumps(fields[c]) if c in self.JSON else fields[c] for c in names]
+        with self._connect() as connection:
+            connection.execute(f"UPDATE sessions SET {', '.join(f'{c} = ?' for c in names)} WHERE id = ?",
+                               [*values, int(row_id)])
 
     def list(self, limit: int = 20, *, done_only: bool = False) -> list[dict[str, Any]]:
         """The newest sessions first."""
@@ -962,11 +1239,12 @@ def _rest_typed(context: Context, timeout_s: float) -> list[float] | None:
 
 
 def _place_camera(context: Context, sensor_s: float, roi_s: float, channel_width_um: float | None, *,
-                  again: bool = False) -> tuple[dict[str, Any], dict[str, Any] | None]:
+                  again: bool = False, must_accept: bool = False) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """The full sensor with the region runs record drawn on it, then that region live with its
     walls, moved with the arrow keys until Enter or Esc. The offsets go to the rig's camera
     settings and the walls' scale to its optics. AGAIN starts at the region and shows the full
-    sensor first only when the region shows no walls."""
+    sensor first only when the region shows no walls. MUST_ACCEPT raises TimeoutError, nothing
+    saved, when the region window ran out its ROI_S."""
     import cv2
 
     service = context.service
@@ -1000,8 +1278,11 @@ def _place_camera(context: Context, sensor_s: float, roi_s: float, channel_width
         frames.clear()
         print(f"camera: the region at ({x}, {y}); arrows move it by {step_x}/{step_y} px, Enter or Esc accepts "
               f"(at most {roi_s / 60:g} min)")
+        opened = time.monotonic()
         x, y, walls = _region_window(context, titles[1], frames, service, (x, y), (step_x, step_y, top_x, top_y),
                                      width_um, roi_s)
+        if must_accept and time.monotonic() - opened >= roi_s:
+            raise TimeoutError(f"the region window was not accepted within {roi_s / 60:g} min")
     finally:
         if unsubscribe is not None:
             unsubscribe()

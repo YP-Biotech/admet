@@ -152,6 +152,12 @@ class PieceTests(unittest.TestCase):
         self.assertTrue(script("setup", "--no-camera-check").endswith("prime_timeout_s=600.0, camera_check=False)\n"))
         self.assertEqual(script("run-reference", "--hold", "20"),
                          "RESULT = rig.reference(hold_s=20.0, qc_method='caps', label='reference')\n")
+        self.assertTrue(script("stepped", "--pressures", "790,410,520", "--no-guards").endswith(", guards=False)\n"))
+        self.assertEqual(script("stepped", "--pressures", "790,410,520", "--guards"),
+                         script("stepped", "--pressures", "790,410,520"))
+        self.assertEqual(script("run-reference", "--no-guards", "--no-record"),
+                         "RESULT = rig.reference(hold_s=30.0, qc_method='caps', label='reference', record=False, "
+                         "guards=False)\n")
         with self.assertRaisesRegex(ValueError, "three values"):
             script("stepped", "--pressures", "790,410")
 
@@ -199,7 +205,9 @@ class PieceTests(unittest.TestCase):
                      ["stepped", "--flows", "300,40,40", "--method", "outline", "--no-record"],
                      ["wash", "--ipa", "200,60,60", "--dry-s", "90"], ["view", "--minutes", "2", "--method", "outline"],
                      ["setup", "--prime", "80,40,40", "--no-camera-check"], ["setup", "--no-camera"],
-                     ["run-reference", "--hold", "20", "--no-record"]):
+                     ["run-reference", "--hold", "20", "--no-record"], ["run-reference", "--no-guards"],
+                     ["stepped", "--pressures", "790,410,520", "--no-guards"],
+                     ["stepped", "--flows", "300,40,40", "--guards"]):
             given = client.parser().parse_args(argv)
             typed = console.parse_args(["reference" if argv[0] == "run-reference" else argv[0], *argv[1:]])
             self.assertEqual(rig_commands.command_script(typed.command, typed),
@@ -398,7 +406,7 @@ class SessionTests(unittest.TestCase):
         store.add(state="done", reference_pressures=[500.0, 300.0, 350.0], rest_final=[30.0, 20.0, 35.0])
         store.add(state="failed", reference_pressures=[1.0, 1.0, 1.0], rest_final=[1.0, 1.0, 1.0])
         result = rig_commands.stepped(Context(self.service, self.out), ["A", (790, 410, 520)], hold_s=0.2,
-                                      record=False, simulated=True)
+                                      record=False, guards=False, simulated=True)
         self.assertEqual([step["pressure"] for step in result["steps"]], [[500.0, 300.0, 350.0], [790.0, 410.0, 520.0]])
         self.assertEqual(result["rest"]["target"], [30.0, 20.0, 35.0])
         with self.assertRaisesRegex(ValueError, "reference"):
@@ -407,6 +415,134 @@ class SessionTests(unittest.TestCase):
             rig_commands.bind(Context(self.service, self.out)).reference(hold_s=30)
         self.assertEqual(run.call_args.args[1:], (["A"],))
         self.assertEqual((run.call_args.kwargs["mode"], run.call_args.kwargs["hold_s"]), ("pressure", 30))
+
+
+class CameraGuardTests(unittest.TestCase):
+    def test_a_small_shake_is_fine_a_move_a_scale_change_or_lost_walls_for_2_s_trip_and_blips_do_not(self):
+        from admet.rig_commands import CameraGuard
+
+        def trips(walls, seconds, saved=(15.0, 65.0)):
+            guard = CameraGuard(saved)
+            found = [guard.feed(walls, t / 10) for t in range(int(seconds * 10) + 1)]
+            return next((reason for reason in found if reason), None)
+
+        self.assertIsNone(trips((16.0, 66.5), 10))                       # a small shake: +1 px, +1.5 px, +1 %
+        self.assertIsNone(trips((18.0, 68.0), 10))                       # 3 px is still fine
+        self.assertEqual(trips((21.0, 71.0), 2.0), "top wall +6 px, bottom wall +6 px, scale +0.0 %")
+        self.assertIsNone(trips((21.0, 71.0), 1.9))                      # under 2 s: not yet
+        self.assertEqual(trips((15.0, 66.5), 2.0), "top wall +0 px, bottom wall +2 px, scale +3.0 %")
+        self.assertIsNone(trips((15.0, 65.9), 10))                       # 1.8 %
+        self.assertEqual(trips(None, 2.0), "walls lost")
+
+        guard = CameraGuard((15.0, 65.0))
+        for t in range(50):                                              # 1.5 s off, then back, again and again
+            walls = (21.0, 71.0) if t % 20 < 15 else (15.0, 65.0)
+            self.assertIsNone(guard.feed(walls, t / 10), t)
+
+        guard = CameraGuard()                                            # nothing saved: the first walls found
+        self.assertIsNone(guard.feed(None, 0.0))
+        self.assertIsNone(guard.feed((20.0, 60.0), 0.5))
+        self.assertEqual(guard.walls, (20.0, 60.0))
+        self.assertIsNone(guard.feed((25.0, 65.0), 1.0))
+        self.assertEqual(guard.feed((25.0, 65.0), 3.0), "top wall +5 px, bottom wall +5 px, scale +0.0 %")
+
+    def test_the_region_window_left_to_run_out_raises_when_it_must_be_accepted(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        service = Admet(home=AdmetHome(tmp.name).ensure().root)
+        with mock.patch.object(rig_commands, "_open_camera", lambda *a, **k: None), \
+                mock.patch.object(rig_commands, "_close_camera", lambda service: None), \
+                mock.patch.object(rig_commands, "_move_region", lambda *a, **k: None), \
+                mock.patch.object(rig_commands, "_walls_seen", lambda context, frames: (20.0, 60.0)), \
+                mock.patch.object(rig_commands, "_region_window", lambda *a: (0, 0, (20.0, 60.0))):
+            with self.assertRaisesRegex(TimeoutError, "not accepted"):
+                rig_commands._place_camera(Context(service, Path(tmp.name)), 0.0, 0.0, 125.0, again=True,
+                                           must_accept=True)
+            self.assertNotIn("optics", service.rig())
+            camera, optics = rig_commands._place_camera(Context(service, Path(tmp.name)), 0.0, 0.0, 125.0, again=True)
+            self.assertEqual(optics["wall_px"], [20.0, 60.0])
+
+
+class DriftTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.service = Admet(home=AdmetHome(tmp.name).ensure().root)
+        self.out = Path(tmp.name)
+        SessionStore.of(self.service).add(state="done", reference_pressures=[530.0, 270.0, 340.0],
+                                          rest_final=[30.0, 20.0, 40.0], reference_flows=[300.0, 40.0, 40.0])
+        self.asked = []
+        self.enterContext(mock.patch.object(rig_commands, "WARMUP_S", 0.05))
+
+    def wait_for_user(self, message, timeout_s=None, *, answer=False):
+        self.asked.append(message)
+        return True
+
+    def test_each_channel_s_drift_maps_the_steps_so_a_becomes_a_now(self):
+        rest = (30.0, 20.0, 40.0)
+        ratios = rig_commands.drift_ratios((530.0, 270.0, 340.0), [555.0, 257.5, 349.0], rest)
+        self.assertEqual(ratios, [1.05, 0.95, 1.03])
+        self.assertEqual(rig_commands.drift_steps([(530.0, 270.0, 340.0), (830.0, 420.0, 440.0)], ratios, rest),
+                         [(555.0, 257.5, 349.0), (870.0, 400.0, 452.0)])
+        self.assertEqual(rig_commands.drift_ratios((30.0, 270.0, 340.0), [40.0, 270.0, 340.0], rest), [1.0, 1.0, 1.0])
+
+    def run_stepped(self, a_now, **given):
+        sent = []
+        read = {"pressures": a_now, "flows": [300.0, 40.0, 40.0]}
+        with mock.patch.object(rig_commands, "readings", lambda service, seconds=1.0: read), \
+                mock.patch.object(rig_commands, "set_pressures", lambda service, values: sent.append(("p", tuple(values)))), \
+                mock.patch.object(rig_commands, "set_flows", lambda service, values: sent.append(("f", tuple(values)))):
+            result = rig_commands.stepped(Context(self.service, self.out, wait_for_user=self.wait_for_user),
+                                          ["A", (830, 420, 440)], hold_s=0.05, record=False, simulated=True, **given)
+        return result, sent
+
+    def test_a_pressure_run_starts_with_the_drift_check_and_runs_the_corrected_steps(self):
+        result, sent = self.run_stepped([555.0, 257.5, 349.0])
+        self.assertEqual(sent, [("p", (530.0, 270.0, 340.0)), ("f", (300.0, 40.0, 40.0)), ("p", (555.0, 257.5, 349.0)),
+                                ("p", (870.0, 400.0, 452.0)), ("p", (30.0, 20.0, 40.0))])
+        self.assertEqual(self.asked, [])
+        drift = result["drift"]
+        self.assertEqual((drift["a_now"], drift["ratios"], drift["paused"]), ([555.0, 257.5, 349.0], [1.05, 0.95, 1.03], False))
+        self.assertEqual(drift["steps_corrected"], [[555.0, 257.5, 349.0], [870.0, 400.0, 452.0]])
+        self.assertEqual([step["pressure"] for step in result["steps"]], [[555.0, 257.5, 349.0], [870.0, 400.0, 452.0]])
+        document = json.loads((self.out / "steps.json").read_text())
+        self.assertEqual(document["drift"][0]["ratios"], [1.05, 0.95, 1.03])
+        self.assertEqual([s["values"] for s in document["steps"]], [[555.0, 257.5, 349.0], [870.0, 400.0, 452.0]])
+
+    def test_a_drift_over_10_percent_rests_the_chip_and_asks_at_the_rig(self):
+        result, sent = self.run_stepped([590.0, 270.0, 340.0])                       # oil 12 % up
+        self.assertEqual(sent[2], ("p", (30.0, 20.0, 40.0)))                        # rest while it asks
+        self.assertEqual(len(self.asked), 1)
+        self.assertIn("12.0 %", self.asked[0])
+        self.assertTrue(result["drift"]["paused"])
+        self.assertEqual(result["steps"][0]["pressure"], [590.0, 270.0, 340.0])
+
+        self.wait_for_user = lambda message, timeout_s=None, answer=False: False    # not confirmed in time
+        with self.assertRaisesRegex(rig_commands.RunStopped, "not confirmed"):
+            self.run_stepped([590.0, 270.0, 340.0])
+        self.assertFalse(self.service.state()["fluidics"])
+
+    def test_no_guards_skips_the_drift_check_and_the_camera_guard(self):
+        result, sent = self.run_stepped([590.0, 270.0, 340.0], guards=False)
+        self.assertEqual(sent, [("p", (530.0, 270.0, 340.0)), ("p", (830.0, 420.0, 440.0)), ("p", (30.0, 20.0, 40.0))])
+        self.assertNotIn("drift", result)
+
+        watched, recorded = [], []
+
+        def run(engine, action, settings=None):
+            recorded.append(action)
+            return SimpleNamespace(metadata={})
+
+        for guards in (False, True):
+            with mock.patch.object(rig_commands, "_open_camera", lambda *a, **k: None), \
+                    mock.patch.object(rig_commands, "_close_camera", lambda service: None), \
+                    mock.patch.object(rig_commands, "_drift_check", lambda context, steps, *a: watched.append("drift") or (steps, None)), \
+                    mock.patch.object(rig_commands, "_WallWatch", lambda service, walls: watched.append("camera") or SimpleNamespace(check=lambda: None, close=lambda: None)), \
+                    mock.patch.object(self.service, "do"), mock.patch.object(self.service, "run", run), \
+                    mock.patch.object(rig_commands, "rest_check", return_value={}):
+                rig_commands.stepped(Context(self.service, self.out), [(1, 2, 3)], hold_s=0.05, guards=guards)
+            self.assertEqual(watched, ["drift", "camera"] if guards else [])
+        self.assertEqual(recorded.count("start_recording"), 2)
 
 
 class ReleaseTests(unittest.TestCase):
