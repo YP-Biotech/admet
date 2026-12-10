@@ -152,6 +152,14 @@ next sample of the same setup.
 
 The run folder is the record, and a run's id is a word.
 
+**A run is one command execution** (one job: a `stepped`, a `reference`, a
+script), whatever it recorded: a run that paused and resumed holds every
+recording segment inside it (`steps.json` says which step is in which segment).
+0.2 opened a run per recording, so one command with five camera pauses left six
+run folders; 0.3 opens the run when the command starts and attaches each
+recording to it. The same command run twice is two runs, grouped by label only
+where they are shown.
+
 **Ids.** A run gets one unused word from a fixed list shipped with ADMET (the EFF
 short word list: 1296 words of 4-5 letters chosen to be typed, heard and told
 apart: `acorn`, `cider`, `otter`); a session a word from a second list, so the
@@ -165,8 +173,9 @@ Old runs keep their long folder names as ids.
 ```
 <home>/
   admet.db        runs index, sessions, jobs, rig settings, sources and roots
-  runs/<word>/    run.db (record + timeline), the video and its tag, steps.json,
-                  data.csv, grid and reports, analysis/<source>/ for every source
+  runs/<word>/    run.db (record + timeline), the recordings (one or more videos
+                  with their tags), steps.json, data.csv, grid and reports,
+                  analysis/<source>/ for every source
   jobs/<id>/      optional: job.json (runs: [...]) and script.py, for agents and
                   side clients; files are fetched from the run folders
   logs/
