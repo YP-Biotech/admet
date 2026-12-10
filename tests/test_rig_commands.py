@@ -5,15 +5,23 @@ import json
 import tempfile
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from admet import rig_commands
+from admet import guards, rig_commands
 from admet.agent import Budget, Cancelled
 from admet.core.home import AdmetHome
 from admet.core.service import Admet
 from admet.rig_commands import REST, Context, SessionStore, rate_hz, rig_corrections
+
+
+def quick_rest_check():
+    """The rest check with a short hold: the simulated fluidics' pressures lag, and a test is not
+    left waiting the 15 s a run gives them."""
+    checks = tuple(replace(c, hold_s=0.2) if c.field == "rest" else c for c in guards.CHECKS)
+    return mock.patch.object(guards, "CHECKS", checks)
 
 
 def load_client():
@@ -40,6 +48,7 @@ class SteppedTests(unittest.TestCase):
         home = AdmetHome(tmp.name).ensure()
         self.service = Admet(home=home.root)
         self.out = Path(tmp.name)
+        self.enterContext(quick_rest_check())
 
     def test_each_step_is_applied_and_the_run_ends_at_rest_even_when_cancelled_midway(self):
         steps = [(790, 410, 520), (790, 360, 470)]
@@ -96,6 +105,46 @@ class SteppedTests(unittest.TestCase):
     def test_a_step_needs_three_values(self):
         with self.assertRaisesRegex(ValueError, "three values"):
             rig_commands.stepped(Context(self.service, self.out), [(1, 2)], record=False, simulated=True)
+
+    def test_a_stop_at_rest_action_ends_the_run_at_rest_with_the_reason(self):
+        strict = {"pressure": {"hold_s": 0.0, "settle_s": 0.0, "action": "stop_at_rest"}}     # the simulated pressures lag
+        with mock.patch.object(self.service, "run", wraps=self.service.run) as run:
+            with self.assertRaisesRegex(rig_commands.RunStopped, r"^guard: pressure off its set point: .*: the run ended at rest$"):
+                rig_commands.stepped(Context(self.service, self.out), [(790, 410, 520)], hold_s=5, record=False,
+                                     simulated=True, guards=strict)
+        given = pressures_set(run)
+        self.assertEqual(given[1][0], 410.0)
+        self.assertEqual([values[-1] for values in given.values()], list(REST))
+        self.assertFalse(self.service.state()["fluidics"])
+        document = json.loads((self.out / "steps.json").read_text())
+        self.assertEqual([s["name"] for s in document["steps"]], ["step 1 (interrupted)"])
+        self.assertTrue(document["steps"][0]["interrupted"].startswith("guard: pressure off its set point"))
+        trip, = [e for e in document["guard_events"] if e["kind"] == "trip"]
+        self.assertEqual((trip["check"], trip["action"], trip["step"], trip["label"]), ("pressure", ["stop_at_rest"], 1, "stepped"))
+
+    def test_a_pause_and_ask_without_repeat_step_asks_at_the_rig_and_goes_on_with_the_next_step(self):
+        asked = []
+
+        def wait_for_user(message, timeout_s=None, *, answer=False):
+            asked.append(message)
+            return len(asked) < 2                                            # the second question goes unanswered
+
+        asking = {"pressure": {"hold_s": 0.0, "settle_s": 0.3, "action": "pause_and_ask"}}   # the warm-up is shorter
+        with mock.patch.object(rig_commands, "WARMUP_S", 0.05), \
+                mock.patch.object(self.service, "run", wraps=self.service.run) as run:
+            with self.assertRaisesRegex(rig_commands.RunStopped, "not confirmed at the rig in time"):
+                rig_commands.stepped(Context(self.service, self.out, wait_for_user=wait_for_user),
+                                     [(790, 410, 520), (700, 300, 400)], hold_s=5, record=False, simulated=True,
+                                     guards=asking)
+        self.assertEqual(len(asked), 2)
+        self.assertTrue(asked[0].startswith("guard: pressure off its set point: ") and asked[0].endswith("press Enter to go on, or cancel the job"))
+        given = pressures_set(run)
+        self.assertEqual(given[1], [410.0, 25.0, 300.0, 300.0, 25.0, 25.0])    # step 1, rest, warm-up and step 2, rest twice
+        document = json.loads((self.out / "steps.json").read_text())
+        self.assertEqual([s["name"] for s in document["steps"]], ["step 1 (interrupted)", "step 2 (interrupted)"])
+        self.assertEqual([(p["step"], p["check"], p["action"]) for p in document["pauses"]],
+                         [(1, "pressure", ["pause_and_ask"]), (2, "pressure", ["pause_and_ask"])])
+        self.assertEqual(document["pauses"][1]["ended"], "not confirmed in time")
 
 
 class CorrectionTests(unittest.TestCase):
@@ -417,50 +466,27 @@ class SessionTests(unittest.TestCase):
         self.assertEqual((run.call_args.kwargs["mode"], run.call_args.kwargs["hold_s"]), ("pressure", 30))
 
 
-class CameraGuardTests(unittest.TestCase):
-    def test_a_small_shake_is_fine_a_move_a_scale_change_or_lost_walls_for_2_s_trip_and_blips_do_not(self):
-        from admet.rig_commands import CameraGuard
-
-        def trips(walls, seconds, saved=(15.0, 65.0)):
-            guard = CameraGuard(saved)
-            found = [guard.feed(walls, t / 10) for t in range(int(seconds * 10) + 1)]
-            return next((reason for reason in found if reason), None)
-
-        self.assertIsNone(trips((16.0, 66.5), 10))                       # a small shake: +1 px, +1.5 px, +1 %
-        self.assertIsNone(trips((18.0, 68.0), 10))                       # 3 px is still fine
-        self.assertEqual(trips((21.0, 71.0), 2.0), "top wall +6 px, bottom wall +6 px, scale +0.0 %")
-        self.assertIsNone(trips((21.0, 71.0), 1.9))                      # under 2 s: not yet
-        self.assertEqual(trips((15.0, 66.5), 2.0), "top wall +0 px, bottom wall +2 px, scale +3.0 %")
-        self.assertIsNone(trips((15.0, 65.9), 10))                       # 1.8 %
-        self.assertEqual(trips(None, 2.0), "walls lost")
-
-        guard = CameraGuard((15.0, 65.0))
-        for t in range(50):                                              # 1.5 s off, then back, again and again
-            walls = (21.0, 71.0) if t % 20 < 15 else (15.0, 65.0)
-            self.assertIsNone(guard.feed(walls, t / 10), t)
-
-        guard = CameraGuard()                                            # nothing saved: the first walls found
-        self.assertIsNone(guard.feed(None, 0.0))
-        self.assertIsNone(guard.feed((20.0, 60.0), 0.5))
-        self.assertEqual(guard.walls, (20.0, 60.0))
-        self.assertIsNone(guard.feed((25.0, 65.0), 1.0))
-        self.assertEqual(guard.feed((25.0, 65.0), 3.0), "top wall +5 px, bottom wall +5 px, scale +0.0 %")
-
+class CameraPauseTests(unittest.TestCase):
     def test_the_region_window_left_to_run_out_raises_when_it_must_be_accepted(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         service = Admet(home=AdmetHome(tmp.name).ensure().root)
+        windows = []
         with mock.patch.object(rig_commands, "_open_camera", lambda *a, **k: None), \
                 mock.patch.object(rig_commands, "_close_camera", lambda service: None), \
                 mock.patch.object(rig_commands, "_move_region", lambda *a, **k: None), \
                 mock.patch.object(rig_commands, "_walls_seen", lambda context, frames: (20.0, 60.0)), \
-                mock.patch.object(rig_commands, "_region_window", lambda *a: (0, 0, (20.0, 60.0))):
+                mock.patch.object(rig_commands, "_region_window", lambda *a: windows.append(1) or (0, 0, (20.0, 60.0))):
             with self.assertRaisesRegex(TimeoutError, "not accepted"):
                 rig_commands._place_camera(Context(service, Path(tmp.name)), 0.0, 0.0, 125.0, again=True,
                                            must_accept=True)
             self.assertNotIn("optics", service.rig())
             camera, optics = rig_commands._place_camera(Context(service, Path(tmp.name)), 0.0, 0.0, 125.0, again=True)
             self.assertEqual(optics["wall_px"], [20.0, 60.0])
+            self.assertEqual(windows, [1, 1])
+            camera, optics = rig_commands._place_camera(Context(service, Path(tmp.name)), 0.0, 0.0, 125.0, again=True,
+                                                        must_accept=True, ask=False)       # the camera found again
+            self.assertEqual((windows, optics["wall_px"]), ([1, 1], [20.0, 60.0]))
 
 
 class DriftTests(unittest.TestCase):
@@ -473,6 +499,7 @@ class DriftTests(unittest.TestCase):
                                           rest_final=[30.0, 20.0, 40.0], reference_flows=[300.0, 40.0, 40.0])
         self.asked = []
         self.enterContext(mock.patch.object(rig_commands, "WARMUP_S", 0.05))
+        self.enterContext(quick_rest_check())
 
     def wait_for_user(self, message, timeout_s=None, *, answer=False):
         self.asked.append(message)
@@ -522,10 +549,11 @@ class DriftTests(unittest.TestCase):
             self.run_stepped([590.0, 270.0, 340.0])
         self.assertFalse(self.service.state()["fluidics"])
 
-    def test_no_guards_skips_the_drift_check_and_the_camera_guard(self):
+    def test_no_guards_skips_the_drift_check_and_the_guard_worker(self):
         result, sent = self.run_stepped([590.0, 270.0, 340.0], guards=False)
         self.assertEqual(sent, [("p", (530.0, 270.0, 340.0)), ("p", (830.0, 420.0, 440.0)), ("p", (30.0, 20.0, 40.0))])
         self.assertNotIn("drift", result)
+        self.assertNotIn("guard_events", result)
 
         watched, recorded = [], []
 
@@ -533,16 +561,31 @@ class DriftTests(unittest.TestCase):
             recorded.append(action)
             return SimpleNamespace(metadata={})
 
-        for guards in (False, True):
+        class Worker:
+            def __init__(self, context, checks, **given):
+                watched.append(("guard", tuple(c.field for c in checks), given["record"]))
+                self.events = []
+
+            def __getattr__(self, name):
+                return lambda *a, **k: {"settled": True, "hold": 0.0}.get(name)
+
+        for given in (False, True, {"walls": 12.0, "cv": False}):
             with mock.patch.object(rig_commands, "_open_camera", lambda *a, **k: None), \
                     mock.patch.object(rig_commands, "_close_camera", lambda service: None), \
                     mock.patch.object(rig_commands, "_drift_check", lambda context, steps, *a: watched.append("drift") or (steps, None)), \
-                    mock.patch.object(rig_commands, "_WallWatch", lambda service, walls: watched.append("camera") or SimpleNamespace(check=lambda: None, close=lambda: None)), \
+                    mock.patch.object(rig_commands, "Guard", Worker), \
                     mock.patch.object(self.service, "do"), mock.patch.object(self.service, "run", run), \
                     mock.patch.object(rig_commands, "rest_check", return_value={}):
-                rig_commands.stepped(Context(self.service, self.out), [(1, 2, 3)], hold_s=0.05, guards=guards)
-            self.assertEqual(watched, ["drift", "camera"] if guards else [])
-        self.assertEqual(recorded.count("start_recording"), 2)
+                rig_commands.stepped(Context(self.service, self.out), [(1, 2, 3)], hold_s=0.05, guards=given)
+            if given is False:
+                self.assertEqual(watched, [])
+            else:
+                fields = tuple(c.field for c in guards.CHECKS if given is True or c.field != "cv")
+                self.assertEqual(watched, [("guard", fields, True), "drift"])
+            watched.clear()
+        self.assertEqual(recorded.count("start_recording"), 3)
+        with self.assertRaisesRegex(ValueError, "no guard check 'wall'"):
+            rig_commands.stepped(Context(self.service, self.out), [(1, 2, 3)], record=False, guards={"wall": 1})
 
 
 class ReleaseTests(unittest.TestCase):
