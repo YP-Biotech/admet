@@ -100,7 +100,7 @@ has a command for each:
 ```bash
 uv run python tools/rig.py stepped --pressures "790,410,520;790,360,470" --hold 10
 uv run python tools/rig.py stepped --flows "300,40,40;300,60,60" --hold 30 --method outline
-uv run python tools/rig.py stepped --pressures "790,410,520" --no-guards   # no drift check, no camera guard
+uv run python tools/rig.py stepped --pressures "790,410,520" --no-guards   # no run guards
 uv run python tools/rig.py wash                      # --ipa 300,80,80 --ipa-s 60 --dry 2000,2000,2000 --dry-s 120
 uv run python tools/rig.py setup --session etrack    # the session: camera, priming, reference, rest
 uv run python tools/rig.py run-reference --hold 30   # the session's reference pressures, recorded
@@ -132,31 +132,69 @@ uv run python tools/rig.py continue <job> "31,21,36" # ... with what they would 
 
 ### Run guards
 
-`stepped` and `run-reference` run two guards by default; `--no-guards`
-(`guards=False` in a job, the same in the kernel's console) turns both off.
+`stepped` and `run-reference` run the guards by default; `--no-guards`
+(`guards=False` in a job, the same in the kernel's console) turns them off. One worker watches the
+streams a run produces (the live frames, the camera's frame count, the live QC, the fluidics'
+readings, the liquid budget) and evaluates a list of checks five times a second. A check is off
+while its condition holds; it trips once off for its hold without a break, and a return within the
+limit resets it. Every trip is an event in the result and in `steps.json` (`guard_events`: the
+check, when, the value, the limit, the step). The actions: `warn` says one console line per trip
+(`guard: flow drift on M1: 40.0 -> 37.0 uL/min (-7.5 %)`); `pause_and_ask` rests the chip, stops
+the recording's segment and asks at the rig (Enter goes on, `cancel` ends the job; no answer in
+10 min ends it at rest, `cancelled`); `repeat_step` runs the interrupted step again after the
+pause (without it the run goes on with the next step); `stop_at_rest` ends the run at rest with
+the reason (`cancelled`).
 
-- **Drift check** (runs by pressure with a session; flow runs skip it). Before the steps, and
-  recorded: 15 s at the session's reference pressures A (a warm-up), then 15 s at the session's
+| # | Check | Limit | Hold | Action |
+|---|---|---|---|---|
+| 1 | `walls` moved | > 8 px | 3 s | pause and ask, repeat the step |
+| 2 | `scale` changed (the walls' spacing) | > 2 % | 3 s | pause and ask, repeat the step |
+| 3 | `frames`: walls or camera lost | none seen | 2 s | pause, rest, reconnect, repeat the step |
+| 4 | `fps` below the camera's rate | < 95 % | 2 s | warn, then stop at rest |
+| 5 | `qc_drops`: QC bursts dropped | > 10 % | 5 s | warn |
+| 6 | `pressure` off its set point | > 2 mbar, 5 s after it is set | 3 s | warn |
+| 7 | `flow` drift within a step (by pressure) | > 5 % of the step's first flows | 3 s | warn |
+| 8 | `drift` between runs | ratio off by > 10 % | drift check | pause and ask |
+| 9 | `backflow` or no flow with pressure set | < 1 µL/min | 3 s | warn |
+| 10 | `rest` not reached after the run | > 5 mbar off | 15 s | hold, then warn |
+| 11 | `budget` spent | the job's limit | - | stop (the kernel's) |
+| 12 | `rate` collapse / `cv` | < 50 % of the step's first rate; CV > 20 % | 3 s | warn |
+
+- **The camera** (recorded runs, checks 1 to 3). Several times a second the two channel walls are
+  found on the live frames (the background of the last 5 frames, 0.1 s apart). Their reference is
+  measured by the worker itself over the first 2 s of the first phase with flow (the drift check's
+  warm-up, or the first step) and said with the session's walls beside it (`guard: walls at 15.2
+  and 65.1 px, 49.9 px apart (the session's 15.0 and 65.0: scale -0.2 %)`): the session's walls
+  were found at rest, where droplets sitting in the channel pull them inward by a few percent, so
+  they are not what a run compares against. On a trip the step stops, the chip goes to rest, the
+  recording's segment is stopped and kept, and the console says what moved (`camera moved: top
+  wall +9 px, bottom wall +9 px, scale +0.0 %`, or `camera lost: no walls found`). Setup's region
+  window opens on the rig (arrows move the region, Enter or Esc accepts); the new offsets go to the
+  rig's camera settings and the walls to the rig's optics and the session's. For a lost camera the
+  camera is reconnected first, and the window opens only when the region still shows no walls.
+  Then a new segment is recorded: 15 s at the interrupted step's values (over its first 2 s the
+  worker measures the walls' reference again, so the new position does not re-trip), and the step
+  again from its start. A window not accepted in 10 min ends the job at rest (`cancelled`, with
+  the reason). Each segment is a run of its own (its own video, grid, `data.csv`, `report.png` and
+  full analysis); in `steps.json` each step names its `segment` and video, the cut-short one is
+  named `step N (interrupted)`, and `pauses` keeps when, why, the step, and the walls before, at
+  the trip and after.
+- **Drift check** (check 8; runs by pressure with a session; flow runs skip it). Before the steps,
+  and recorded: 15 s at the session's reference pressures A (a warm-up), then 15 s at the session's
   reference flows (300/40/40 µL/min unless setup kept others) by flow. The mean pressures of its
   last 5 s are "A now". Each channel's ratio is r = (A now − rest) / (A session − rest), and every
   step's pressure p is run as rest + r·(p − rest), so A becomes A now. A now, the ratios and the
   corrected steps are printed and go to the result and to `steps.json` (`drift`). When any ratio is
   more than 10 % from 1 the chip goes to rest and the job waits at the rig: Enter goes on with the
   corrected steps, `cancel` ends it; no answer in 10 min ends the job at rest (`cancelled`).
-- **Camera guard** (recorded runs). Several times a second the two channel walls are found on the
-  live frames (the background of the last 5 frames, 0.1 s apart) and compared with the session's
-  saved walls (its optics' `wall_px`), else with the first walls the run finds. It trips when, for
-  2 s without a break, either wall moved more than 3 px, the walls' spacing (the scale) changed
-  more than 2 %, or no walls are found; a shorter blip does nothing. On a trip the step stops, the
-  chip goes to rest, the recording's segment is stopped and kept, and the console says what moved
-  (`camera moved: top wall +6 px, bottom wall +6 px, scale +0.0 %`). Setup's region window opens on
-  the rig (arrows move the region, Enter or Esc accepts); the new offsets go to the rig's camera
-  settings and the walls to the rig's optics and the session's. Then a new segment is recorded:
-  15 s at the interrupted step's values, and the step again from its start. A window not accepted
-  in 10 min ends the job at rest (`cancelled`, with the reason). Each segment is a run of its own
-  (its own video, grid, `data.csv`, `report.png` and full analysis); in `steps.json` each step names
-  its `segment` and video, the cut-short one is named `step N (interrupted)`, and `pauses` keeps
-  when, why, the step, and the walls before, at the trip and after.
+- **The fluidics** (checks 6, 7, 9, 10). The flow drift's reference is the step's own flows, the
+  mean over 2 s once 3 s have passed since the step was set; the backflow check watches the
+  channels with pressure above their rest (by flow, those with a flow set); after the run the
+  pressures get up to 15 s to reach the rest before the worker warns.
+- **The limits** are settable: in a job `guards` may be a dict by check name, a number for the
+  limit or a dict with any of `limit`, `hold_s`, `settle_s`, `action`, `then`, and `False` drops
+  the check (`rig.stepped(steps=[...], guards={"walls": 12, "cv": False})`); a session keeps its
+  own under `guards` in its details, applied first.
 
 ### Session setup
 
