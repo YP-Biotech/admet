@@ -83,6 +83,20 @@ schema, the one-shot client and the GUI form. `needs` says what the kernel must
 have (rig, camera, nothing); `help` lists what this kernel can run. Every
 command runs as a job: queued, cancellable, with output, files and a result.
 
+Implemented (`admet.kernel.commands`): the `@command` decorator and the
+registry; parsers, `GET /commands` and `POST /jobs {"command", "args"}` derived
+from the signature (`int`, `float`, `str`, `bool` as `--flag/--no-flag`,
+`Literal` choices, `Triple`, `Steps`, `Numbers`, `Source`, `X | None`;
+parameters before `*` positional, `Annotated[..., "help"]` for the help); the
+rig's commands `stepped`, `reference`, `wash`, `setup`, `view` and `run` as
+jobs (the one-line script `RESULT = command("stepped", ...)`, kept as the job's
+`script.py`), the service commands `status`, `jobs`, `sessions`, `cancel`,
+`estop` and `continue` run at once (`POST /commands/<name>`); the console's
+`help` and the one-shot client (`admet.kernel.client`, which replaced
+`tools/rig.py`) come from the registry; a command that `needs` the rig is
+refused on an analysis-only kernel. Still to come: the analysis commands as
+jobs, the GUI form, jobs that survive a restart.
+
 ## Jobs
 
 What the agent does today, unchanged: a queue, one job at a time, output to the

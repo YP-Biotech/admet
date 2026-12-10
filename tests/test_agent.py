@@ -19,11 +19,12 @@ from unittest import mock
 import numpy as np
 
 from admet import agent as agent_module
-from admet.agent import (Agent, Budget, Console, log_to_file, parse_budget, quick_edit_off, remove_temp_home,
-                         seed_simulated_rig, serve, temp_home)
+from admet.agent import (Agent, Budget, Console, log_to_file, quick_edit_off, remove_temp_home, seed_simulated_rig,
+                         serve, temp_home)
 from admet.core.home import AdmetHome
 
 TOKEN = "test-token-123"
+TINY = {"oil": 0.5, "m1": 0.5, "m2": 0.5}
 
 
 class AgentCase(unittest.TestCase):
@@ -124,7 +125,7 @@ class AgentTests(AgentCase):
         self.assertEqual(self.call("GET", "/data/../control/rig.json")[0], 403)          # nothing outside the data
 
     def test_a_spent_budget_stops_the_job_and_every_job_after_it(self):
-        agent = self.start(parse_budget("m1=0.5"))
+        agent = self.start({"oil": 4000.0, "m1": 0.5, "m2": 700.0})
         script = """
 import time
 service.do("connect_fluidics", {"simulated": True}); service.do("apply_corrections")
@@ -174,6 +175,17 @@ writer.release()
         self.assertEqual(grid.shape, (12 * 8, 32 * 16))                                  # 100 frames of 128 places
         self.assertGreater(int(np.mean(grid[72:84, 96:128])), int(np.mean(grid[:12, 32:64])))   # frame 99 brighter
         self.assertEqual(agent.jobs[job["id"]].state, "done")
+
+    def test_a_job_that_keeps_its_video_leaves_it_after_the_full_analysis(self):
+        self.start(analyse=fake_analyser())
+        status, body = self.call("POST", "/jobs", {"script": RECORD, "name": "kept", "keep_video": True})
+        self.assertEqual(status, 201, body)
+        job = self.analysed(json.loads(body)["id"])
+        folder = Path(self.home.data_dir) / "runs" / "20261201_120000_x"
+        self.assertEqual(job["analysis"]["20261201_120000_x"]["state"], "done")
+        self.assertTrue((folder / "x_step01.avi").exists())
+        self.assertTrue((folder / "analysis.json").exists())
+        self.assertTrue(json.loads((Path(self.home.root) / "agent" / "jobs" / job["id"] / "job.json").read_text())["keep_video"])
 
     def test_a_video_encoded_after_the_job_ended_still_becomes_its_grid_and_goes(self):
         agent = self.start()
@@ -318,11 +330,62 @@ for run_id in ("20261201_120000_a", "20261201_120100_b"):
                                              "rest_final": [30.0, 20.0, 35.0]})
         listed = json.loads(self.call("GET", "/sessions?limit=5")[1])
         self.assertEqual([found["state"] for found in listed], ["cancelled", "done"])
+        status, body = self.call("POST", "/commands/sessions", {"args": {"limit": 1}})
+        self.assertEqual((status, [found["state"] for found in json.loads(body)]), (200, ["cancelled"]))
+
+    def test_the_budget_comes_from_the_latest_session_s_setup_else_the_default(self):
+        from admet.rig_commands import SessionStore
+
+        store = SessionStore(Path(self.home.control_dir) / "agent.db")
+        store.add(state="done", details={"budget": [5000.0, 1000.0, 900.0]})
+        store.add(state="cancelled", details={"budget": [1.0, 1.0, 1.0]})
+        agent = self.start()
+        self.assertEqual((agent.budget.limits, agent.budget.source), ({"oil": 5000.0, "m1": 1000.0, "m2": 900.0}, "session 1"))
+        budget = json.loads(self.call("GET", "/status")[1])["budget"]
+        self.assertEqual((budget["source"], budget["oil"]["limit_ul"], budget["m2"]["left_ul"]), ("session 1", 5000.0, 900.0))
+        self.assertEqual((Agent(self.home, TOKEN, TINY).budget.source, Agent(self.home, TOKEN, TINY).budget.limits), ("given", TINY))
+        store.add(state="done", details={})
+        plain = Agent(self.home, TOKEN)
+        self.assertEqual((plain.budget.limits, plain.budget.source), (agent_module.DEFAULT_BUDGET, "default"))
+
+    def test_commands_are_listed_and_a_command_with_its_arguments_is_a_job(self):
+        agent = self.start(simulated=True)
+        listed = json.loads(self.call("GET", "/commands")[1])
+        stepped = next(found for found in listed if found["name"] == "stepped")
+        self.assertEqual((stepped["needs"], stepped["job"], stepped["available"], stepped["one_of"]),
+                         ("rig", True, True, ["pressures", "flows"]))
+        self.assertIn({"name": "hold", "flag": "--hold", "type": "float", "help": "s each step is held", "required": False,
+                       "positional": False, "optional": False, "default": 10.0}, stepped["parameters"])
+        self.assertEqual([found["job"] for found in listed if found["name"] in ("status", "continue")], [False, False])
+        status, body = self.call("POST", "/jobs", {"command": "stepped", "name": "dose",
+                                                   "args": {"pressures": [[790, 410, 520]], "hold": 0.2, "record": False,
+                                                            "guards": False, "keep_video": True}})
+        self.assertEqual(status, 201, body)
+        job = self.wait(json.loads(body)["id"])
+        self.assertEqual((job["state"], job["name"], job["keep_video"]), ("done", "dose", True), job["error"])
+        self.assertEqual([step["pressure"] for step in job["result"]["steps"]], [[790.0, 410.0, 520.0]])
+        self.assertEqual((agent.jobs_dir / job["id"] / "script.py").read_text(),
+                         "RESULT = command('stepped', pressures=[(790.0, 410.0, 520.0)], hold=0.2, record=False, "
+                         "guards=False, keep_video=True)\n")
+        for body, said in (({"command": "stepped", "args": {"hold": 1}}, "stepped takes one of --pressures, --flows"),
+                           ({"command": "stepped", "args": {"flows": [[1, 2]]}},
+                            "stepped: --flows: a step is three values, oil,m1,m2, not [1, 2]"),
+                           ({"command": "wash", "args": {"ipa_s": "slow"}}, "wash: --ipa-s: not 'slow'"),
+                           ({"command": "frobnicate"}, "no command 'frobnicate'"),
+                           ({"command": "status"}, "status is not a job: it runs at once")):
+            status, answer = self.call("POST", "/jobs", body)
+            self.assertEqual((status, json.loads(answer)["error"]), (400, said))
+        status, body = self.call("POST", "/commands/status", {})
+        self.assertEqual((status, json.loads(body)["budget"]["source"]), (200, "default"))
+        status, body = self.call("POST", "/commands/stepped", {"args": {}})
+        self.assertEqual((status, json.loads(body)["error"]), (400, "stepped runs as a job: POST /jobs with command and args"))
+        self.assertEqual(self.call("POST", "/commands/cancel", {})[0], 409)                  # no job runs
+        self.assertEqual(self.call("POST", "/commands/jobs", {"args": {"limit": "x"}})[0], 400)
 
     def test_a_wash_counts_no_liquid_waits_for_empty_tubes_and_ends_at_zero(self):
         from admet import rig_commands
 
-        agent = self.start(parse_budget("oil=0.5,m1=0.5,m2=0.5"))
+        agent = self.start(TINY)
         simulator = {"oil_l_calibration": "IPA", "cells_m_calibration": "H2O", "beads_m_calibration": "H2O"}
         with mock.patch.object(agent.service, "run", wraps=agent.service.run) as run, \
                 mock.patch.object(rig_commands, "rig_corrections", return_value=simulator) as corrections:  # simulated M units have no IPA table
@@ -399,7 +462,50 @@ class ConsoleCommandTests(AgentCase):
                                    "dry_pressures": (1000.0, 1000.0, 1000.0), "dry_s": 120.0}])
         self.assertEqual(stepped_job["state"], "done", stepped_job["error"])
         self.assertEqual([step["pressure"] for step in stepped_job["result"]["steps"]], [[790.0, 410.0, 520.0]])
-        self.assertTrue((agent.jobs_dir / job["id"] / "script.py").read_text().startswith("RESULT = rig.wash("))
+        self.assertEqual((agent.jobs_dir / job["id"] / "script.py").read_text(),
+                         "RESULT = command('wash', ipa_s=5.0, dry=(1000.0, 1000.0, 1000.0))\n")
+        self.assertEqual((agent.jobs_dir / stepped_job["id"] / "script.py").read_text(),
+                         "RESULT = command('stepped', pressures=[(790.0, 410.0, 520.0)], hold=0.3, label='typed', record=False)\n")
+
+    def test_help_lists_the_registry_and_a_rig_command_is_refused_on_an_analysis_only_kernel(self):
+        from admet import rig_commands
+
+        agent = self.start()
+        agent.rig = False
+        lines, _reader = self.type_in(agent)
+        lines.put("help\n")
+        self.said("  stepped ")
+        self.said("(needs the rig: not on this kernel)")
+        self.said("  continue JOB [TEXT]")
+        with mock.patch.object(rig_commands, "wash", side_effect=AssertionError("washed")):
+            lines.put("wash\n")
+            self.said("wash: wash needs the rig: this kernel is analysis only (no instruments)")
+        self.assertEqual(agent.jobs, {})
+        job = self.wait(self.submit("RESULT = 1"))                                       # a script still runs
+        self.assertEqual(job["result"], 1)
+        status, body = self.call("POST", "/jobs", {"command": "wash", "args": {}})
+        self.assertEqual(status, 409)
+        self.assertIn("wash needs the rig", json.loads(body)["error"])
+        listed = {found["name"]: found for found in json.loads(self.call("GET", "/commands")[1])}
+        self.assertEqual((listed["wash"]["available"], listed["status"]["available"], listed["run"]["available"]),
+                         (False, True, True))
+        agent.rig = None                                                                  # not probed: allowed
+        self.assertEqual(json.loads(self.call("GET", "/commands")[1])[0]["available"], True)
+
+    def test_a_typed_stepped_with_keep_video_marks_the_job_and_status_says_the_budget_s_source(self):
+        from admet import rig_commands
+
+        agent = self.start()
+        with mock.patch.object(rig_commands, "stepped", return_value={"kept": True}):
+            lines, _reader = self.type_in(agent)
+            lines.put("stepped --flows 300,40,40 --keep-video\n")
+            job = self.wait(self.job_named(agent, "console-stepped").id)
+        self.assertEqual(job["result"], {"kept": True})
+        self.assertTrue(job["keep_video"])
+        self.assertTrue(agent.jobs[job["id"]].keep_video)
+        lines.put("status\n")
+        self.said("liquid used: oil 0/4000 uL, m1 0/700 uL, m2 0/700 uL (budget from default)")
+        self.said("no session set up yet")
 
     def test_while_a_job_waits_enter_answers_it_and_only_status_help_cancel_estop_run(self):
         agent = self.start()
@@ -412,21 +518,25 @@ class ConsoleCommandTests(AgentCase):
         self.said(f"job t ({job_id}) running, waits: swap the tubes")
         self.said("liquid used: oil 0/4000 uL")
         self.assertEqual([job.name for job in agent.jobs.values()], ["t"])          # no setup queued
-        lines.put("\n")
+        lines.put(f"continue {job_id}\n")                                           # continue works meanwhile
+        self.said(f"job t ({job_id}) continued")
         self.assertEqual(self.wait(job_id)["result"], True)
 
     def test_bad_input_says_so_and_the_reader_goes_on(self):
         agent = self.start()
         lines, reader = self.type_in(agent)
         for typed, said in (("frobnicate", "no command 'frobnicate'; type help"),
-                            ("stepped --pressures 790,410", "stepped: a step is three values"),
-                            ("stepped --hold x", "stepped: argument"), ('wash --ipa "300', "closing quotation"),
-                            ("view --help", "--minutes MINUTES"), ("cancel", "no job runs")):
+                            ("stepped --pressures 790,410", "stepped: argument --pressures: a step is three values"),
+                            ("stepped --hold x", "stepped: argument --hold: not 'x'"), ('wash --ipa "300', "closing quotation"),
+                            ("stepped --hold 2", "stepped: one of the arguments --pressures --flows is required"),
+                            ("view --help", "--minutes MINUTES"), ("cancel", "cancel: no job runs"),
+                            ("continue", "continue: the following arguments are required: JOB"),
+                            ("continue nojob", "continue: no job nojob")):
             lines.put(typed + "\n")
             self.said(said)
         with mock.patch.object(agent, "status", side_effect=RuntimeError("status broke")):
             lines.put("status\n")
-            self.said("status broke; type help for commands")
+            self.said("status: status broke")
         lines.put("help\n")
         self.said("COMMAND --help")
         self.assertTrue(reader.is_alive())
@@ -968,8 +1078,11 @@ class BudgetTests(unittest.TestCase):
         budget.update(second, {0: 0.0, 1: 0.0, 2: 0.0})                   # reconnected: counters from 0
         self.assertEqual(budget.update(second, {0: 7.0, 1: 2.0, 2: 0.0}), ["oil"])
         self.assertEqual((budget.used["oil"], budget.used["m1"]), (11.0, 4.0))
-        with self.assertRaisesRegex(ValueError, "names oil"):
-            parse_budget("water=3")
+        self.assertEqual(budget.as_dict()["source"], "default")
+        budget.reset({"oil": 20.0, "m1": 5.0, "m2": 5.0}, "session 3")           # setup: counters over, baseline kept
+        self.assertEqual((budget.used, budget.tripped, budget.source), ({"oil": 0.0, "m1": 0.0, "m2": 0.0}, [], "session 3"))
+        self.assertEqual(budget.update(second, {0: 9.0, 1: 2.0, 2: 0.0}), [])
+        self.assertEqual(budget.used["oil"], 2.0)
 
 
 if __name__ == "__main__":

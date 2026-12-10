@@ -1,14 +1,15 @@
-"""Built-in rig commands for agent jobs: a job is one line, ``RESULT = rig.stepped(steps=[...])``.
+"""Built-in rig commands for agent jobs: a job is one line, ``RESULT = rig.stepped(steps=[...])``
+(the registered commands of admet.kernel.commands call these with the command line's arguments).
 
 Each command takes the job's context (the service, its folder, ``check()``, the liquid budget and
 a way to ask the person at the rig) and leaves the rig as it found it: fluidics and camera
 disconnected, the chip at rest after a stepped run or a session setup, every channel at 0 after
-a wash. The session setup keeps on the rig the reference pressures and rest pressures later runs use.
+a wash. The session setup keeps on the rig the reference pressures and rest pressures later runs
+use, and the liquid budget the kernel counts against.
 """
 
 from __future__ import annotations
 
-import argparse
 import contextlib
 import functools
 import json
@@ -26,6 +27,7 @@ from admet.guards import Guard, GuardTrip, checks_for, gray
 REST = (37.0, 25.0, 40.0)                 # mbar, oil/M1/M2: the chip at rest without a session
 CHANNELS = 3
 NAMES = ("L", "M1", "M2")
+BUDGET_NAMES = ("oil", "m1", "m2")        # the liquid budget's channels, as the kernel names them
 UI_ONLY = {"camera_index", "camera_nerd_mode", "camera_preview_off_recording", "camera_video_fps"}
 MEAN_S = 5.0                              # the stretch of each step its means cover, s
 LEAD_S, TAIL_S = 1.0, 3.0                 # recorded before the first step and after rest, s
@@ -44,6 +46,7 @@ class Context:
     budget: Any = None
     wait_for_user: Callable[..., bool] = _ask
     simulated: bool = False                   # simulated fluidics for every command (admet serve --simulated)
+    keep_video: bool = False                  # the job's recordings keep their video after the full analysis
 
 
 def bind(context: Context) -> SimpleNamespace:
@@ -56,96 +59,6 @@ def bind(context: Context) -> SimpleNamespace:
         rest=functools.partial(rest, service),
         rest_check=functools.partial(rest_check, service), corrections=functools.partial(rig_corrections, service),
         readings=functools.partial(readings, service))
-
-
-# -- the commands as one-line jobs, for tools/rig.py and the agent's console -------------------------
-JOB_COMMANDS = ("stepped", "run-reference", "wash", "setup", "view")
-
-
-def triples(text: str) -> list[tuple[float, float, float]]:
-    """Steps of three values from text like o,m1,m2;o,m1,m2."""
-    steps = []
-    for part in filter(None, (p.strip() for p in text.split(";"))):
-        values = tuple(float(v) for v in part.split(","))
-        if len(values) != 3:
-            raise ValueError(f"a step is three values, oil,m1,m2, not {part!r}")
-        steps.append(values)
-    if not steps:
-        raise ValueError("no steps given")
-    return steps
-
-
-def add_job_commands(sub: Any, *, reference_name: str = "run-reference") -> list[argparse.ArgumentParser]:
-    """The built-in commands that run as a job, each a parser of SUB; their parsers."""
-    s = sub.add_parser("stepped", help="steps of three pressures or flows, one recording, back to rest")
-    given = s.add_mutually_exclusive_group(required=True)
-    given.add_argument("--pressures", help='mbar per step, oil,m1,m2: "790,410,520;790,360,470"')
-    given.add_argument("--flows", help='uL/min per step, oil,m1,m2: "300,40,40;300,60,60"')
-    s.add_argument("--hold", type=float, default=10.0, help="s each step is held (default 10)")
-    s.add_argument("--method", default="caps", choices=("caps", "outline"), help="live QC method (default caps)")
-    s.add_argument("--label", default="stepped", help="the recording's label")
-    s.add_argument("--no-record", action="store_true", help="no camera, no recording")
-    s.add_argument("--guards", action=argparse.BooleanOptionalAction, default=True,
-                   help="the run guards: the drift check (by pressure), the camera, frame rate, QC and fluidics checks (default on)")
-    a = sub.add_parser(reference_name, help="the session's reference pressures held and recorded, back to rest")
-    a.add_argument("--hold", type=float, default=30.0, help="s the reference is held (default 30)")
-    a.add_argument("--method", default="caps", choices=("caps", "outline"), help="live QC method (default caps)")
-    a.add_argument("--label", default="reference", help="the recording's label")
-    a.add_argument("--no-record", action="store_true", help="no camera, no recording")
-    a.add_argument("--guards", action=argparse.BooleanOptionalAction, default=True,
-                   help="the run guards (default on)")
-    w = sub.add_parser("wash", help="IPA, wait for empty tubes, air to dry, then every channel at 0")
-    w.add_argument("--ipa", default="300,80,80", help="IPA flows, uL/min, oil,m1,m2 (default 300,80,80)")
-    w.add_argument("--ipa-s", type=float, default=60.0, help="s of IPA (default 60)")
-    w.add_argument("--dry", default="2000,2000,2000", help="drying pressures, mbar (default 2000,2000,2000)")
-    w.add_argument("--dry-s", type=float, default=120.0, help="s of drying (default 120)")
-    u = sub.add_parser("setup", help="the session: camera, priming, reference and rest pressures")
-    u.add_argument("--prime", default="100,50,50", help="priming flows, uL/min, oil,m1,m2 (default 100,50,50)")
-    u.add_argument("--reference", default="300,40,40", help="reference flows, uL/min (default 300,40,40)")
-    u.add_argument("--reference-s", type=float, default=15.0, help="s the reference flows are held (default 15)")
-    u.add_argument("--position-min", type=float, default=10.0, help="min the full-sensor window stays (default 10)")
-    u.add_argument("--roi-min", type=float, default=10.0, help="min the region window stays (default 10)")
-    u.add_argument("--prime-timeout-min", type=float, default=10.0, help="min each priming wait lasts (default 10)")
-    u.add_argument("--no-camera", action="store_true", help="skip the camera position and its check")
-    u.add_argument("--no-camera-check", action="store_true", help="skip the camera check after the reference")
-    v = sub.add_parser("view", help="the chip at rest and a live window on the rig's screen")
-    v.add_argument("--minutes", type=float, default=3.0, help="min the window stays (default 3)")
-    v.add_argument("--method", default="caps", choices=("caps", "outline"), help="live QC method (default caps)")
-    return [s, a, w, u, v]
-
-
-def command_script(name: str, args: argparse.Namespace) -> str:
-    """The one-line job the built-in command NAME is, with ARGS as its parser of add_job_commands gave them."""
-    if name == "stepped":
-        mode, steps = ("flow", triples(args.flows)) if args.flows else ("pressure", triples(args.pressures))
-        given = f"steps={steps!r}, mode={mode!r}, hold_s={args.hold!r}, qc_method={args.method!r}, label={args.label!r}"
-        if args.no_record:
-            given += ", record=False"
-        if not args.guards:
-            given += ", guards=False"
-        return f"RESULT = rig.stepped({given})\n"
-    if name == "wash":
-        return (f"RESULT = rig.wash(ipa_flows={triples(args.ipa)[0]!r}, ipa_s={args.ipa_s!r}, "
-                f"dry_pressures={triples(args.dry)[0]!r}, dry_s={args.dry_s!r})\n")
-    if name == "view":
-        return f"RESULT = rig.view(minutes={args.minutes!r}, qc_method={args.method!r})\n"
-    if name == "setup":
-        given = (f"prime_flows={triples(args.prime)[0]!r}, reference_flows={triples(args.reference)[0]!r}, "
-                 f"reference_s={args.reference_s!r}, position_min={args.position_min!r}, roi_min={args.roi_min!r}, "
-                 f"prime_timeout_s={args.prime_timeout_min * 60!r}")
-        if args.no_camera:
-            given += ", camera=False"
-        elif args.no_camera_check:
-            given += ", camera_check=False"
-        return f"RESULT = rig.session_setup({given})\n"
-    if name in ("run-reference", "reference"):
-        given = f"hold_s={args.hold!r}, qc_method={args.method!r}, label={args.label!r}"
-        if args.no_record:
-            given += ", record=False"
-        if not args.guards:
-            given += ", guards=False"
-        return f"RESULT = rig.reference({given})\n"
-    raise ValueError(f"{name} is no built-in command")
 
 
 # -- the rig's settings ------------------------------------------------------------------------------
@@ -369,13 +282,20 @@ def stepped(context: Context, steps: list, *, mode: str = "pressure", hold_s: fl
             qc_method: str = "caps", qc_burst_frames: int = 16, qc_window_s: float = 5.0,
             camera_size: tuple[int, int] | None = (320, 80), rest_pressures: tuple[float, ...] | None = None,
             label: str = "stepped", guards: bool | dict[str, Any] = True, guard_window_s: float = GUARD_WINDOW_S,
-            simulated: bool | None = None) -> dict[str, Any]:
+            collect: list[int] | None = None, simulated: bool | None = None) -> dict[str, Any]:
     """Each step's three values (pressures in mbar, or flows in µL/min) held for HOLD_S, in one
     recording with live QC from a second before the first step to a few seconds after rest; the
     chip back at rest whatever happens. A step "A" is the session's reference pressures, and the
     rest is the session's unless given (REST without a session). Each step's means over its last
     5 s, the rest check and the recording's facts. Where each step was goes to the job's steps.json
     (see write_steps).
+
+    COLLECT names the steps (1-based) whose droplets are collected into the CLEAN vessel; every
+    other phase (the lead-in, the drift check, warm-ups, the other steps, the rest) is WASTE. The
+    console then says the vessel at every phase change, from the step's number alone (a pause or a
+    repeated step never shifts it), and a loud line when the vessel must be switched; each step's
+    ``collected`` goes to steps.json and the collected steps and time to the result. Without it
+    nothing is said.
 
     GUARDS (on by default; a dict overrides the checks, see guards.checks_for): the run guards'
     worker (Guard) watches the walls, the camera's frame rate, the live QC and the fluidics against
@@ -401,14 +321,37 @@ def stepped(context: Context, steps: list, *, mode: str = "pressure", hold_s: fl
     pauses: list[dict[str, Any]] = []
     drift: dict[str, Any] | None = None
     guard: Guard | None = None
+    if collect is not None:
+        collect = sorted({int(n) for n in collect})
+        if any(n < 1 or n > len(steps) for n in collect):
+            raise ValueError(f"collect names steps 1 to {len(steps)}, not {collect}")
     if guards:
         checks = checks_for(session(service), guards if isinstance(guards, dict) else None)
         guard = Guard(context, checks, mode=mode, record=record, rest_pressures=rest_pressures,
                       session_walls=_session_walls(service, camera_size) if record else None)
     fluidics = rested = False
     origin: datetime | None = None
+    vessel: list[str] = []                    # the vessel under the outlet, the last one said
     print(f"stepped: {len(steps)} steps of {hold_s:g} s by {mode} ({unit}), rest at {list(rest_pressures)} mbar"
-          + ("" if guards else ", no guards"))
+          + ("" if guards else ", no guards")
+          + (f", steps {', '.join(map(str, collect))} collected into the CLEAN vessel" if collect else ""))
+
+    def announce(phase: str, kind: str | None) -> None:
+        """PHASE's vessel said when collecting: a loud switch line first when KIND (CLEAN or WASTE)
+        is not the vessel under the outlet; None for the end."""
+        if collect is None:
+            return
+        if kind is not None and vessel and kind != vessel[-1]:
+            print(f"##### NOW switch to the {kind} vessel #####")
+        if kind is not None:
+            vessel.append(kind)
+        print(f"##### {phase} #####")
+
+    def step_vessel(number: int) -> tuple[str, str]:
+        """The line announcing step NUMBER's vessel, and the vessel."""
+        if collect is not None and number in collect:
+            return f"step {number}: CLEAN vessel (collect)", "CLEAN"
+        return f"step {number}: WASTE vessel", "WASTE"
 
     def start_segment() -> None:
         service.run("acquisition", "start_recording", {"recording_label": label, "include_video": True})
@@ -466,6 +409,7 @@ def stepped(context: Context, steps: list, *, mode: str = "pressure", hold_s: fl
         if guard is not None:
             guard.start()
         _hold(context, 1.0)
+        announce("WASTE vessel under the outlet", "WASTE")
         if record:
             origin = datetime.now()
             start_segment()
@@ -482,14 +426,17 @@ def stepped(context: Context, steps: list, *, mode: str = "pressure", hold_s: fl
                 if guard is not None:
                     guard.check()
                 if warm:
+                    announce("warm-up: WASTE vessel", "WASTE")
                     print(f"warm-up: {WARMUP_S:g} s at step {number}'s values, then the step from its start")
                     guard.begin("warmup", values, number)
                     apply(service, values)
                     _hold(context, WARMUP_S, guard)
+                announce(*step_vessel(number))
                 started_at = datetime.now()
                 origin = origin or started_at
                 timed.append({"name": f"step {number}", "mode": mode, "values": list(values), "started_at": started_at,
-                              "segment": len(segments) or None})
+                              "segment": len(segments) or None}
+                             | ({"collected": number in collect} if collect is not None else {}))
                 started = True
                 if guard is not None:
                     guard.begin("step", values, number)
@@ -517,6 +464,7 @@ def stepped(context: Context, steps: list, *, mode: str = "pressure", hold_s: fl
         rest(service, rest_pressures)
         rested = True
         print(f"rest at {list(rest_pressures)} mbar")
+        announce("done: remove the vessel", None)
         _hold(context, TAIL_S if record else 1.0)
         if guard is not None:                     # the rest check: held until the pressures are there, or it warns
             end = time.monotonic() + guard.hold("rest")
@@ -555,6 +503,10 @@ def stepped(context: Context, steps: list, *, mode: str = "pressure", hold_s: fl
               "recording": kept[-1] | ({"segments": kept} if len(kept) > 1 else {}) if record else None}
     if guard is not None:
         result |= {"drift": drift, "pauses": pauses, "guard_events": guard.events}
+    if collect is not None:
+        collected = [t for t in timed if t.get("collected") and "ended_at" in t]
+        result |= {"collected_steps": collect,
+                   "collected_s": round(sum((t["ended_at"] - t["started_at"]).total_seconds() for t in collected), 2)}
     return result
 
 
@@ -591,6 +543,8 @@ def write_steps(out: Path, timed: list[dict[str, Any]], origin: datetime | None,
             entry["segment"] = step.get("segment")
         if step.get("interrupted"):
             entry["interrupted"] = step["interrupted"]
+        if "collected" in step:
+            entry["collected"] = bool(step["collected"])
         document.setdefault("steps", []).append(entry)
     if several:
         document.setdefault("segments", []).extend({"label": label, **segment} for segment in segments)
@@ -826,7 +780,7 @@ def session_reference(service: Any) -> tuple[float, ...]:
     """The session's reference pressures, mbar oil/M1/M2."""
     pressures = session(service).get("reference_pressures")
     if not pressures:
-        raise ValueError("the rig has no session: run tools/rig.py setup first")
+        raise ValueError("the rig has no session: run setup first")
     return tuple(float(v) for v in pressures)
 
 
@@ -855,21 +809,25 @@ def session_setup(context: Context, *, position_min: float = 10.0, roi_min: floa
                   reference_s: float = 15.0, mean_s: float = 5.0, settle_s: float = 20.0,
                   correct_timeout_s: float = 300.0, channel_width_um: float | None = None, camera: bool = True,
                   camera_check: bool = True, correct: Callable[[list[float], list[float]], Any] | None = None,
-                  simulated: bool | None = None) -> dict[str, Any]:
+                  budget: tuple[float, ...] | None = None, simulated: bool | None = None) -> dict[str, Any]:
     """The session setup at the rig, phase by phase, each step started by the person there:
     the camera placed (full sensor, then the 320×80 region with its walls), each channel primed
     before and after the tubing goes on the chip, the reference flows held to read their pressures,
     zero flow to read the rest pressures, the region checked again (the tubing may have moved the
-    chip), the rest pressures corrected by hand, and the chip left at them. The
-    session goes to agent.db (a cut-short one too, with its state), setup.json and the result;
-    the camera's region and the optics to the rig's settings. On any error or cancel the
+    chip), the rest pressures corrected by hand beside the liquid in the reservoirs (BUDGET, µL
+    oil/M1/M2, prefilled with the kernel's limits when not given), and the chip left at them. The
+    session goes to agent.db (a cut-short one too, with its state), setup.json and the result, the
+    liquid as ``budget`` in its details; the camera's region and the optics to the rig's settings;
+    the kernel's budget is reset to the liquid, its counters started over. On any error or cancel the
     chip ends at zero flow and rest pressures when known, else at 0 mbar; camera and fluidics are
     released. CAMERA False skips the camera, CAMERA_CHECK False only its second check,
-    CORRECT(measured, reference) replaces the window."""
+    CORRECT(measured, reference) replaces the window: the rest pressures, or a dict with ``rest``
+    and ``budget``."""
     service = context.service
     record: dict[str, Any] = {"started_at": datetime.now().isoformat(timespec="seconds"), "phases": []}
     fluidics = done = False
     known: list[float] | None = None
+    liquid: list[float] | None = None
     state, notes = "failed", ""
 
     def phase(number: int, text: str) -> None:
@@ -905,8 +863,9 @@ def session_setup(context: Context, *, position_min: float = 10.0, roi_min: floa
             record["optics"] = optics or record["optics"]
         else:
             print("camera check: skipped")
-        phase(8, "rest pressures by hand")
-        final = _correct_rest(context, measured, record["reference"]["pressures"], correct, correct_timeout_s)
+        phase(8, "rest pressures by hand, the liquid in the reservoirs")
+        final, liquid = _correct_rest(context, measured, record["reference"]["pressures"],
+                                      _prefilled_budget(context, budget), correct, correct_timeout_s)
         known = final
         set_pressures(service, tuple(final))
         print(f"rest at {_row(final).strip()} mbar")
@@ -915,6 +874,7 @@ def session_setup(context: Context, *, position_min: float = 10.0, roi_min: floa
         print(f"rest check: {check['pressures']} vs {check['target']} mbar: {'ok' if check['all_ok'] else 'OFF'}")
         record["rest"] = {"measured": measured, "final": final, "edited": final != measured, "check": check,
                           "settled": record["reference"].pop("settled")}
+        record["budget"] = liquid
         phase(9, "session saved")
         done, state = True, "done"
     except BaseException as exc:
@@ -938,8 +898,26 @@ def session_setup(context: Context, *, position_min: float = 10.0, roi_min: floa
                     if done:
                         raise
                     print("setup: the cut-short session could not be kept")
-    print(f"setup: reference {record['reference']['pressures']} mbar, rest {record['rest']['final']} mbar")
+    if context.budget is not None and liquid is not None:
+        context.budget.reset(dict(zip(BUDGET_NAMES, liquid)), f"session {record['id']}")
+    print(f"setup: reference {record['reference']['pressures']} mbar, rest {record['rest']['final']} mbar, "
+          f"liquid {_row(liquid).strip()} uL (the budget's counters start over)")
     return record
+
+
+def _prefilled_budget(context: Context, budget: tuple[float, ...] | None) -> list[float]:
+    """The liquid the setup's window starts with: BUDGET as given, else the kernel's limits, else the default."""
+    if budget is not None:
+        values = [float(v) for v in budget]
+    elif context.budget is not None:
+        values = [float(context.budget.limits.get(name, 0.0)) for name in BUDGET_NAMES]
+    else:
+        from admet.agent import DEFAULT_BUDGET
+
+        values = [float(DEFAULT_BUDGET[name]) for name in BUDGET_NAMES]
+    if len(values) != CHANNELS:
+        raise ValueError("the budget is three values, uL: oil, M1, M2")
+    return values
 
 
 def _keep_session(context: Context, record: dict[str, Any]) -> int:
@@ -1087,25 +1065,34 @@ def _reference(context: Context, flows: tuple[float, ...], seconds: float, mean_
             [float(p) for p in measured["pressures"]])
 
 
-def _correct_rest(context: Context, measured: list[float], reference_pressures: list[float],
-                  correct: Callable[[list[float], list[float]], Any] | None, timeout_s: float) -> list[float]:
-    """The rest pressures as the person at the rig leaves them: a window on the rig, or typed in
-    the agent's console without one, or CORRECT; the measured ones when cancelled."""
-    print(f"rest measured {_row(measured).strip()} mbar; reference {_row(reference_pressures).strip()} mbar")
+def _correct_rest(context: Context, measured: list[float], reference_pressures: list[float], liquid: list[float],
+                  correct: Callable[[list[float], list[float]], Any] | None,
+                  timeout_s: float) -> tuple[list[float], list[float]]:
+    """The rest pressures and the liquid in the reservoirs as the person at the rig leaves them: a
+    window on the rig (the rest to edit beside the reference, LIQUID to edit), or typed in the
+    agent's console without one, or CORRECT; the measured rest and LIQUID when cancelled."""
+    print(f"rest measured {_row(measured).strip()} mbar; reference {_row(reference_pressures).strip()} mbar; "
+          f"liquid in the reservoirs {_row(liquid).strip()} uL")
     if correct is not None:
         answer = correct(list(measured), list(reference_pressures))
     else:
         try:
-            answer = _rest_window(measured, reference_pressures, timeout_s, context.check)
+            answer = _rest_window(measured, reference_pressures, liquid, timeout_s, context.check)
         except _NoWindow as exc:
             print(f"no window on the rig ({exc}): type them in the agent's console")
-            answer = _rest_typed(context, timeout_s)
-    final = [float(v) for v in answer] if answer else list(measured)
+            answer = {"rest": _rest_typed(context, timeout_s), "budget": _budget_typed(context, liquid, timeout_s)}
+    rest_given, liquid_given = (answer.get("rest"), answer.get("budget")) if isinstance(answer, dict) else (answer, None)
+    final = [float(v) for v in rest_given] if rest_given else list(measured)
     if len(final) != CHANNELS:
         raise ValueError("the rest pressures are three values: oil, M1, M2")
     final = _not_below_zero(final, "rest")
     print(f"rest pressures {'set by hand' if final != list(measured) else 'as measured'}: {_row(final).strip()} mbar")
-    return final
+    budget = [float(v) for v in liquid_given] if liquid_given else list(liquid)
+    if len(budget) != CHANNELS or any(v < 0 for v in budget):
+        raise ValueError("the liquid in the reservoirs is three values, uL, none below 0: oil, M1, M2")
+    print(f"liquid in the reservoirs {'set by hand' if budget != list(liquid) else 'as prefilled'}: "
+          f"{_row(budget).strip()} uL")
+    return final, budget
 
 
 def _not_below_zero(pressures: list[float], what: str) -> list[float]:
@@ -1123,30 +1110,34 @@ class _NoWindow(Exception):
 
 REST_WINDOW = r"""
 import json, sys, tkinter as tk
-names, measured, reference = json.loads(sys.argv[1])
+names, measured, reference, liquid = json.loads(sys.argv[1])
 root = tk.Tk()
-root.title("admet session: rest pressures")
+root.title("admet session: rest pressures, liquid in the reservoirs")
 try:
     root.attributes("-topmost", True)
 except Exception:
     pass
-for column, text in enumerate(("channel", "rest mbar", "reference mbar")):
+for column, text in enumerate(("channel", "rest mbar", "reference mbar", "liquid in the reservoirs, µL")):
     tk.Label(root, text=text, padx=8).grid(row=0, column=column)
-fields = []
+fields, liquids = [], []
 for i, name in enumerate(names):
     tk.Label(root, text=name).grid(row=i + 1, column=0)
     fields.append(tk.StringVar(value=f"{measured[i]:.1f}"))
     tk.Entry(root, textvariable=fields[-1], width=9).grid(row=i + 1, column=1, padx=8, pady=2)
     tk.Label(root, text=f"{reference[i]:.1f}").grid(row=i + 1, column=2)
-status = tk.Label(root, text="OK keeps these, Cancel the measured ones")
-status.grid(row=len(names) + 1, column=0, columnspan=3)
-answer = {"values": None}
+    liquids.append(tk.StringVar(value=f"{liquid[i]:g}"))
+    tk.Entry(root, textvariable=liquids[-1], width=9).grid(row=i + 1, column=3, padx=8, pady=2)
+status = tk.Label(root, text="OK keeps these, Cancel the measured rest and the liquid as shown")
+status.grid(row=len(names) + 1, column=0, columnspan=4)
+answer = {"values": None, "budget": None}
 def ok(*_):
     try:
-        answer["values"] = [float(v.get()) for v in fields]
+        values = [float(v.get()) for v in fields]
+        budget = [float(v.get()) for v in liquids]
     except ValueError:
-        status.config(text="each one a number, mbar")
+        status.config(text="each one a number: mbar, and µL")
         return
+    answer.update(values=values, budget=budget)
     root.destroy()
 tk.Button(root, text="OK", command=ok, width=8).grid(row=len(names) + 2, column=1, pady=6)
 tk.Button(root, text="Cancel", command=root.destroy, width=8).grid(row=len(names) + 2, column=2, pady=6)
@@ -1157,18 +1148,19 @@ print(json.dumps(answer))
 """
 
 
-def _rest_window(measured: list[float], reference_pressures: list[float], timeout_s: float,
-                 check: Callable[[], None]) -> list[float] | None:
+def _rest_window(measured: list[float], reference_pressures: list[float], liquid: list[float], timeout_s: float,
+                 check: Callable[[], None]) -> dict[str, list[float] | None] | None:
     """A small window on the rig, in a process of its own (Tk must never live in the agent: torn
     down from another thread it aborts the whole process): the rest pressures to edit, the
-    reference ones to read. OK gives the edited ones; Cancel, closing it or the timeout None."""
+    reference ones to read, the LIQUID in the reservoirs to edit. OK gives the edited ones as
+    ``rest`` and ``budget``; Cancel, closing it or the timeout None."""
     import json
     import subprocess
     import sys
 
     try:
-        child = subprocess.Popen([sys.executable, "-c", REST_WINDOW, json.dumps([list(NAMES), list(measured),
-                                                                                  list(reference_pressures)])],
+        child = subprocess.Popen([sys.executable, "-c", REST_WINDOW,
+                                  json.dumps([list(NAMES), list(measured), list(reference_pressures), list(liquid)])],
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     except OSError as exc:
         raise _NoWindow(str(exc)) from exc
@@ -1187,17 +1179,30 @@ def _rest_window(measured: list[float], reference_pressures: list[float], timeou
     if child.returncode != 0:
         raise _NoWindow((err or "").strip().splitlines()[-1] if (err or "").strip() else f"exit {child.returncode}")
     try:
-        values = json.loads(out.strip().splitlines()[-1])["values"]
-    except (ValueError, IndexError, KeyError, TypeError) as exc:
+        answer = json.loads(out.strip().splitlines()[-1])
+        values, budget = answer["values"], answer.get("budget")
+    except (ValueError, IndexError, KeyError, TypeError, AttributeError) as exc:
         raise _NoWindow(f"no answer from the window: {exc}") from exc
-    return [float(v) for v in values] if values else None
+    if not values:
+        return None
+    return {"rest": [float(v) for v in values], "budget": [float(v) for v in budget] if budget else None}
 
 
 def _rest_typed(context: Context, timeout_s: float) -> list[float] | None:
     """The rest pressures typed in the agent's console as oil,M1,M2; None for a bare Enter."""
+    return _typed_triple(context, "rest pressures: type oil,M1,M2 in mbar and press Enter, "
+                                  "or just Enter to keep the measured ones", "mbar", timeout_s)
+
+
+def _budget_typed(context: Context, liquid: list[float], timeout_s: float) -> list[float] | None:
+    """The liquid in the reservoirs typed in the agent's console as oil,M1,M2 in µL; None for a bare Enter."""
+    return _typed_triple(context, f"liquid in the reservoirs: type oil,M1,M2 in uL and press Enter, "
+                                  f"or just Enter to keep {_row(liquid).strip()}", "uL", timeout_s)
+
+
+def _typed_triple(context: Context, question: str, unit: str, timeout_s: float) -> list[float] | None:
     while True:
-        text = context.wait_for_user("rest pressures: type oil,M1,M2 in mbar and press Enter, "
-                                     "or just Enter to keep the measured ones", timeout_s, answer=True)
+        text = context.wait_for_user(question, timeout_s, answer=True)
         if not isinstance(text, str) or not text.strip():
             return None
         try:
@@ -1206,7 +1211,7 @@ def _rest_typed(context: Context, timeout_s: float) -> list[float] | None:
             values = []
         if len(values) == CHANNELS:
             return values
-        print(f"{text!r} is not three numbers in mbar, oil,M1,M2")
+        print(f"{text!r} is not three numbers in {unit}, oil,M1,M2")
 
 
 def _place_camera(context: Context, sensor_s: float, roi_s: float, channel_width_um: float | None, *,

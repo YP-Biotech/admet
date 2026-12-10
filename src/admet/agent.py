@@ -1,19 +1,21 @@
-"""The kernel behind admet serve: the rig run from another computer on the local network, one script at a time.
+"""The kernel behind admet serve: the rig run from another computer on the local network, one job at a time.
 
-A job is a Python script sent over HTTP. It runs inside the agent with the rig's ADMET service in
-hand (``service``), a folder of its own for what it writes (``out``), ``check()`` to stop early when
-the job is cancelled, and ``RESULT`` for what it hands back; ``rig`` holds the built-in commands
-(admet.rig_commands) and ``wait_for_user(message)`` waits for the person at the rig to press Enter
+A job is a Python script sent over HTTP, or a registered command with its arguments (admet.kernel.commands)
+which becomes the one-line script ``RESULT = command("stepped", ...)``. It runs inside the agent with the
+rig's ADMET service in hand (``service``), a folder of its own for what it writes (``out``), ``check()``
+to stop early when the job is cancelled, and ``RESULT`` for what it hands back; ``rig`` holds the built-in
+commands (admet.rig_commands) and ``wait_for_user(message)`` waits for the person at the rig to press Enter
 in the agent's console or for ``POST /jobs/<id>/continue``. Its printed lines and the warnings of
 its log come back with it; the agent's whole log, each request included, goes to agent/agent.log in
 the home. Every request carries the agent's token; every job is kept with its script. A line typed
-in the agent's console while no job waits is a command (``help`` lists them): the built-in jobs
-of tools/rig.py, sent as ordinary jobs, and status, cancel and estop, so the rig works without
-the network too.
+in the agent's console while no job waits is a command (``help`` lists them from the registry): the
+rig's commands, sent as ordinary jobs, and status, cancel and estop, so the rig works without the
+network too. A command that needs the rig is refused on an analysis-only kernel.
 
 The liquid budget is the agent's, not the script's: it counts what the flow sensors deliver on each
 channel and, once a channel has given its share, zeroes every channel, stops the job and refuses
-any job after it. After each job every video the job recorded, once encoded, becomes a grid of 128
+any job after it. Its limits come from the latest session's setup (details.budget), else the default,
+and setup resets them. After each job every video the job recorded, once encoded, becomes a grid of 128
 of its frames, denser towards its start and end, each frame tinted green where the live QC passed
 then; a video that gives no grid stays, and the job's warnings say so. Everything else the run wrote
 stays. Each run the job recorded leaves, in its folder and copied to the job's, its grid, data.csv
@@ -24,7 +26,8 @@ Each video with a grid is then measured in full, every frame, by a thread of its
 priority and only while no job runs: a job that starts pauses it within a frame, and it goes on once
 the job has ended. It leaves report2.png (the full analysis against the live QC, droplet size as
 L/w), tracks.csv, steps.csv (when the job's steps.json says where its steps were) and analysis.json
-beside the run's other files, and the video is removed (unless the agent keeps videos); a video
+beside the run's other files, and the video is removed (unless the agent keeps videos, or the job asked
+to keep its own); a video
 whose analysis fails stays. The analysis goes in chunks of 20 s of video, each kept in the run's
 .analysis folder once measured: an agent that stops (Ctrl+C, a crash) loses the chunk under way
 only, and a video left unmeasured is measured from its last kept chunk once the agent starts again.
@@ -67,7 +70,7 @@ ENABLE_EXTENDED_FLAGS = 0x80
 ENCODE_WAIT_S = 600.0                             # the least time a run's recordings get to finish encoding
 ENCODE_BYTES_PER_S = 10e6                         # a slow encode, for the wait a large recording gets
 LOG_BYTES, LOG_FILES = 5_000_000, 5                # agent.log rotated at this size, this many kept
-ALWAYS_TYPED = ("help", "status", "cancel", "estop")   # console commands that work while a job waits
+ALWAYS_TYPED = ("help", "status", "cancel", "estop", "continue")   # console commands that work while a job waits
 ANALYSIS_SAY_S = 5.0                              # the least time between two progress lines of an analysis
 ANALYSIS_YIELD_S = 30.0                           # the longest a starting job waits for the analysis to pause
 ANALYSIS_STOP_S = 10.0                            # the longest a stopping agent waits for the analysis to leave
@@ -83,16 +86,25 @@ class AnalysisStopped(BaseException):
 
 
 class Budget:
-    """What each channel may still deliver, µL, counted from the sensors' volumes as they rise."""
+    """What each channel may still deliver, µL, counted from the sensors' volumes as they rise.
+    SOURCE says where the limits came from: "default", "session 4" (its setup), "given"."""
 
-    def __init__(self, limits: dict[str, float]) -> None:
+    def __init__(self, limits: dict[str, float], source: str = "default") -> None:
         self.limits = dict(limits)
+        self.source = source
         self.used = {name: 0.0 for name in limits}
         self._last: dict[int, float] = {}
         self._source: Any = None
         self.tripped: list[str] = []
         self.on_hold = False
         self.lock = threading.Lock()
+
+    def reset(self, limits: dict[str, float], source: str) -> None:
+        """New LIMITS from SOURCE, the counters started over; what the sensors read so far stays the baseline."""
+        with self.lock:
+            self.limits, self.source = dict(limits), source
+            self.used = {name: 0.0 for name in self.limits}
+            self.tripped = []
 
     @contextlib.contextmanager
     def paused(self) -> Any:
@@ -129,7 +141,7 @@ class Budget:
         with self.lock:
             return {name: {"limit_ul": self.limits[name], "used_ul": round(self.used[name], 2),
                            "left_ul": round(max(0.0, self.limits[name] - self.used[name]), 2)} for name in self.limits} \
-                | {"tripped": list(self.tripped)}
+                | {"tripped": list(self.tripped), "source": self.source}
 
 
 @dataclass
@@ -153,6 +165,7 @@ class Job:
     answer: str = ""                              # the line typed with the Enter that let the job go on
     runs: list[str] = field(default_factory=list)                     # the runs it recorded
     analysis: dict[str, dict[str, Any]] = field(default_factory=dict)  # each video's full analysis, by run
+    keep_video: bool = False                      # its recordings keep their video after the full analysis
 
     def summary(self, *, lines: int = 200) -> dict[str, Any]:
         files = sorted(p.name for p in self.folder.iterdir() if p.is_file()) if self.folder.is_dir() else []
@@ -160,7 +173,7 @@ class Job:
                 "submitted_at": self.submitted_at,
                 "started_at": self.started_at, "ended_at": self.ended_at, "error": self.error,
                 "result": self.result, "output": self.output[-lines:], "files": files, "thumbnails": self.thumbnails,
-                "warnings": self.warnings, "runs": self.runs,
+                "warnings": self.warnings, "runs": self.runs, "keep_video": self.keep_video,
                 "analysis": {key: dict(entry) for key, entry in list(self.analysis.items())}}
 
     @classmethod
@@ -175,7 +188,7 @@ class Job:
                    submitted_at=str(data.get("submitted_at") or ""), started_at=str(data.get("started_at") or ""),
                    ended_at=str(data.get("ended_at") or ""), thumbnails=list(data.get("thumbnails") or []),
                    warnings=list(data.get("warnings") or []), runs=list(data.get("runs") or []),
-                   analysis=dict(data.get("analysis") or {}))
+                   analysis=dict(data.get("analysis") or {}), keep_video=bool(data.get("keep_video")))
 
     def save(self) -> None:
         (self.folder / "job.json").write_text(json.dumps(self.summary(lines=OUTPUT_LINES), indent=1, default=str),
@@ -264,6 +277,13 @@ def say(text: str) -> None:
     _CONSOLE.put(f"[{datetime.now():%H:%M:%S}] {text}\n")
 
 
+def console_to(console: Console) -> Console:
+    """CONSOLE takes the agent's lines from now on (a one shot shows the job's output itself); the one before."""
+    global _CONSOLE
+    before, _CONSOLE = _CONSOLE, console
+    return before
+
+
 def quick_edit_off() -> bool:
     """QuickEdit switched off in the agent's Windows console, so a click in it selects nothing and
     never pauses the agent; whether it was. Nothing elsewhere, or without a console."""
@@ -307,6 +327,27 @@ class _Lines(io.TextIOBase):
         return len(text)
 
 
+class _JobStdout:
+    """sys.stdout while a job runs: what the job's threads print goes to the job's output; the main
+    thread (a one-shot client following the job from this process, a GUI front) keeps the stdout
+    there was."""
+
+    def __init__(self, original: Any, lines: _Lines) -> None:
+        self.original, self.lines = original, lines
+
+    def write(self, text: str) -> int:
+        if threading.current_thread() is threading.main_thread():
+            return self.original.write(text) if self.original is not None else 0
+        return self.lines.write(text)
+
+    def flush(self) -> None:
+        if self.original is not None:
+            self.original.flush()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.original, name)
+
+
 class _LogLines(logging.Handler):
     def __init__(self, job: Job) -> None:
         super().__init__(logging.WARNING)
@@ -318,20 +359,7 @@ class _LogLines(logging.Handler):
         del self.job.output[:-OUTPUT_LINES]
 
 
-CONSOLE_COMMANDS = ("help", "status", "jobs", "sessions", "setup", "reference", "stepped", "wash", "view",
-                    "cancel", "estop")
-CONSOLE_HELP = """commands typed here, each run with Enter (a job waiting for you takes Enter or its answer first):
-  status                          the liquid used, the session, the job under way, the analysis queue
-  jobs                            the last jobs and their state
-  sessions [--limit N]            the session setups kept, newest first
-  setup [--no-camera ...]         the session: camera, priming, reference, rest
-  reference [--hold S]            the session's reference pressures held and recorded, back to rest
-  stepped --pressures "o,m1,m2;..." | --flows "o,m1,m2;..." [--hold S --method caps|outline --label L]
-  wash [--ipa o,m1,m2 --ipa-s S --dry o,m1,m2 --dry-s S]
-  view [--minutes N --method caps|outline]
-  cancel                          cancel the job under way
-  estop                           every channel to zero, the job stopped
-  COMMAND --help                  a command's options"""
+CONSOLE_HEADER = "commands typed here, each run with Enter (a job waiting for you takes Enter or its answer first):"
 
 
 class ConsoleError(Exception):
@@ -350,15 +378,13 @@ class _ConsoleParser(argparse.ArgumentParser):
 
 
 def console_parser() -> argparse.ArgumentParser:
-    """The commands typed in the agent's console; those that run a job parse as tools/rig.py's do."""
-    from admet.rig_commands import add_job_commands
+    """The commands typed in the agent's console: every registered command, as the CLI parses it, and help."""
+    from admet.kernel import commands
 
     parser = _ConsoleParser(prog="agent", add_help=False)
     sub = parser.add_subparsers(dest="command", required=True)
-    add_job_commands(sub, reference_name="reference")
-    for name in ("help", "status", "jobs", "cancel", "estop"):
-        sub.add_parser(name)
-    sub.add_parser("sessions").add_argument("--limit", type=int, default=10)
+    commands.add_parsers(sub)
+    sub.add_parser("help")
     return parser
 
 
@@ -448,13 +474,18 @@ def _clock(seconds: float) -> str:
 
 
 class Agent:
+    """The kernel on HOME. RIG says whether it serves a rig (instruments found, or simulated), None when
+    not probed; a command that needs the rig is refused only when RIG is False. BUDGET given wins over
+    the latest session's and the default."""
+
     def __init__(self, home: Any, token: str, budget: dict[str, float] | None = None, *, keep_videos: bool = False,
-                 simulated: bool = False) -> None:
+                 simulated: bool = False, rig: bool | None = None) -> None:
         from admet.core.service import Admet
 
         if not token or len(token) < 8:
             raise ValueError("the agent needs a token of 8 characters at least")
         self.home, self.token, self.keep_videos, self.simulated = home, token, keep_videos, simulated
+        self.rig = True if simulated else rig
         self.encode_wait = ENCODE_WAIT_S
         self.service = Admet(home=home.root)
         if simulated:
@@ -462,7 +493,7 @@ class Agent:
             from admet.engines.acquisition.camera.simulated import simulated_pylon
 
             self.service.engine("acquisition").camera = Camera(pylon_module=simulated_pylon())
-        self.budget = Budget(budget or DEFAULT_BUDGET)
+        self.budget = Budget(budget, "given") if budget else self._session_budget()
         self.jobs: dict[str, Job] = {}
         self.jobs_dir = Path(home.root) / "agent" / "jobs"
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
@@ -480,13 +511,28 @@ class Agent:
         self.analysing: Analysis | None = None
         self._recover_analyses()
 
+    def _session_budget(self) -> Budget:
+        """The budget the latest session's setup left (details.budget), else the default."""
+        from admet.rig_commands import SessionStore
+
+        with contextlib.suppress(Exception):
+            latest = SessionStore.of(self.service).latest()
+            saved = ((latest or {}).get("details") or {}).get("budget")
+            if latest and saved and len(saved) == len(CHANNELS):
+                return Budget(dict(zip(CHANNELS.values(), (float(v) for v in saved))), f"session {latest['id']}")
+        return Budget(DEFAULT_BUDGET, "default")
+
+    def can_run(self, found: Any) -> bool:
+        """Whether the registered command FOUND runs on this kernel: a rig's command needs the rig."""
+        return not found.needs or self.rig is not False
+
     # -- jobs ------------------------------------------------------------------------------------
-    def submit(self, script: str, name: str = "") -> Job:
+    def submit(self, script: str, name: str = "", *, keep_video: bool = False) -> Job:
         if self.budget.tripped:
-            raise RuntimeError(f"the liquid budget is spent on {', '.join(self.budget.tripped)}; restart admet serve "
-                               f"once the reservoirs are refilled")
+            raise RuntimeError(f"the liquid budget is spent on {', '.join(self.budget.tripped)}; once the reservoirs "
+                               f"are refilled, setup sets the new budget (or restart admet serve)")
         job_id = f"{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:6]}"
-        job = Job(job_id, name or job_id, script, self.jobs_dir / job_id)
+        job = Job(job_id, name or job_id, script, self.jobs_dir / job_id, keep_video=keep_video)
         job.folder.mkdir(parents=True)
         (job.folder / "script.py").write_text(script, encoding="utf-8")
         self.jobs[job_id] = job
@@ -495,6 +541,35 @@ class Agent:
             self._queue.append(job)
             self._wake.notify()
         return job
+
+    def submit_command(self, name: str, args: dict[str, Any], job_name: str = "") -> Job:
+        """The registered job command NAME with ARGS (as JSON gives them, or Python values) as a job;
+        ValueError for arguments the command does not take, RuntimeError when this kernel cannot run it."""
+        from admet.kernel import commands
+
+        found = commands.get(name)
+        if not found.job:
+            raise ValueError(f"{name} is not a job: it runs at once")
+        if not self.can_run(found):
+            raise RuntimeError(f"{name} needs the {found.needs}: this kernel is analysis only (no instruments); "
+                               "start admet serve at the rig, or with --simulated")
+        valid = found.validate(args)
+        return self.submit(found.job_script(valid), job_name or name, keep_video=bool(valid.get("keep_video")))
+
+    def run_service(self, name: str, args: dict[str, Any]) -> list[str]:
+        """The registered service command NAME run now with ARGS; its result as lines for the console."""
+        from admet.kernel import commands
+
+        found = commands.get(name)
+        if found.job:
+            raise ValueError(f"{name} runs as a job")
+        result = found(self, **args)
+        return found.show(result) if found.show is not None else [json.dumps(_plain(result))]
+
+    def help_lines(self) -> list[str]:
+        from admet.kernel import commands
+
+        return [CONSOLE_HEADER, *commands.help_lines(self.can_run)]
 
     def cancel(self, job_id: str) -> Job:
         job = self.jobs[job_id]
@@ -526,17 +601,21 @@ class Agent:
                 say(f"{exc}; type help for commands")
 
     def typed(self, line: str, parser: argparse.ArgumentParser | None = None) -> None:
-        """A line typed in the agent's console: the waiting job's answer, or a command run."""
+        """A line typed in the agent's console: the waiting job's answer, or a command run (a job
+        command submitted as ``console-<name>``, a service command run now and its lines said)."""
+        from admet.kernel import commands
+
         text = line.strip()
         first = text.split()[0] if text else ""
+        names = set(commands.COMMANDS) | {"help"}
         job = self.current
-        if job is not None and job.waiting and first not in CONSOLE_COMMANDS:
+        if job is not None and job.waiting and first not in names:
             job.answer = text
             job.proceed.set()
             return
         if not text:
             return
-        if first not in CONSOLE_COMMANDS:
+        if first not in names:
             say(f"no command {first!r}; type help for commands")
             return
         if job is not None and job.waiting and first not in ALWAYS_TYPED:
@@ -549,64 +628,19 @@ class Agent:
             for row in str(exc).rstrip().splitlines():
                 say(row)
             return
-        name = args.command
-        if name == "help":
-            for row in CONSOLE_HELP.splitlines():
+        if args.command == "help":
+            for row in self.help_lines():
                 say(row)
-        elif name == "status":
-            self._say_status()
-        elif name == "jobs":
-            for found in list(self.jobs.values())[-10:]:
-                say(f"  {found.id} {found.name:<20} {found.state}" + (f", waits: {found.waiting}" if found.waiting else ""))
-            if not self.jobs:
-                say("no jobs yet")
-        elif name == "sessions":
-            from admet.rig_commands import SessionStore
-
-            kept = SessionStore.of(self.service).list(args.limit)
-            for found in kept:
-                say(f"  {found['id']:>4} {found['started_at']} {found['state']:<9} job {found['job_id']}  "
-                    f"reference {found['reference_pressures']} mbar  rest {found['rest_final']} mbar")
-            if not kept:
-                say("no sessions kept yet")
-        elif name == "cancel":
-            if job is None:
-                say("no job runs")
+            return
+        found = commands.get(args.command)
+        try:
+            if found.job:
+                self.submit_command(found.name, found.given(args), f"console-{found.name}")
             else:
-                self.cancel(job.id)
-                say(f"job {job.name} ({job.id}) cancelled")
-        elif name == "estop":
-            if job is not None:
-                job.cancel.set()
-            say(f"emergency stop: {_plain(self.estop('emergency stop typed in the agent console'))}")
-        else:
-            from admet.rig_commands import command_script
-
-            try:
-                self.submit(command_script(name, args), f"console-{name}")
-            except (ValueError, RuntimeError) as exc:
-                say(f"{name}: {exc}")
-
-    def _say_status(self) -> None:
-        status = self.status()
-        budget = status["budget"]
-        used = ", ".join(f"{name} {spent['used_ul']:g}/{spent['limit_ul']:g} uL" for name, spent in budget.items()
-                         if isinstance(spent, dict))
-        say(f"liquid used: {used}" + (f"; spent on {', '.join(budget['tripped'])}, jobs refused" if budget["tripped"]
-                                      else "") + ("; paused" if budget["paused"] else ""))
-        found = status["session"]
-        say(f"session {found['id']} of {found['started_at']}: reference {found['reference_pressures']} mbar, "
-            f"rest {found['rest_final']} mbar" if found else "no session set up yet")
-        job = self.current
-        say((f"job {job.name} ({job.id}) {job.state}" + (f", waits: {job.waiting}" if job.waiting else ""))
-            if job else "no job runs")
-        if status["queued"]:
-            say(f"{len(status['queued'])} job(s) queued")
-        analysis = status["analysis"]
-        under_way = analysis["current"]
-        say(f"analysis: {analysis['queued']} video(s) queued"
-            + (f"; {under_way['run']}/{under_way['video']} at {under_way['progress']:g}%"
-               + (" (paused)" if under_way["paused"] else "") if under_way else ""))
+                for row in self.run_service(found.name, found.given(args)):
+                    say(row)
+        except (ValueError, RuntimeError) as exc:
+            say(f"{found.name}: {exc}")
 
     def estop(self, reason: str) -> dict[str, Any]:
         try:
@@ -628,15 +662,15 @@ class Agent:
                 raise Cancelled("cancelled")
 
         def wait_for_user(message: str, timeout_s: float | None = None, *, answer: bool = False) -> Any:
-            """Wait for the person at the rig: Enter in the agent's console or `rig.py continue`.
+            """Wait for the person at the rig: Enter in the agent's console or `admet continue`.
             Whether they answered before TIMEOUT_S; with ANSWER, the line they typed (None when not)."""
             job.proceed.clear()
             job.answer = ""
             job.waiting = message
             say("=" * 72)
             say(f">>> {job.name} waits: {message}")
-            say(f">>> type the answer and press Enter here, or from the Mac: tools/rig.py continue {job.id} 'ANSWER'"
-                if answer else f">>> press Enter here, or from the Mac: tools/rig.py continue {job.id}")
+            say(f">>> type the answer and press Enter here, or from another computer: admet continue {job.id} 'ANSWER'"
+                if answer else f">>> press Enter here, or from another computer: admet continue {job.id}")
             say("=" * 72)
             print(f"waiting: {message}")
             end = time.monotonic() + timeout_s if timeout_s is not None else None
@@ -651,17 +685,18 @@ class Agent:
                 job.waiting = ""
 
         from admet import rig_commands
+        from admet.kernel import commands
 
-        namespace = {"__name__": "__job__", "service": self.service, "out": job.folder, "check": check,
-                     "budget": self.budget, "wait_for_user": wait_for_user, "RESULT": None}
-        namespace["rig"] = rig_commands.bind(rig_commands.Context(self.service, job.folder, check, self.budget,
-                                                                  wait_for_user, self.simulated))
+        context = rig_commands.Context(self.service, job.folder, check, self.budget, wait_for_user, self.simulated,
+                                       keep_video=job.keep_video)
+        namespace = commands.namespace(context)
         handler = _LogLines(job)
         logging.getLogger("admet").addHandler(handler)
+        original, proxy = sys.stdout, _JobStdout(sys.stdout, _Lines(job))
+        sys.stdout = proxy
         state = "failed"                                   # the job ends once its recordings are settled
         try:
-            with contextlib.redirect_stdout(_Lines(job)):
-                exec(compile(job.script, f"{job.name}.py", "exec"), namespace)
+            exec(compile(job.script, f"{job.name}.py", "exec"), namespace)
             job.result, state = _plain(namespace.get("RESULT")), "done"
         except (Cancelled, rig_commands.RunStopped) as exc:
             state, job.error = "cancelled", str(exc)
@@ -669,8 +704,11 @@ class Agent:
             job.error = "".join(traceback.format_exception(exc))[-4000:]
             job.output.append(job.error)
         finally:
+            if sys.stdout is proxy:
+                sys.stdout = original
             logging.getLogger("admet").removeHandler(handler)
             job.ended_at = datetime.now().isoformat(timespec="seconds")
+            job.keep_video = job.keep_video or context.keep_video
             try:
                 job.thumbnails = self._settle_videos(job, runs_before, started)
             except Exception as exc:
@@ -679,7 +717,7 @@ class Agent:
             job.state = state
             job.save()
             used = ", ".join(f"{name} {spent['used_ul']:g}/{spent['limit_ul']:g} uL"
-                             for name, spent in self.budget.as_dict().items() if name != "tripped")
+                             for name, spent in self.budget.as_dict().items() if isinstance(spent, dict))
             reason = f": {job.error.strip().splitlines()[-1]}" if job.error else ""
             say(f"job {job.name} {job.state} after {time.time() - started:.1f} s{reason}; liquid used {used}")
 
@@ -740,7 +778,7 @@ class Agent:
             made += [f"{prefix}{grid.name}" for grid in grids]
             for video in measured:
                 self._queue_analysis(Analysis(folder.name, folder, video, "" if len(videos) == 1 else f"{video.stem}.",
-                                              job, prefix, self.keep_videos))
+                                              job, prefix, self.keep_videos or job.keep_video))
         return made
 
     def _wait_for_encodes(self, folder: Path) -> dict[str, str]:
@@ -980,7 +1018,7 @@ class Agent:
                     job = self.jobs.get(job_id)
                     prefix = "" if job is None or len(job.runs) <= 1 else f"{folder.name}."
                 self._queue_analysis(Analysis(folder.name, folder, video, stem, job, prefix,
-                                              self.keep_videos))
+                                              self.keep_videos or (job is not None and job.keep_video)))
                 say(f"analysis of {folder.name}/{video.name} queued: left unmeasured when the agent last stopped")
 
     def watch_budget(self) -> None:
@@ -1015,6 +1053,8 @@ class Agent:
             session = latest and {k: latest[k] for k in ("id", "started_at", "reference_pressures", "rest_final")}
         return {"budget": self.budget.as_dict() | {"paused": self.budget.on_hold}, "session": session,
                 "current": current.id if current else None, "waiting": current.waiting if current else "",
+                "job": {"id": current.id, "name": current.name, "state": current.state, "waiting": current.waiting}
+                if current else None, "rig": self.rig,
                 "queued": [j.id for j in self._queue], "state": _plain(state),
                 "analysis": self.analysis_status(),
                 "jobs": [{"id": j.id, "name": j.name, "state": j.state} for j in list(self.jobs.values())[-20:]]}
@@ -1168,6 +1208,11 @@ def handler_for(agent: Agent) -> type[BaseHTTPRequestHandler]:
             try:
                 if parts == ["status"]:
                     return self._send(200, agent.status())
+                if parts == ["commands"]:
+                    from admet.kernel import commands
+
+                    return self._send(200, [found.describe() | {"available": agent.can_run(found)}
+                                            for found in commands.commands()])
                 if parts == ["sessions"]:
                     from admet.rig_commands import SessionStore
 
@@ -1203,8 +1248,20 @@ def handler_for(agent: Agent) -> type[BaseHTTPRequestHandler]:
             try:
                 if parts == ["jobs"]:
                     body = self._body()
-                    job = agent.submit(str(body.get("script") or ""), str(body.get("name") or ""))
+                    if body.get("command"):
+                        job = agent.submit_command(str(body["command"]), dict(body.get("args") or {}),
+                                                   str(body.get("name") or ""))
+                    else:
+                        job = agent.submit(str(body.get("script") or ""), str(body.get("name") or ""),
+                                           keep_video=bool(body.get("keep_video")))
                     return self._send(201, {"id": job.id})
+                if len(parts) == 2 and parts[0] == "commands":
+                    from admet.kernel import commands
+
+                    found = commands.get(parts[1])
+                    if found.job:
+                        return self._send(400, {"error": f"{found.name} runs as a job: POST /jobs with command and args"})
+                    return self._send(200, _plain(found(agent, **dict(self._body().get("args") or {}))))
                 if len(parts) == 3 and parts[0] == "jobs" and parts[2] == "cancel":
                     return self._send(200, agent.cancel(parts[1]).summary())
                 if len(parts) == 3 and parts[0] == "jobs" and parts[2] == "continue":
@@ -1215,6 +1272,8 @@ def handler_for(agent: Agent) -> type[BaseHTTPRequestHandler]:
                     return self._send(200, _plain(agent.estop("emergency stop asked for over the network")))
             except KeyError:
                 return self._send(404, {"error": "no such job"})
+            except ValueError as exc:
+                return self._send(400, {"error": str(exc)})
             except RuntimeError as exc:
                 return self._send(409, {"error": str(exc)})
             self._send(404, {"error": f"nothing at {self.path}"})
@@ -1222,21 +1281,16 @@ def handler_for(agent: Agent) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
+def start(agent: Agent) -> None:
+    """The agent's worker, its budget watch and its analysis started, each a daemon thread."""
+    for target, name in ((agent.worker, "AgentWorker"), (agent.watch_budget, "AgentBudget"),
+                         (agent.analyser, "AgentAnalysis")):
+        threading.Thread(target=target, name=name, daemon=True).start()
+
+
 def serve(agent: Agent, host: str = "0.0.0.0", port: int = 8765) -> ThreadingHTTPServer:
     """The agent's server, its worker, its budget watch and its analysis started; the server, for shutting down."""
     server = ThreadingHTTPServer((host, port), handler_for(agent))
-    for target, name in ((agent.worker, "AgentWorker"), (agent.watch_budget, "AgentBudget"),
-                         (agent.analyser, "AgentAnalysis"), (server.serve_forever, "AgentHTTP")):
-        threading.Thread(target=target, name=name, daemon=True).start()
+    start(agent)
+    threading.Thread(target=server.serve_forever, name="AgentHTTP", daemon=True).start()
     return server
-
-
-def parse_budget(text: str) -> dict[str, float]:
-    """oil=4000,m1=700,m2=700 as limits, µL; a name left out keeps its default."""
-    limits = dict(DEFAULT_BUDGET)
-    for part in filter(None, (p.strip() for p in str(text or "").split(","))):
-        name, _, value = part.partition("=")
-        if name.strip() not in limits:
-            raise ValueError(f"a budget names oil, m1 and m2, not {name.strip()!r}")
-        limits[name.strip()] = float(value)
-    return limits
