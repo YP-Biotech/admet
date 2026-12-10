@@ -133,7 +133,7 @@ class ExperimentTests(unittest.TestCase):
             store = ExperimentStore(tmp)
             experiment = Experiment.from_json(DESIGN, taken=store.codes())
             store.save(experiment)
-            self.assertTrue((Path(tmp) / "control.db").is_file())
+            self.assertTrue((Path(tmp) / "admet.db").is_file())
             self.assertEqual(store.load(experiment.code).to_json(), experiment.to_json())
             with self.assertRaises(LookupError):
                 store.load("ZZZ")

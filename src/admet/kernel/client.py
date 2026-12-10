@@ -5,7 +5,9 @@ this process for the call.
 Each job's files go to ``rig_jobs/<session>_<YYYYmmdd_HHMMSS>/<name>_<job id>/``: ``setup`` and
 ``admet exec session NAME`` start a session folder, ``rig_jobs/.current_session`` keeps the one later
 jobs go into, and the first job without one starts ``session_<time>``. ``fetch`` finds a job's folder
-wherever it already is under the root (the old flat ``rig_jobs/<id>/`` too).
+wherever it already is under the root (the old flat ``rig_jobs/<id>/`` too). The files a job lists
+are its own (job.json, script.py, what its script wrote) and its run's (steps.json, data.csv, the
+grids and reports, the full analysis), the kernel serving the run's from the run's folder.
 """
 
 from __future__ import annotations

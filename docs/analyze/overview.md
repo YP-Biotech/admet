@@ -16,10 +16,10 @@ uv run --extra analyze admet analyze --host 127.0.0.1 --home /srv/admet
 |---|---|---|
 | `--host` | `0.0.0.0` | Address to listen on; the default is every interface |
 | `--port` | `8080` | Port to listen on |
-| `--home` | `ADMET_HOME` or `~/.admet` | The admet home whose data folder is watched and whose `analyze/` room holds the registry and the results |
+| `--home` | `ADMET_HOME` or `~/.admet` | The admet home whose `runs/` folder is watched and whose `analyze/` room holds the registry and the results |
 
-Analyze watches the home's data folder from the start, so every run the rig
-recorded is listed without a step of your own. It keeps its own room in the home:
+Analyze watches the home's `runs/` folder from the start, so every run the rig
+recorded is listed without a step of your own, under its word. It keeps its own room in the home:
 `analyze/registry.json` lists the folders it watches and every file it knows with
 its sample name, engine and settings;
 `analyze/results/` holds one folder per file and detection settings, named by a

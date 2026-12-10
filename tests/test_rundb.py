@@ -128,12 +128,12 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class ControlDatabaseTests(unittest.TestCase):
-    """Every run of a data folder in its control.db; each finished one sealed into its folder as run.db."""
+class HomeDatabaseTests(unittest.TestCase):
+    """Every run of a home in its admet.db; each finished one sealed into its folder as run.db."""
 
     def test_two_runs_keep_their_records_and_timelines_apart_and_seal_alone(self):
         with tempfile.TemporaryDirectory() as tmp:
-            database = Path(tmp) / "control.db"
+            database = Path(tmp) / "admet.db"
             first, second = rundb.locator(database, "20261126_140000_a"), rundb.locator(database, "20261126_141500_b")
             rundb.write_record(first, {"run_id": "a"})
             rundb.write_record(second, {"run_id": "b"})
@@ -164,7 +164,7 @@ class ControlDatabaseTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             store = RunStore(tmp)
             run = store.begin({"plan_id": "p", "tag": "oil 3", "operation_id": "run_json_protocol"})
-            self.assertTrue(run.ref.startswith(str(Path(tmp) / "control.db")))
+            self.assertTrue(run.ref.startswith(str(Path(tmp) / "admet.db")))
             run.update(state="executing")
             self.assertFalse(run.sealed_path.exists())                   # still going: nothing sealed
             run.update(state="completed")

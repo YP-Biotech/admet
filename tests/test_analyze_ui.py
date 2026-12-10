@@ -226,7 +226,7 @@ class RegistryTests(unittest.TestCase):
 
             view._add_root(data)
 
-            at = f"{run.run_id[9:11]}:{run.run_id[11:13]}"
+            at = "10:00"                                                                   # the record's time, not the folder's
             self.assertEqual([row.sample_id for row in view.matrix], ["", ""])             # nothing written over
             self.assertEqual([row.name for row in view.matrix], ["Oil 3_rep1", "Oil 3_rep2"])   # built: protocol, replicate
             self.assertEqual([(row.protocol, row.run_time[11:], row.replicate) for row in view.matrix],
@@ -595,11 +595,11 @@ class ResultsTickTests(unittest.TestCase):
             plots = view._run_plots()
 
             self.assertEqual([plot.run_dir for plot in plots], [str(first.path.resolve()), str(second.path.resolve())])
-            self.assertEqual([plot.label[:3] for plot in plots], ["oil", "wat"])
+            self.assertEqual([plot.label for plot in plots], [f"{first.run_id} · oil", f"{second.run_id} · water"])
             self.assertEqual(list(plots[1].files), [Path(names[0]).stem])               # the step the rig measured
             self.assertEqual(plots[1].files[Path(names[0]).stem][0], view.matrix[1].name)
             view.matrix[0].active = False
-            self.assertEqual([plot.label[:3] for plot in view._run_plots()], ["wat"])      # unticked: not drawn
+            self.assertEqual([plot.label for plot in view._run_plots()], [f"{second.run_id} · water"])   # unticked: not drawn
             self.assertEqual(view._result_sections(), ["aggregated", "live"])
             view.matrix[1].live_plotted = False
             self.assertEqual(view._run_plots(), [])                                        # the live tick off: not drawn

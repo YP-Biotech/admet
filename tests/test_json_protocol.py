@@ -298,7 +298,7 @@ class JsonProtocolTests(unittest.TestCase):
                 self.assertTrue(all(c["requested_flow_ul_min"] in (None, 0)
                                     for c in observation["channels"]))
                 completed = admet.planned_protocols()["plans"][0]
-                run_dir = Path(tmp) / "data" / "runs" / completed["run_id"]
+                run_dir = Path(tmp) / "runs" / completed["run_id"]
                 summary = rundb.read_record(run_dir / "run.db")
                 self.assertEqual(summary["state"], "completed")
                 self.assertTrue((run_dir / summary["artifacts"]["timeline"]).is_file())
@@ -313,7 +313,7 @@ class JsonProtocolTests(unittest.TestCase):
         # wrote its outdated file list back over the newer one.
         with tempfile.TemporaryDirectory() as tmp:
             admet = Admet(home=tmp)
-            path = admet.home.data_dir
+            path = admet.home.root
             try:
                 admet.do("connect_fluidics", {"simulated": True})
                 admet.do("apply_corrections", {})
@@ -344,7 +344,7 @@ class JsonProtocolTests(unittest.TestCase):
             self.assertEqual(reopened, saved)
             with patch.object(second, "engine_action", side_effect=AssertionError("setter")):
                 plan = second.plan_protocol_file(path=saved["path"])
-            path = second.home.data_dir / "plans" / f"{plan['plan_id']}.json"
+            path = second.home.root / "plans" / f"{plan['plan_id']}.json"
             self.assertFalse(path.exists())
             second.cancel_protocol_plan(plan_id=plan["plan_id"])
             self.assertFalse(path.exists())

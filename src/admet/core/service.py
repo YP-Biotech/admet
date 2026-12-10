@@ -5,8 +5,10 @@ The desktop and Python callers share this service; neither needs to know
 which files a recording creates or where those files belong.
 
 Core owns the home. An engine is handed the paths it writes to and never
-chooses them: only core knows the home's data folder, and an engine picking its
+chooses them: only core knows the home's runs folder, and an engine picking its
 own would write somewhere nothing lists -- data on disk nothing can find again.
+A recording goes into a run: the run of the job under way (begin_job; its first
+recording opens the run, the next ones attach to it), else a run of its own.
 
     admet = Admet()                       # ~/.admet, or ADMET_HOME
     admet.run("acquisition", "connect_fluidics", {"simulated": True})
@@ -27,6 +29,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from admet.core import rundb
 from admet.core.engine import ActionSpec, action_spec
 from admet.core.clock import now_iso as _now_iso
 from admet.core.home import AdmetHome
@@ -179,7 +182,9 @@ class Admet:
         self._engines: dict[str, Any] = {}
         self._marks: dict[str, Any] = {}
         self.home = (home if isinstance(home, AdmetHome) else AdmetHome.resolve(home)).ensure()
-        self.runs = RunStore(self.home.data_dir)
+        self.runs = RunStore(self.home.root)
+        self.runs.rebuild()
+        self._job: dict[str, Any] | None = None          # the job under way and the run it opened
         self._protocol_plans: dict[str, dict[str, Any]] = {}
         self._executing_plan_id: str | None = None
         self._run_artifacts: dict[str, Any] = {}
@@ -192,7 +197,7 @@ class Admet:
 
     # -- the rig's settings ----------------------------------------------------
     def rig(self) -> dict[str, Any]:
-        """The rig's settings, from the home's rig.json."""
+        """The rig's settings, from the home's admet.db."""
         return self.home.rig()
 
     def update_rig(self, **changes: Any) -> dict[str, Any]:
@@ -221,14 +226,38 @@ class Admet:
     def protocol_store(self):
         from admet.core.protocol_store import ProtocolStore
 
-        return ProtocolStore(self.home.data_dir)
+        return ProtocolStore(self.home.root)
 
     @property
     def experiments(self):
         """The experiments designed on this home, each a table of runs with their ids."""
         from admet.core.experiments import ExperimentStore
 
-        return ExperimentStore(self.home.data_dir)
+        return ExperimentStore(self.home.root)
+
+    # -- the job under way ------------------------------------------------------
+    def begin_job(self, job_id: str) -> None:
+        """JOB_ID runs from now on: its first recording opens its run, the next ones attach to it."""
+        self._job = {"id": job_id, "runs": []}
+
+    def end_job(self) -> list[str]:
+        """The job is over; the runs it opened (one at most)."""
+        job, self._job = self._job, None
+        return list(job["runs"]) if job else []
+
+    def job_run(self) -> Run | None:
+        """The run of the job under way, once it recorded; None before, and without a job."""
+        if self._job and self._job["runs"]:
+            return self.runs.open(self._job["runs"][-1])
+        return None
+
+    def _run_facts(self) -> dict[str, Any]:
+        """What a new run's record carries of the rig: the session's id, the camera and the optics in force."""
+        from admet.core.sessions import SessionStore
+
+        latest = SessionStore.of(self).latest() or {}
+        rig = self.rig()
+        return {"session": latest.get("id"), "camera": rig.get("camera"), "optics": rig.get("optics")}
 
 
     @property
@@ -273,7 +302,8 @@ class Admet:
         return self.plan_protocol("run_json_protocol", {"protocol": load(path)})
 
     def describe_home(self) -> dict[str, Any]:
-        return {"home": str(self.home.root), "control": str(self.home.control_dir), "data": str(self.home.data_dir),
+        return {"home": str(self.home.root), "database": str(self.home.database), "runs": str(self.home.runs_dir),
+                "jobs": str(self.home.jobs_dir), "logs": str(self.home.logs_dir),
                 "analyze": str(self.home.analyze_dir), "rig": self.rig()}
 
     # -- engines ------------------------------------------------------------
@@ -577,7 +607,7 @@ class Admet:
         plan["executed_at"] = _now_iso()
         self._executing_plan_id = plan_id
         try:
-            run = self.runs.begin(plan)                    # the run's folder, its record holding the plan
+            run = self.runs.begin(plan, facts=self._run_facts())    # the run's folder, its record holding the plan
             plan["run_id"] = run.run_id
             self._run_artifacts[plan_id] = {"run": run, "artifacts": {}, "recording": False}
             if plan["operation_id"] == "run_json_protocol":
@@ -1053,7 +1083,7 @@ class Admet:
         }
 
     def _job_metadata(self) -> dict[str, Any]:
-        return {"home": str(self.home.root), "workdir": str(self.home.data_dir)}
+        return {"home": str(self.home.root), "workdir": str(self.home.runs_dir)}
 
     def _allocate_outputs(self, job: RunJob, spec: ActionSpec) -> RunJob:
         """Decide where this action's files go, before it is allowed to write."""
@@ -1062,10 +1092,9 @@ class Admet:
         label = str(job.settings.get("recording_label") or job.id)
         if self.runs.exists(label):                       # a protocol's run records into its own folder
             run, recording_id = self.runs.open(label), label
-        else:                                             # a recording started by hand is a run of its own
-            run = self.runs.begin_recording(label)
-            recording_id = f"{run.name}_{time.strftime('%Y%m%d_%H%M%S')}"
-            run.update(recording_id=recording_id)
+        else:
+            run = self._recording_run(label)
+            recording_id = run.attach()                   # <word>-<n>: the run's next segment
         targets = {"video": run.path / f"{recording_id}.avi", "timeline": run.ref}
         missing = set(spec.outputs) - set(targets)
         if missing:
@@ -1075,11 +1104,23 @@ class Admet:
         metadata = {**job.metadata, "recording_id": recording_id, "recording_label": label, "run_id": run.run_id}
         return replace(job, outputs={name: targets[name] for name in spec.outputs}, metadata=metadata)
 
+    def _recording_run(self, label: str) -> Run:
+        """The run a recording goes into: the job's, opened by its first recording, else a run of its own."""
+        if self._job is None:
+            return self.runs.begin_recording(label, facts=self._run_facts())
+        if not self._job["runs"]:
+            run = self.runs.begin_command(self._job["id"], label, facts=self._run_facts())
+            self._job["runs"].append(run.run_id)
+            return run
+        return self.runs.open(self._job["runs"][-1])
+
     def _keep_recording(self, recording: dict[str, Any] | None) -> None:
-        """What the recording left behind goes into its run's record, named within the folder."""
+        """What the recording left behind goes into its run's record, named within the folder: one of
+        the run's recordings, and the latest."""
         if not recording:
             return
         from admet.core.rundb import locate
+        from admet.core.runs import RECORDED
 
         _database, run_id = locate(str(recording.get("timeline") or ""))
         if run_id is None:
@@ -1090,12 +1131,20 @@ class Admet:
         kept = {**recording, "context": self.run_context()}
         if kept.get("video_path"):
             kept["video_path"] = Path(str(kept["video_path"])).name
+        elif kept.get("output_dir") and kept.get("recording_id"):
+            kept["video_path"] = f"{kept['recording_id']}.avi"     # still encoding: named now, marked encoded later
         if kept.get("timeline"):
             kept["timeline"] = RECORD                    # the run's timeline: in its run.db once sealed
-        fields: dict[str, Any] = {"recording": kept}
-        if run.read().get("kind") == "recording":
-            fields.update(state="completed", stopped_at=_now_iso())
-        run.update(**fields)
+
+        def add(record: dict[str, Any]) -> dict[str, Any]:
+            recordings = [item for item in record.get("recordings") or [] if isinstance(item, dict)]
+            record["recordings"] = [*recordings, kept]
+            record["recording"] = kept
+            if record.get("kind") in RECORDED:
+                record.update(state="completed", stopped_at=_now_iso())
+            return record
+
+        run._changed(rundb.update_record(run.ref, add))
 
     def _register(self, spec: ActionSpec, result: RunResult) -> None:
         """Put what the action produced into its run's record, so it can be found."""

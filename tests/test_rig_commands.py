@@ -16,6 +16,7 @@ from admet import guards, rig_commands
 from admet.agent import Budget, Cancelled
 from admet.core.home import AdmetHome
 from admet.core.service import Admet
+from admet.kernel.words import session_words
 from admet.rig_commands import REST, Context, SessionStore, rate_hz, rig_corrections
 
 
@@ -328,7 +329,8 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(saved["reference_pressures"], result["reference"]["pressures"])
         self.assertEqual([r["channel"] for r in saved["prime2"]], ["L", "M1", "M2"])
         self.assertTrue(saved["details"]["rest"]["edited"])
-        self.assertEqual(store.path, Path(self.service.home.control_dir) / "agent.db")
+        self.assertEqual(store.path, self.service.home.database)
+        self.assertIn(saved["id"], session_words())                       # a session's id is a word of its own list
         self.assertNotIn("session", self.service.rig())
         self.assertEqual(rig_commands.session_rest(self.service), (30.0, 20.0, 35.0))
         self.assertEqual(json.loads((self.out / "setup.json").read_text())["rest"]["final"], [30.0, 20.0, 35.0])

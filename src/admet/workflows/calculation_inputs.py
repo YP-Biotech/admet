@@ -1,6 +1,6 @@
 """Read-only run inputs, event windows and trace integration.
 
-A calculation reads one run in control.db: its record for the protocol, the execution, the
+A calculation reads one run in admet.db: its record for the protocol, the execution, the
 events and the measurements, its timeline for the readings. A result records a digest of each
 input, so a later change to either marks it outdated.
 """
@@ -25,7 +25,7 @@ RECORD_INPUT = "record"
 
 
 def recording_path(directory, summary=None):
-    """Where the run's timeline is, when it has one: its locator in control.db."""
+    """Where the run's timeline is, when it has one: its locator in admet.db."""
     run = Run(directory)
     if not rundb.has_timeline(run.ref) and not (run.read().get("artifacts") or {}).get("timeline"):
         raise ValueError("This run has no fluidics recording")

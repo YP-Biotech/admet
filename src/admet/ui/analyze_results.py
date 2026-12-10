@@ -1256,12 +1256,16 @@ class RunPlot:
 
 
 def run_label(run_dir: str | Path) -> str:
-    """A run folder's name as the screen says it: the name with the run's time, "K7Q-03 16:43"."""
+    """A run as the screen says it: its word, with the run's label from its record when it has one
+    ("otter · Oil 3"); a run of 0.2 by its folder's name with its time, "K7Q-03 16:43"."""
+    from admet.core.rundb import index_of
+    from admet.core.runs import sealed_record
+
     name = Path(run_dir).name
-    stamp, _sep, rest = name.partition("_")
     if len(name) > 15 and name[8] == "_" and name[:8].isdigit() and name[9:15].isdigit():
         return f"{name[16:]} {name[9:11]}:{name[11:13]}"
-    return name
+    label = index_of(sealed_record(run_dir))["label"]
+    return f"{name} · {label}" if label and label != name else name
 
 
 def run_charts(run_dir: str | Path, files: dict[str, tuple[str, SeriesStyle]] | None = None, *,

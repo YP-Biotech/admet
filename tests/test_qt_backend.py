@@ -334,12 +334,12 @@ class DesktopBackendTests(unittest.TestCase):
         self.assertEqual(len(self.backend.call("planned_protocols")["plans"]), 1)
         self.assertNotIn("run_id", current)
         self.assertFalse((Path(self.backend.workdir) / "plans").exists())
-        self.assertFalse((Path(self.backend.workdir) / "runs").exists())
+        self.assertEqual(list((Path(self.backend.workdir) / "runs").iterdir()), [])        # no run until executed
         with self.assertRaises(LookupError):
             self.backend.call("control_protocol", {"action": "execute", "plan_id": first["plan_id"]})
         result = self.backend.call("control_protocol", {
             "action": "execute", "plan_id": current["plan_id"], "timeout_s": 1})
-        self.assertRegex(result["run_id"], r"\d{8}_\d{6}_desktop_test")
+        self.assertRegex(result["run_id"], r"^[a-z]+\d*$")                     # a word names the run
         self.assertNotEqual(result["run_id"], current["plan_id"])
         self.backend.call("control_protocol", {"action": "confirm", "timeout_s": 1})
         completed = self.wait_completed(current["plan_id"])
@@ -359,7 +359,7 @@ class DesktopBackendTests(unittest.TestCase):
         run = Path(self.backend.workdir) / "runs" / completed["run_id"]
         record = rundb.read_record(run / "run.db")
         self.assertEqual((record["tag"], record["condition"]), ("oil 3", "oil"))
-        self.assertTrue(run.name.endswith("_oil_3"))                      # the folder carries the name
+        self.assertEqual(record["name"], "oil_3")                          # the record carries the name, not the folder
         self.assertEqual([(r["name"], r["condition"]) for r in recorded_runs(self.backend.workdir)], [("oil 3", "oil")])
         unnamed = self.backend.preview("experiment_1", definition())
         self.assertEqual((unnamed["tag"], unnamed["condition"]), ("", ""))      # unnamed: the protocol's name, no set

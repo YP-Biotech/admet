@@ -90,13 +90,14 @@ class HomeTests(unittest.TestCase):
 
             admet.do("emergency_stop")
 
-            on_disk = list(admet.home.data_dir.rglob("*.db"))
+            on_disk = list(admet.home.root.rglob("*.db"))
             [run] = admet.runs.list()
             self.assertEqual((run["kind"], run["state"]), ("recording", "completed"))
             record = rundb.read_record(Path(run["directory"]) / "run.db")      # sealed in its folder
             self.assertEqual(record["recording"]["timeline"], "run.db")
-            self.assertEqual(sorted(path.relative_to(admet.home.data_dir).as_posix() for path in on_disk),
-                             ["control.db", f"runs/{run['run_id']}/run.db"])     # every run, and this one sealed
+            self.assertEqual([r["recording_id"] for r in record["recordings"]], [f"{run['run_id']}-1"])
+            self.assertEqual(sorted(path.relative_to(admet.home.root).as_posix() for path in on_disk),
+                             ["admet.db", f"runs/{run['run_id']}/run.db"])       # every run, and this one sealed
 
     def test_a_second_service_on_the_same_home_finds_the_data_unchanged(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -114,6 +115,14 @@ class HomeTests(unittest.TestCase):
 
             self.assertEqual(rundb.read_record(record_path), before)
             self.assertEqual(len(reopened.runs.list()), 1)
+            for part in Path(tmp).glob("admet.db*"):
+                part.unlink()                                                  # the index lost: the folders remain
+
+            rebuilt = Admet(home=tmp)
+
+            self.assertEqual([entry["run_id"] for entry in rebuilt.runs.list()], [run["run_id"]])
+            self.assertEqual(rebuilt.runs.open(run["run_id"]).read(), before)
+            self.assertEqual(rundb.timeline_rows(rebuilt.runs.open(run["run_id"]).ref), rundb.timeline_rows(record_path))
 
     def test_the_home_is_made_with_its_rooms_and_described(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -122,10 +131,11 @@ class HomeTests(unittest.TestCase):
             described = admet.describe_home()
 
             self.assertEqual(described["home"], str(Path(tmp) / "h"))
-            for room in ("control", "data", "analyze"):
+            for room in ("runs", "jobs", "logs"):
                 self.assertTrue((Path(tmp) / "h" / room).is_dir())
-            self.assertEqual(described["rig"], {})
-            self.assertEqual(list(admet.home.data_dir.iterdir()), [])              # nothing until a run
+            self.assertEqual((described["database"], described["runs"], described["rig"]),
+                             (str(Path(tmp) / "h" / "admet.db"), str(Path(tmp) / "h" / "runs"), {}))
+            self.assertEqual(list(admet.home.runs_dir.iterdir()), [])              # nothing until a run
 
 
 class PathOwnershipTests(unittest.TestCase):
@@ -137,10 +147,12 @@ class PathOwnershipTests(unittest.TestCase):
 
             job = engine.jobs[-1]
             self.assertEqual(set(job.outputs), {"video", "timeline"})
-            self.assertTrue(str(job.outputs["video"]).startswith(str(admet.home.data_dir / "runs")))
-            database, run_id = rundb.locate(job.outputs["timeline"])             # the run in control.db
-            self.assertEqual((database, run_id), (admet.home.data_dir / "control.db", job.metadata["run_id"]))
-            self.assertIn("set01", job.metadata["recording_id"])
+            self.assertTrue(str(job.outputs["video"]).startswith(str(admet.home.runs_dir)))
+            database, run_id = rundb.locate(job.outputs["timeline"])             # the run in admet.db
+            self.assertEqual((database, run_id), (admet.home.database, job.metadata["run_id"]))
+            self.assertEqual(job.metadata["recording_id"], f"{run_id}-1")       # the run's first segment
+            self.assertEqual(Path(job.outputs["video"]).name, f"{run_id}-1.avi")
+            self.assertEqual(admet.runs.open(run_id).read()["name"], "set01")
 
     def test_an_action_that_writes_nothing_is_given_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -157,7 +169,7 @@ class PathOwnershipTests(unittest.TestCase):
             admet.run("acquisition", "noop")
 
             self.assertEqual(engine.jobs[-1].metadata["home"], str(admet.home.root))
-            self.assertEqual(engine.jobs[-1].metadata["workdir"], str(admet.home.data_dir))
+            self.assertEqual(engine.jobs[-1].metadata["workdir"], str(admet.home.runs_dir))
 
 
 class AdaptiveVolumeTests(unittest.TestCase):
@@ -342,7 +354,7 @@ class FluidicsOnlyRecordingTests(unittest.TestCase):
             [run] = admet.runs.list()
             recorded = rundb.read_record(Path(run["directory"]) / "run.db")["recording"]
 
-            self.assertEqual([p for p in admet.home.data_dir.rglob("*.avi")], [])
+            self.assertEqual([p for p in admet.home.runs_dir.rglob("*.avi")], [])
             self.assertEqual(recorded["video_path"], "")
             self.assertEqual(recorded["timeline"], "run.db")
 
@@ -374,7 +386,7 @@ class RegistrationTests(unittest.TestCase):
             recording = rundb.read_record(Path(run["directory"]) / "run.db")["recording"]
             self.assertEqual(recording["timeline"], "run.db")
             self.assertEqual(recording["video_path"], f"{recording['recording_id']}.avi")
-            self.assertTrue(recording["recording_id"].startswith("set01_"))
+            self.assertEqual(recording["recording_id"], f"{run['run_id']}-1")
             self.assertTrue((Path(run["directory"]) / recording["video_path"]).is_file())
 
     def test_the_registration_survives_a_reload(self):
@@ -446,10 +458,10 @@ class RealEngineTests(unittest.TestCase):
             admet.run("acquisition", "stop_recording")
             time.sleep(0.3)
 
-            written = [path for path in admet.home.data_dir.rglob("*.db") if path.is_file()]
-            self.assertTrue(written, "the fluidics log should be inside the data folder")
-            self.assertEqual(sorted(path.relative_to(admet.home.data_dir).parts[0] for path in written),
-                             ["control.db", "runs"])                     # every run, and the run sealed in its folder
+            written = [path for path in admet.home.root.rglob("*.db") if path.is_file()]
+            self.assertTrue(written, "the fluidics log should be inside the home")
+            self.assertEqual(sorted(path.relative_to(admet.home.root).parts[0] for path in written),
+                             ["admet.db", "runs"])                       # every run, and the run sealed in its folder
             self.assertEqual(len(admet.runs.list()), 1)
             admet.run("acquisition", "disconnect_fluidics")
 

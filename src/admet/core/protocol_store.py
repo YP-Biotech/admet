@@ -1,4 +1,4 @@
-"""Saved protocol definitions: data/protocols/<name>.json."""
+"""Saved protocol definitions: the home's protocols/<name>.json."""
 
 import json
 from pathlib import Path
@@ -21,7 +21,7 @@ class ProtocolStore:
             raise ValueError("invalid protocol name")
         path = self.root / "protocols" / f"{name}.json"
         if not path.resolve().is_relative_to(self.root.resolve()):
-            raise ValueError("protocol path leaves the data folder")
+            raise ValueError("protocol path leaves the home")
         return path
 
     def save(self, document, *, replace=False):

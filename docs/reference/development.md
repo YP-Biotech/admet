@@ -31,9 +31,10 @@ drivers — check those on the instrument PC.
 
 ```text
 src/admet/
-  app.py          # the admet command: serve, control, analyze, install-sdk
+  app.py          # the admet command: serve, control, analyze, exec, install-sdk
   agent.py        # the kernel behind admet serve: jobs, console, HTTP, the analysis
-  core/           # service, projects, discovery, plans
+  kernel/         # the command registry, the one-shot client, the word lists and ids, the jobs index
+  core/           # the home and its admet.db, runs, sessions, the service, plans
   engines/        # acquisition (Fluigent, camera), OpenCV, Cellpose
   workflows/      # protocol format, calculations, analysis runner
   ui/             # control (Qt) and analyze (NiceGUI)
@@ -41,6 +42,15 @@ templates/        # bundled protocols
 tests/
 docs/             # this site (VitePress)
 ```
+
+## Notices
+
+The ids of runs and sessions are drawn from the Electronic Frontier Foundation's
+short word lists, shipped in `src/admet/kernel/` as `eff_short_wordlist_1.txt`
+(runs) and `eff_short_wordlist_2_0.txt` (sessions), their dice numbers kept as
+downloaded. They are © 2016 Electronic Frontier Foundation, published at
+<https://www.eff.org/dice> under the [Creative Commons Attribution 3.0
+license](https://creativecommons.org/licenses/by/3.0/).
 
 ## Adding a calculation
 

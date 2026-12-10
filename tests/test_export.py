@@ -132,7 +132,7 @@ class ServiceTests(unittest.TestCase):
             server.mkdir()
             admet.set_export_path(f"  {server}  ")
             self.assertEqual(Admet(home=tmp).export_path(), str(server))
-            run = finished_run(admet.home.data_dir)
+            run = finished_run(admet.home.root)
 
             reports = admet.export_runs()
 

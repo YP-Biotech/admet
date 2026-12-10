@@ -146,7 +146,7 @@ class ServeTests(unittest.TestCase):
         self.assertIn(f"  home     {homes[0]} (temporary: deleted when the kernel stops", out)
         self.assertIn(f"  http     http://127.0.0.1:{port}\n", out)
         self.assertIn("  gui      none (--gui control or --gui analyze attaches one)", out)
-        self.assertIn(f"  log      {homes[0]}/agent/agent.log", out)
+        self.assertIn(f"  log      {homes[0]}/logs/agent.log", out)
         self.assertIn("  budget   oil 4000 µL, m1 700 µL, m2 700 µL (from default; setup sets it)\n", out)
         self.assertIn("deleted", out)
 

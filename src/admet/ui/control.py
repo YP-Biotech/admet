@@ -590,10 +590,10 @@ class ControlWindow(QMainWindow):
         layout.addWidget(subtitle)
         layout.addStretch()
 
-        # Where this rig keeps its things: the home, with the data folder on hover.
+        # Where this rig keeps its things: the home, with its database and runs folder on hover.
         home = QLabel(self._project_text())
         home.setObjectName("MutedText")
-        home.setToolTip(f"rig settings in {self.api.home.control_dir}\nruns in {self.api.home.data_dir}")
+        home.setToolTip(f"rig settings and runs index in {self.api.home.database}\nruns in {self.api.home.runs_dir}")
         layout.addWidget(home)
         return bar
 

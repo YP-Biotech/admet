@@ -16,7 +16,7 @@ from typing import Any
 SERVE_PORT = 8765
 ANALYZE_PORT = 8080
 GUI_EXTRAS = {"control": ("PySide6", "control"), "analyze": ("nicegui", "analyze")}   # --gui: its module, its extra
-HOME_HELP = "the folder the kernel works in: data/runs, control/agent.db, agent/jobs (default: ADMET_HOME or ~/.admet)"
+HOME_HELP = "the folder the kernel works in: admet.db, runs/, jobs/, logs/ (default: ADMET_HOME or ~/.admet)"
 HOST_HELP = "the network interface HTTP listens on: 127.0.0.1 for this machine only, 0.0.0.0 for the network (default)"
 JOBS_ROOT = "rig_jobs"                            # where a one shot keeps the jobs' files, by session
 CLIENT_COMMANDS = ("fetch", "session")            # one shots of the client alone, beside the registered commands
@@ -352,15 +352,15 @@ def _front(args: argparse.Namespace, agent: Any, home: Any) -> int:
 
 
 def analyze_registry(home: str | None = None, data: str | None = None):
-    """The registry of the home's analyze room. It watches the home's data folder from the start, what the
+    """The registry of the home's analyze room. It watches the home's runs folder from the start, what the
     rig records, and any other folder given; both are scanned for videos that arrived since."""
     from admet.core.home import AdmetHome
     from admet.core.registry import Registry
 
     resolved = AdmetHome.resolve(home).ensure()
     store = Registry(resolved.analyze_dir)
-    store.add_root(resolved.data_dir)
-    store.scan(resolved.data_dir)
+    store.add_root(resolved.runs_dir)
+    store.scan(resolved.runs_dir)
     if data:
         store.add_root(data)
         store.scan(data)

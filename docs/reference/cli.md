@@ -39,7 +39,7 @@ uv run --extra analyze admet serve --gui analyze          # the analyze page bes
 | Option | Default | Meaning |
 |---|---|---|
 | `--gui` | none | A window on this kernel: `control`, the Qt control window, or `analyze`, the analyze page |
-| `--home` | `ADMET_HOME` or `~/.admet` | The folder the kernel works in: `data/runs`, `control/agent.db`, `agent/jobs`; see [the home](../control/overview#the-home) |
+| `--home` | `ADMET_HOME` or `~/.admet` | The folder the kernel works in: `admet.db`, `runs/`, `jobs/`, `logs/`; see [the home](../control/overview#the-home) |
 | `--host` | `0.0.0.0` | The network interface HTTP listens on: `127.0.0.1` for this machine only, `0.0.0.0` for the network |
 | `--port` | `8765` | The kernel's HTTP port |
 | `--token` | `$ADMET_AGENT_TOKEN` | The token every HTTP request must carry; when neither is given one is made for this start and printed |
@@ -66,7 +66,7 @@ of an empty straight channel (two dark walls 50 px apart, centred in the 320×80
 recordings, frame grids and the full analysis run as on the rig; a wash keeps the simulated M units on
 water, as they have no IPA table. `--temp` gives the kernel a fresh temporary home (`admet-temp-…` in
 the system's temporary folder), deleted when it stops (Ctrl+C, a kill, a crash as far as
-possible): runs, videos, `agent.db`, the jobs and `agent.log` go with it. It does not go with
+possible): runs, videos, `admet.db`, the jobs and `agent.log` go with it. It does not go with
 `--home`. With both, the temporary rig settings start with the camera at 320×80, offsets (0, 0),
 and the optics of a 125 µm channel at 2.5 µm/px, so the camera steps work at once. The start
 banner says SIMULATED and names the temporary home.
@@ -111,7 +111,11 @@ command's options.
 
 Each job's files go to `rig_jobs/<session>_<YYYYmmdd_HHMMSS>/<name>_<job id>/` on this computer,
 for example `rig_jobs/etrack_20260612_081345/setup_20260612_081456_3e41d6/`: `job.json` (the
-job's state, output and result), `script.py` and what the job wrote. Every `setup` starts a
+job's state, output, result and `runs`, the word of the run it recorded), `script.py`, what the
+job's script wrote, and the files of its run (`steps.json`, `data.csv`, `grid.png`, `report.png`,
+then `report2.png`, `tracks.csv`, `steps.csv`, `analysis.json` once the full analysis is done),
+fetched from the run's folder on the rig; a run of several segments names its grids and analyses
+by segment, `otter-1.grid.png`, `otter-2.analysis.json`. Every `setup` starts a
 new session folder, named by `--session NAME` (`session` by default), and so does
 `admet exec session NAME`; `rig_jobs/.current_session` holds the path of the current one, and
 every later job (`run`, `stepped`, `wash`, `view`, `reference`, `fetch`) goes into it. The first
@@ -210,7 +214,7 @@ The service commands run at once on the kernel, not as jobs, and print their lin
 | Command | Meaning |
 |---|---|
 | `status` | the liquid used and where the budget came from, the session, the job under way, the analysis queue |
-| `jobs [--limit 10]` | the last jobs and their state |
+| `jobs [--limit 10]` | the last jobs and their state, with the run each recorded; the jobs of earlier kernels too |
 | `sessions [--limit 10]` | the session setups kept, newest first, each with its budget |
 | `cancel [JOB]` | cancel a job: the one given, else the one under way |
 | `estop` | every channel to zero, the job stopped |
@@ -218,9 +222,9 @@ The service commands run at once on the kernel, not as jobs, and print their lin
 
 #### fetch, session
 
-Two one shots of the client alone: `fetch JOB [--wait-analysis]` downloads a job's files
-into its folder (with `--wait-analysis` once the full analysis of its videos is over), and
-`session NAME` starts a new session folder.
+Two one shots of the client alone: `fetch JOB [--wait-analysis]` downloads a job's files, its
+own and its run's, into its folder (with `--wait-analysis` once the full analysis of its videos
+is over), and `session NAME` starts a new session folder.
 
 ### Jobs
 
@@ -228,24 +232,36 @@ Each job is a Python script, run one at a time with the rig's ADMET service as `
 a folder of its own as `out`, `check()` to stop when the job is cancelled, `budget`,
 `wait_for_user(message)`, the built-in rig commands as `rig` and the registry as
 `command(name, **args)`; `RESULT` is what it hands back. Its printed lines and the warnings of
-its log come back with it, and the script is kept with the job under `agent/jobs/`. A command
-sent by name is the one-line script `RESULT = command("stepped", pressures=[(790.0, 410.0,
-520.0)], hold=10.0)`; a script of your own, sent with `run`, may call the same
+its log come back with it, and the script is kept with the job under `jobs/<id>/` (`job.json`
+and `script.py`, nothing else), the job indexed in `admet.db` so it is listed after a restart
+too. A command sent by name is the one-line script `RESULT = command("stepped", pressures=[(790.0,
+410.0, 520.0)], hold=10.0)`; a script of your own, sent with `run`, may call the same
 (`command("wash")`) or the rig commands directly:
 
 ```python
 RESULT = rig.stepped(steps=[(790, 410, 520), (790, 360, 470)], hold_s=10)
 ```
 
+**A job that records opens one run**, `runs/<word>/` (`runs/otter/`), with its first recording;
+every further recording of the same job is another segment of that run, `otter-1.avi`,
+`otter-2.avi`, each with its tag. A `stepped` that paused and resumed on a guard is one run with
+two segments, not two runs; a script that records twice, the same. The run's record (`run.db`)
+names the job, the session in force, the camera and optics in force, and lists its recordings;
+`steps.json`, `data.csv`, the grids, `report.png` and the full analysis of each segment go into
+the run's folder, and `job.json` names the run under `runs`. A command run twice is two runs. A
+run of the control window, by hand or a protocol, is a run of its own, a word too.
+
 Over HTTP (every request with `Authorization: Bearer <token>`): `GET /commands` lists the
 commands with their parameters, help, `needs` and whether this kernel can run them;
 `POST /jobs` with `{"command": "stepped", "args": {"pressures": [[790, 410, 520]], "hold": 10},
 "name": "dose"}` submits a command as a job (its arguments validated, `400` says what is wrong)
 and with `{"script": "...", "name": "...", "keep_video": false}` a script; `GET /jobs/<id>`
-(`?since=N` for the output after line N), `GET /jobs/<id>/files/<name>`, `POST /jobs/<id>/cancel`,
+(`?since=N` for the output after line N; `files` lists the job's own files and its run's, `runs`
+the run's word), `GET /jobs/<id>/files/<name>` (a file of either), `POST /jobs/<id>/cancel`,
 `POST /jobs/<id>/continue` (`{"text": "..."}`), `POST /commands/<name>` (`{"args": {...}}`) runs
 a service command at once, `GET /status`, `GET /sessions?limit=N`, `POST /estop`,
-`GET /data/<path>` (a file of the data folder).
+`GET /runs` (the run folders), `GET /runs/<word>` (a run's files) and `GET /runs/<word>/<name>`
+(one of them, the videos included).
 
 - **stepped** connects the camera (the rig's saved settings and offsets at 320×80, live QC by
   `caps` or `outline`) and the fluidics on the rig's calibration, records one video from a second
@@ -254,9 +270,10 @@ a service command at once, `GET /status`, `GET /sessions?limit=N`, `POST /estop`
   It always ends at rest, even when cancelled or failing: the latest session's rest pressures, or
   37/25/40 mbar oil/M1/M2 when the rig has no session. In a job a step may be `"A"`, the latest
   session's reference pressures (`rig.stepped(steps=["A", (790, 410, 520)])`). Each step's name,
-  values, start and end go to the job's `steps.json`: `started_at`/`ended_at` on the rig
-  computer's wall clock, the clock the run's timeline and the video's first frame are stamped on,
-  and `start_s`/`end_s` in seconds from the recording's start.
+  values, start and end go to the run's `steps.json` (the job's own folder when nothing was
+  recorded): `started_at`/`ended_at` on the rig computer's wall clock, the clock the run's
+  timeline and the video's first frame are stamped on, and `start_s`/`end_s` in seconds from the
+  recording's start.
 - **collecting** (`--collect 2,3`, `collect=[2, 3]` in a job): the droplets of the steps named
   go to the CLEAN vessel, everything else (the lead-in, the drift check, warm-ups, the other
   steps, the rest) to WASTE. The console says the vessel at every phase change, from the step's
@@ -324,10 +341,13 @@ the reason (`cancelled`).
   Then a new segment is recorded: 15 s at the interrupted step's values (over its first 2 s the
   worker measures the walls' reference again, so the new position does not re-trip), and the step
   again from its start. A window not accepted in 10 min ends the job at rest (`cancelled`, with
-  the reason). Each segment is a run of its own (its own video, grid, `data.csv`, `report.png` and
-  full analysis); in `steps.json` each step names its `segment` and video, the cut-short one is
-  named `step N (interrupted)`, and `pauses` keeps when, why, the step, and the walls before, at
-  the trip and after.
+  the reason). Every segment is a recording of the same run, `otter-1.avi`, `otter-2.avi` in
+  `runs/otter/`, each with its own grid and full analysis (`otter-2.grid.png`,
+  `otter-2.steps.csv`, the steps placed on each segment by their wall-clock times); the run's
+  `data.csv` and `report.png` cover them all, the `video` column saying which. In `steps.json`
+  each step names its `segment` and video, `segments` lists them with their recording ids, the
+  cut-short step is named `step N (interrupted)`, and `pauses` keeps when, why, the step, and the
+  walls before, at the trip and after.
 - **Drift check** (check 8; runs by pressure with a session; flow runs skip it). Before the steps,
   and recorded: 15 s at the session's reference pressures A (a warm-up), then 15 s at the session's
   reference flows (300/40/40 µL/min unless setup kept others) by flow. The mean pressures of its
@@ -381,13 +401,14 @@ phase is announced on the kernel's console; each wait is Enter there (or
    as `oil,M1,M2` in mbar, then the liquid in µL (or sent with `admet exec continue <job> "31,21,36"`);
    a bare Enter keeps the measured ones, or the prefilled liquid. The chip goes to those rest
    pressures and they are checked.
-9. The session is kept as a row of `agent.db` in the home's control folder (its own database,
-   next to `control.db`): start and end, job, state, reference flows and pressures, rest pressures
-   measured and final, both primes, the camera's region and the optics after the check (those of
-   phase 2 are kept in its details as `camera_first` and `optics_first`), and the liquid as
-   `budget` in its details. It is also the job's `setup.json` and result. The kernel's liquid
-   budget is then reset to the liquid, its counters started over. `admet sessions` lists the
-   sessions and `status` shows the latest.
+9. The session is kept as a row of the home's `admet.db` under a word of its own (`aardvark`;
+   the sessions' words come from another list than the runs', so the two never look alike):
+   start and end, job, state, reference flows and pressures, rest pressures measured and final,
+   both primes, the camera's region and the optics after the check (those of phase 2 are kept in
+   its details as `camera_first` and `optics_first`), and the liquid as `budget` in its details.
+   It is also the job's `setup.json` and result. The kernel's liquid budget is then reset to the
+   liquid, its counters started over. `admet exec sessions` lists the sessions and `status` shows
+   the latest; every run recorded from then on carries the session's word in its record.
 
 On any error or cancel the chip ends at zero flow and then at the rest pressures when they are
 known, else at 0 mbar; the camera and fluidics are released, and the session is still kept, as
@@ -410,7 +431,7 @@ a job sent from another computer, the same one-line script. The service commands
 
 ```text
 status                     the liquid used, the session, the job under way, the analysis queue
-jobs [--limit N]           the last jobs and their state
+jobs [--limit N]           the last jobs and their state, with the run each recorded
 sessions [--limit N]       the session setups kept, newest first
 setup [...]                as admet exec setup
 reference [--hold S ...]   as admet exec reference (--no-guards, --keep-video too)
@@ -429,7 +450,7 @@ console cannot run says why in one line. The commands are there only when the ke
 terminal (its standard input a console); with `--gui control` they are typed in that terminal
 while the window is open.
 
-The kernel **logs** to `agent/agent.log` in its home (`~/.admet/agent/agent.log`; 5 MB, the last 5
+The kernel **logs** to `logs/agent.log` in its home (`~/.admet/logs/agent.log`; 5 MB, the last 5
 kept as `agent.log.1` ... `agent.log.5`), everything from DEBUG up with its time, each HTTP
 request included; the start banner names the file. Only warnings and errors also reach the
 console, and only they reach a job's output, beside what its script prints.
@@ -442,14 +463,15 @@ until `setup` sets the new liquid (or the kernel is restarted). The limits are s
 the liquid in the reservoirs goes to the session (`details.budget`) and the kernel's counters
 start over from it; a kernel starts on the latest finished session's budget, else on the default
 (oil 4000, M1 700, M2 700 µL), and `status` and the start banner say which (`budget from
-session 4`, `from default`). After each job every video the job recorded
-becomes a grid of 128 of its frames (`<video>.grid.png`, 16 × 8), spaced more densely towards the
-video's start and end (cosine spacing), each labelled with its frame and second and tinted green
-where the live QC row nearest it (within 1 s) measured droplets (a rate above 0 from at least 30
-of them) with a CV of the length under 5 %. While no job runs, the kernel then measures each such
-video in full, every frame, as the analyze page does; a job that starts pauses it and it goes on
-after. The console says every 10 % of it (at most every 5 s), with the chunk under way, the time
-it took so far without the pauses, and a guess of the time left.
+session aardvark`, `from default`). After each job every video the job recorded
+becomes a grid of 128 of its frames (`grid.png`, or `<segment>.grid.png` for a run of several
+segments; 16 × 8), spaced more densely towards the video's start and end (cosine spacing), each
+labelled with its frame and second and tinted green where the live QC row nearest it (within 1 s)
+measured droplets (a rate above 0 from at least 30 of them) with a CV of the length under 5 %.
+While no job runs, the kernel then measures each such video in full, every frame, as the analyze
+page does; a job that starts pauses it and it goes on after. The console says every 10 % of it
+(at most every 5 s), naming the run and the segment (`analysis of otter/otter-1.avi 40 %`), with
+the chunk under way, the time it took so far without the pauses, and a guess of the time left.
 
 Droplet size is **L/w**: the length along the channel over the channel's width (the rig optics'
 `channel_width_um`). The droplets fill the channel's width and only lengthen as they grow, so the
@@ -468,12 +490,13 @@ droplet's `length_um`, `width_um`, `l_over_w`), `analysis.json` (with `channel_w
 when the job left a `steps.json`, `steps.csv`: each step from 3 s after its start, with its L, W,
 L/w, CV of L, rate, phi, pressures, flows and sensor volume, the drift of its per-second L/w (%
 per 10 s) and `steady` when that drift is under 1 % and the CV of L under 5 %; report2.png then
-marks the steps and adds their table. These go to the run's folder and the job's, and the video
-is then removed unless the job asked to keep it (a video whose analysis fails stays). `status`
-shows the queue; `admet exec fetch <job> --wait-analysis` downloads the job's files once it is done. A
-video left unmeasured when the kernel stopped is measured after it starts again. The run's record,
-timeline and the rest stay. A script runs as Python on the rig's computer: keep the token private
-and stop the kernel when it is not in use.
+marks the steps and adds their table. These go to the run's folder (a run of several segments
+gets one set per segment, `otter-2.report2.png`, each segment's steps the ones that fell in it),
+and the video is then removed unless the job asked to keep it (a video whose analysis fails
+stays). `status` shows the queue; `admet exec fetch <job> --wait-analysis` downloads the job's
+files once it is done. A video left unmeasured when the kernel stopped is measured after it starts
+again. The run's record, timeline and the rest stay. A script runs as Python on the rig's
+computer: keep the token private and stop the kernel when it is not in use.
 
 ## admet control
 
@@ -490,14 +513,14 @@ uv run --extra control admet control --home D:\admet
 ## admet analyze
 
 `admet serve --gui analyze`: the kernel with the analyze page served over the network. It watches
-the home's data folder from the start, so every run the rig recorded is listed; other folders
-are added on its Files page. Requires the `analyze` extra.
+the home's `runs/` folder from the start, so every run the rig recorded is listed under its word;
+other folders are added on its Files page. Requires the `analyze` extra.
 
 | Option | Default | Meaning |
 |---|---|---|
 | `--host` | `0.0.0.0` | Address to listen on (every interface), for the page and the kernel's HTTP alike |
 | `--port` | `8080` | The page's port (the kernel's HTTP stays on 8765) |
-| `--home` | `ADMET_HOME` or `~/.admet` | The home whose data folder is watched and whose `analyze/` room keeps the registry and the results |
+| `--home` | `ADMET_HOME` or `~/.admet` | The home whose `runs/` folder is watched and whose `analyze/` room keeps the registry and the results |
 
 ```bash
 uv run --extra analyze admet analyze

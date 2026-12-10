@@ -4,7 +4,7 @@ A row is a run, all of it: its id (K7Q-03), flow or pressure, the oil, cells and
 its stops (oil µL, total µL, time s; an empty one is off, the first met ends a collection), how
 many replicates, video, its condition (its setpoints when left empty, shown greyed), a note, and
 where it got to. Rows that ran are read-only. The table comes whole from a JSON document and goes back out
-as one; every change is kept in the data folder's control.db as it is made. Run next hands the next
+as one; every change is kept in the home's admet.db as it is made. Run next hands the next
 planned row to the window, which runs it as any protocol is run.
 """
 

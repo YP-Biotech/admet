@@ -10,8 +10,8 @@ A run is a row, and the row is all of it: how the channels are driven (flow or p
 cells and beads setpoints, what ends each collection (oil delivered, everything delivered, time;
 the first met), how many replicates, whether each is filmed, its condition, a note, and where it
 got to. The steps it runs are made from the row here, not from a protocol. The table can come whole
-from a JSON document and goes back out as one; the store keeps it in the data folder's control.db,
-beside the runs it made.
+from a JSON document and goes back out as one; the store keeps it in the home's admet.db, beside
+the runs it made.
 """
 
 from __future__ import annotations
@@ -374,12 +374,12 @@ def _row_values(base: dict[str, Any], given: dict[str, Any]) -> dict[str, Any]:
 
 
 class ExperimentStore:
-    """The experiments of one data folder, in its control.db beside the runs they made."""
+    """The experiments of one home, in its admet.db beside the runs they made."""
 
-    def __init__(self, data_dir: str | Path) -> None:
-        from admet.core.rundb import CONTROL_DB
+    def __init__(self, root: str | Path) -> None:
+        from admet.core.rundb import HOME_DB
 
-        self.database = Path(data_dir) / CONTROL_DB
+        self.database = Path(root) / HOME_DB
 
     def _rows(self, where: str = "", args: tuple = ()) -> list[tuple[str, str]]:
         from admet.core.rundb import connect

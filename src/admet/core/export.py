@@ -1,7 +1,7 @@
 """Export: a run's folder copied whole to the server, each file checked, and its videos then let go.
 
 The copy on the server is the one that lasts. The computer at the rig keeps every run in its
-control.db, so Review and Calculations keep working there, and gives up the videos once they are
+admet.db, so Review and Calculations keep working there, and gives up the videos once they are
 safely elsewhere. What goes is the run's folder: its videos, then its run.db, the run sealed on
 its own, so the copy needs nothing beside it. Exporting is a thing to do again: a record that changed since
 (a result calculated later) is copied again; a video already there and whole is not touched.

@@ -7,7 +7,7 @@
 <p align="center">
   <b>Automatic Droplet Management Extended Toolkit</b><br>
   Drive a Fluigent rig and camera, record every run, and analyse the droplets
-  from one data folder.
+  from one home.
 </p>
 
 ---
@@ -54,7 +54,7 @@ connecting. For live use, install the Fluigent and Basler drivers and
 
 ## Features
 
-- **Runs** — one folder per run in the home's data folder: the protocol as it
+- **Runs** — one folder per run in the home's `runs/`, named by a word: the protocol as it
   ran, the fluidics timeline, the step videos, typed-in measurements and every
   calculated result, each fingerprinted so a changed input marks it outdated.
 - **Protocols as JSON** — steps, parameters with expressions, gates,

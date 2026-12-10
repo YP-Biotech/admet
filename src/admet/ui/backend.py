@@ -183,7 +183,7 @@ class DesktopBackend:
 
     @property
     def workdir(self):
-        return str(self.service.home.data_dir)
+        return str(self.service.home.root)
 
     def _discard_previews(self):
         for plan_id in self._previews.values():

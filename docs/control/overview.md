@@ -63,17 +63,23 @@ which one is in use. There is nothing to create or open before a session.
 
 ```text
 ~/.admet/
-  control/rig.json   the rig's settings: acquisition mode, each channel's calibration,
-                     the profiles and liquids you added, the camera's µm per pixel,
-                     the preflight set-up, the export folder
-  data/protocols/    the saved protocol definitions
-  data/control.db    every run: its record and its timeline, in one database
-  data/runs/         one folder per run, named by date, time and the run's name: its
-                     videos and, once it finished, its run.db; the folder analyze is
-                     pointed at and the folders that go to the server
-  analyze/           what analyze makes
+  admet.db       one database: every run's record and timeline and the runs index,
+                 the sessions, the kernel's jobs, and the rig's settings (acquisition
+                 mode, each channel's calibration, the profiles and liquids you added,
+                 the camera's region and µm per pixel, the preflight set-up, the
+                 export folder)
+  runs/<word>/   one folder per run, named by a word (otter): its recordings and,
+                 once it finished, its run.db; the folder analyze watches and the
+                 folders that go to the server
+  jobs/<id>/     the kernel's jobs: job.json and script.py
+  logs/          agent.log
+  protocols/     the saved protocol definitions
+  analyze/       what analyze makes
 ```
 
 The rig's settings are saved as you change them and are there again at the next
-start. A second rig has its own home; the data folder is what moves between
-machines.
+start. A second rig has its own home; the runs folder is what moves between
+machines, and a home whose `admet.db` is missing rebuilds its runs index from
+the folders. A run's word is unique in the home and never carries the run's
+name, time or session: those are in its record. Runs recorded before 0.3 keep
+their long folder names as ids.

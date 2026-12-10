@@ -41,7 +41,7 @@ class ExportPanelTests(unittest.TestCase):
         return [panel.table.item(row, column).text() for column in range(panel.table.columnCount())]
 
     def test_the_page_lists_the_runs_exports_them_and_remembers_the_folder(self):
-        run = finished_run(self.api.home.data_dir, "oil 3")
+        run = finished_run(self.api.home.root, "oil 3")
         server = self.root / "server"
         server.mkdir()
         panel = ExportPanel(self.api)
@@ -72,7 +72,7 @@ class ExportPanelTests(unittest.TestCase):
         self.assertEqual([p for p in run.path.iterdir() if p.suffix == ".avi"], [])
 
     def test_the_export_button_sits_in_the_action_bar_and_waits_for_a_folder(self):
-        finished_run(self.api.home.data_dir, "oil 3")
+        finished_run(self.api.home.root, "oil 3")
         server = self.root / "server"
         server.mkdir()
         window = ControlWindow(self.api)

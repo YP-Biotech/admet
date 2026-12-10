@@ -23,7 +23,7 @@ from typing import Any
 
 from admet.core.experiments import find_sample_id
 from admet.core.rundb import read_record
-from admet.core.runs import RECORD
+from admet.core.runs import RECORD, run_videos
 from admet.core.files import write_atomic
 
 log = logging.getLogger(__name__)
@@ -207,22 +207,20 @@ class Registry:
     # -- runs in the watched folders ------------------------------------------------
     def scan(self, folder: str | Path | None = None) -> list[dict[str, Any]]:
         """What is new in the folder (or in all the watched folders): archives of runs taken in first,
-        then every video of every run, and every folder of images named with a sample's id."""
+        then every video of every run (the runs in the order they began), and every folder of images
+        named with a sample's id."""
         folders = [Path(folder)] if folder is not None else [Path(root) for root in self.roots()]
         added = []
         for root in folders:
             self.ingest(root)
-            for record_path in sorted(_run_records(root)):
-                record = read_record(record_path)
+            records = [(path, read_record(path)) for path in _run_records(root)]
+            for record_path, record in sorted(records, key=lambda item: (run_time(item[0].parent, item[1]), item[0])):
                 if not record:
                     continue
                 run_dir = record_path.parent
                 protocol = str(record.get("tag") or (record.get("normalized_settings") or {}).get("protocol", {}).get("name")
                                or record.get("name") or run_dir.name)
-                videos = [video for video in record.get("artifacts", {}).get("videos", [])
-                          if isinstance(video, dict) and video.get("video_path")]
-                if isinstance(record.get("recording"), dict) and record["recording"].get("video_path"):
-                    videos.append(record["recording"])
+                videos = run_videos(record)
                 for video in videos:
                     path = run_dir / Path(str(video["video_path"])).name
                     if not path.is_file():
@@ -233,7 +231,7 @@ class Registry:
                     # until the user puts the file elsewhere.
                     replicate = replicate_of(video, len(videos))
                     entry = self.add_source(path, engine="opencv", sample_id="", run=run_dir,
-                                            protocol=protocol, run_time=run_time(run_dir), replicate=replicate,
+                                            protocol=protocol, run_time=run_time(run_dir, record), replicate=replicate,
                                             condition=str(record.get("condition") or "") or protocol_condition(record),
                                             sample_code=run_sample_code(record, replicate, len(videos)))
                     if entry is not None:
@@ -384,8 +382,16 @@ def _setpoint(setpoints: Any, index: int) -> float | None:
         return None
 
 
-def run_time(run_dir: str | Path) -> str:
-    """When a run folder's run began, from its name: "2026-11-17 19:30"; empty when the name has no stamp."""
+def run_time(run_dir: str | Path, record: dict[str, Any] | None = None) -> str:
+    """When a run began, "2026-11-17 19:30": from its record (read from its folder when not given),
+    else from a 0.2 folder's name; empty when neither says."""
+    if record is None:
+        record = read_record(Path(run_dir) / RECORD)
+    started = str(record.get("executed_at") or record.get("started_at") or "")
+    try:
+        return datetime.fromisoformat(started).strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        pass
     stamp = Path(run_dir).name[:15]
     if re.fullmatch(r"\d{8}_\d{6}", stamp):
         return f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]} {stamp[9:11]}:{stamp[11:13]}"

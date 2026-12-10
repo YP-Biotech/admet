@@ -49,7 +49,7 @@ without guards; it is meant for experts.
 ```python
 from admet.workflows.calculations import calculate_run, saved_results, result_view
 
-payload = calculate_run("~/.admet/data/runs/20261118_183000_gravimetry", "gravimetry")
+payload = calculate_run("~/.admet/runs/otter", "gravimetry")
 view = result_view(payload)       # sections of facts, tables and notes
 ```
 

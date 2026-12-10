@@ -1,6 +1,7 @@
-"""One home for the rig: ~/.admet, or ADMET_HOME, or the one asked for, with rig.json in its control room."""
+"""One home for the rig: ~/.admet, or ADMET_HOME, or the one asked for; one admet.db, runs/, jobs/, logs/."""
 
 import os
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -21,16 +22,20 @@ class ResolveTests(unittest.TestCase):
             os.environ.pop("ADMET_HOME", None)
             self.assertEqual(AdmetHome.resolve().root, Path.home() / ".admet")
 
-    def test_ensure_makes_the_three_rooms(self):
+    def test_ensure_makes_the_flat_home(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = AdmetHome(Path(tmp) / "h").ensure()
 
-            self.assertEqual({p.name for p in home.root.iterdir()}, {"control", "data", "analyze"})
-            self.assertEqual(home.rig_path, home.root / "control" / "rig.json")
+            self.assertEqual({p.name for p in home.root.iterdir()}, {"runs", "jobs", "logs"})
+            self.assertEqual(home.database, home.root / "admet.db")
+            self.assertEqual((home.runs_dir, home.jobs_dir, home.logs_dir, home.analyze_dir, home.protocols_dir),
+                             (home.root / "runs", home.root / "jobs", home.root / "logs", home.root / "analyze",
+                              home.root / "protocols"))
+            self.assertFalse(home.database.exists())                                 # nothing until something is kept
 
 
 class RigTests(unittest.TestCase):
-    def test_settings_round_trip_and_none_removes_a_key(self):
+    def test_settings_round_trip_in_admet_db_and_none_removes_a_key(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = AdmetHome(tmp)
             self.assertEqual(home.rig(), {})
@@ -41,7 +46,13 @@ class RigTests(unittest.TestCase):
             home.update_rig(optics=None)
 
             self.assertEqual(AdmetHome(tmp).rig(), {"acquisition_mode": "camera_fluidics"})
-            self.assertEqual(list(home.control_dir.glob("*.tmp")), [])             # written whole, then moved
+            connection = sqlite3.connect(home.database)
+            try:
+                rows = connection.execute("SELECT key, value FROM settings").fetchall()
+            finally:
+                connection.close()
+            self.assertEqual(rows, [("acquisition_mode", '"camera_fluidics"')])
+            self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()), ["admet.db"])
 
     def test_only_rig_settings_are_kept(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -53,10 +64,10 @@ class RigTests(unittest.TestCase):
                              {"acquisition_mode", "calibration", "profiles", "liquids", "optics", "camera", "qt_checkup",
                               "export"})
 
-    def test_a_damaged_file_reads_as_empty(self):
+    def test_a_damaged_database_reads_as_empty(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = AdmetHome(tmp).ensure()
-            home.rig_path.write_text("{not json", encoding="utf-8")
+            home.database.write_text("{not a database", encoding="utf-8")
 
             self.assertEqual(home.rig(), {})
 
@@ -81,7 +92,7 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(admet.engine("acquisition").recording_context, {})
 
     @needs_fluigent_sdk
-    def test_a_recording_lands_under_the_home(self):
+    def test_a_recording_lands_under_the_home_s_runs(self):
         with tempfile.TemporaryDirectory() as tmp:
             admet = Admet(home=tmp)
             admet.do("connect_fluidics", {"simulated": True})
@@ -92,8 +103,10 @@ class ServiceTests(unittest.TestCase):
             finally:
                 admet.do("disconnect_fluidics")
 
-            self.assertTrue(Path(started["timeline_path"]).is_relative_to(Path(tmp) / "data"))
-            self.assertEqual(admet.describe_home()["data"], str(Path(tmp) / "data"))
+            self.assertTrue(Path(started["timeline_path"].split("#")[0]).is_relative_to(Path(tmp)))
+            self.assertEqual(admet.describe_home()["runs"], str(Path(tmp) / "runs"))
+            self.assertEqual(sorted(p.name for p in Path(tmp).iterdir() if not p.name.startswith("admet.db")),
+                             ["jobs", "logs", "runs"])
 
 
 class WindowTests(unittest.TestCase):
@@ -117,9 +130,8 @@ class WindowTests(unittest.TestCase):
             self.assertTrue(window._project_ready())
             for gone in ("_new_project", "_clone_project", "_show_project_menu", "_save_project"):
                 self.assertFalse(hasattr(window, gone), gone)
-            self.assertEqual(window.project_path, Path(tmp) / "data")
+            self.assertEqual(window.project_path, Path(tmp))
 
 
 if __name__ == "__main__":
     unittest.main()
-

@@ -482,17 +482,17 @@ def status(agent: Any) -> dict[str, Any]:
 
 def show_jobs(found: list[dict[str, Any]]) -> list[str]:
     return [f"  {job['id']} {job['name']:<20} {job['state']}" + (f", waits: {job['waiting']}" if job["waiting"] else "")
-            for job in found] or ["no jobs yet"]
+            + (f"  run {', '.join(job['runs'])}" if job.get("runs") else "") for job in found] or ["no jobs yet"]
 
 
-@command("jobs", job=False, help="the last jobs and their state", show=show_jobs)
+@command("jobs", job=False, help="the last jobs and their state, with the run each recorded", show=show_jobs)
 def jobs(agent: Any, *, limit: Annotated[int, "how many, the newest"] = 10) -> list[dict[str, Any]]:
-    return [{"id": j.id, "name": j.name, "state": j.state, "waiting": j.waiting}
+    return [{"id": j.id, "name": j.name, "state": j.state, "waiting": j.waiting, "runs": list(j.runs)}
             for j in list(agent.jobs.values())[-limit:]]
 
 
 def show_sessions(found: list[dict[str, Any]]) -> list[str]:
-    return [f"  {s['id']:>4} {s['started_at']} {s['state']:<9} job {s['job_id']}  "
+    return [f"  {s['id']:<10} {s['started_at']} {s['state']:<9} job {s['job_id']}  "
             f"reference {s['reference_pressures']} mbar  rest {s['rest_final']} mbar"
             + (f"  budget {s['details']['budget']} uL" if (s.get("details") or {}).get("budget") else "")
             + (f"  ({s['notes']})" if s.get("notes") else "") for s in found] or ["no sessions kept yet"]
@@ -500,7 +500,7 @@ def show_sessions(found: list[dict[str, Any]]) -> list[str]:
 
 @command("sessions", job=False, help="the session setups kept, newest first", show=show_sessions)
 def sessions(agent: Any, *, limit: Annotated[int, "how many, the newest"] = 10) -> list[dict[str, Any]]:
-    from admet.rig_commands import SessionStore
+    from admet.core.sessions import SessionStore
 
     return SessionStore.of(agent.service).list(limit)
 
