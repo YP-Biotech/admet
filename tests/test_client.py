@@ -1,4 +1,4 @@
-"""The one-shot client: admet <command> on a kernel over HTTP or in this process, the session folders."""
+"""The one-shot client: admet exec <command> on a kernel over HTTP or in this process, the session folders."""
 
 import io
 import json
@@ -65,7 +65,7 @@ class OneShotTests(unittest.TestCase):
 
     def shot(self, *argv, out=True):
         with redirect_stdout(io.StringIO()) as shown, redirect_stderr(io.StringIO()) as err:
-            code = main([*argv, "--rig", self.url, "--token", TOKEN, *(["--out", str(self.out)] if out else [])])
+            code = main(["exec", *argv, "--rig", self.url, "--token", TOKEN, *(["--out", str(self.out)] if out else [])])
         return code, shown.getvalue(), err.getvalue()
 
     def test_a_stepped_one_shot_runs_on_the_kernel_streams_its_output_and_fetches_its_files(self):
@@ -160,18 +160,9 @@ class OneShotTests(unittest.TestCase):
         code, text, _err = self.shot("status", out=False)
         self.assertEqual(code, 0)
 
-    def test_get_prints_or_saves_a_file_of_the_data_folder(self):
-        run = Path(self.home.data_dir) / "runs" / "20261201_120000_x"
-        run.mkdir(parents=True)
-        (run / "note.txt").write_text("kept")
-        code, text, _err = self.shot("get", "runs/20261201_120000_x/note.txt", out=False)
-        self.assertEqual((code, text), (0, "kept"))
-        code, text, _err = self.shot("get", "runs/20261201_120000_x/note.txt", str(self.root / "copy.txt"), out=False)
-        self.assertEqual((code, (self.root / "copy.txt").read_text()), (0, "kept"))
-
     def test_a_kernel_that_cannot_be_reached_is_said_not_raised(self):
         with redirect_stderr(io.StringIO()) as err:
-            code = main(["status", "--rig", "http://127.0.0.1:9", "--token", TOKEN])
+            code = main(["exec", "status", "--rig", "http://127.0.0.1:9", "--token", TOKEN])
         self.assertEqual(code, 1)
         self.assertIn("no kernel at http://127.0.0.1:9", err.getvalue())
 
@@ -188,14 +179,14 @@ class LocalTests(unittest.TestCase):
         self.addCleanup(lambda: agent_module.logging.getLogger("admet").handlers.__setitem__(slice(None), handlers))
         with mock.patch.dict("os.environ", {client.ENV_URL: ""}), mock.patch("admet.app.instruments", return_value=[]), \
                 redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
-            self.assertEqual(main(["status", "--home", str(home)]), 0)
-            self.assertEqual(main(["wash", "--home", str(home), "--out", str(Path(tmp.name) / "rig_jobs")]), 1)
+            self.assertEqual(main(["exec", "status", "--home", str(home)]), 0)
+            self.assertEqual(main(["exec", "wash", "--home", str(home), "--out", str(Path(tmp.name) / "rig_jobs")]), 1)
         self.assertIn("kernel in this process: analysis only", out.getvalue())
         self.assertIn("liquid used: oil 0/4000 uL", out.getvalue())
         self.assertIn("wash needs the rig: this kernel is analysis only", err.getvalue())
         self.assertIs(agent_module._CONSOLE, console)                                   # the console put back
         with mock.patch.dict("os.environ", {client.ENV_URL: ""}), redirect_stdout(io.StringIO()) as out:
-            code = main(["stepped", "--pressures", "790,410,520", "--hold", "0.2", "--no-record", "--no-guards",
+            code = main(["exec", "stepped", "--pressures", "790,410,520", "--hold", "0.2", "--no-record", "--no-guards",
                          "--simulated", "--home", str(home), "--out", str(Path(tmp.name) / "rig_jobs")])
         self.assertEqual(code, 0, out.getvalue())
         self.assertIn("kernel in this process: rig, SIMULATED", out.getvalue())

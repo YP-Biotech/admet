@@ -662,15 +662,16 @@ class Agent:
                 raise Cancelled("cancelled")
 
         def wait_for_user(message: str, timeout_s: float | None = None, *, answer: bool = False) -> Any:
-            """Wait for the person at the rig: Enter in the agent's console or `admet continue`.
+            """Wait for the person at the rig: Enter in the agent's console or `admet exec continue`.
             Whether they answered before TIMEOUT_S; with ANSWER, the line they typed (None when not)."""
             job.proceed.clear()
             job.answer = ""
             job.waiting = message
             say("=" * 72)
             say(f">>> {job.name} waits: {message}")
-            say(f">>> type the answer and press Enter here, or from another computer: admet continue {job.id} 'ANSWER'"
-                if answer else f">>> press Enter here, or from another computer: admet continue {job.id}")
+            say(f">>> type the answer and press Enter here, or from another computer: "
+                f"admet exec continue {job.id} 'ANSWER'" if answer
+                else f">>> press Enter here, or from another computer: admet exec continue {job.id}")
             say("=" * 72)
             print(f"waiting: {message}")
             end = time.monotonic() + timeout_s if timeout_s is not None else None

@@ -214,8 +214,8 @@ class RegistryTests(unittest.TestCase):
                      ["reference", "--hold", "20", "--no-record", "--no-guards", "--keep-video"],
                      ["sessions", "--limit", "3"], ["continue", "abc", "31,21,36"], ["cancel"]):
             found = commands.get(argv[0])
-            self.assertEqual(found.given(console.parse_args(argv)), found.given(cli.parse_args(argv)), argv)
-        self.assertEqual(commands.get("setup").given(cli.parse_args(["setup", "--session", "etrack", "--no-camera"])),
+            self.assertEqual(found.given(console.parse_args(argv)), found.given(cli.parse_args(["exec", *argv])), argv)
+        self.assertEqual(commands.get("setup").given(cli.parse_args(["exec", "setup", "--session", "etrack", "--no-camera"])),
                          {"camera": False})
 
     def test_a_job_s_namespace_has_rig_and_command_and_run_runs_a_script_in_it(self):

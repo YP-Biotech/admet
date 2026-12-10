@@ -1,5 +1,5 @@
-"""The admet command: serve the kernel, with the control window or the analyze page on it; every
-registered command as a one shot, on a kernel over HTTP (--rig) or on one started in this process;
+"""The admet command: serve the kernel, with the control window or the analyze page on it; exec, every
+registered command as a one shot on a kernel over HTTP (--rig) or on one started in this process;
 install the SDK."""
 
 from __future__ import annotations
@@ -19,14 +19,13 @@ GUI_EXTRAS = {"control": ("PySide6", "control"), "analyze": ("nicegui", "analyze
 HOME_HELP = "the folder the kernel works in: data/runs, control/agent.db, agent/jobs (default: ADMET_HOME or ~/.admet)"
 HOST_HELP = "the network interface HTTP listens on: 127.0.0.1 for this machine only, 0.0.0.0 for the network (default)"
 JOBS_ROOT = "rig_jobs"                            # where a one shot keeps the jobs' files, by session
-CLIENT_COMMANDS = ("fetch", "session", "get")     # one shots of the client alone, beside the registered commands
-KERNEL_COMMANDS = ("serve", "control", "analyze", "install-sdk")
+CLIENT_COMMANDS = ("fetch", "session")            # one shots of the client alone, beside the registered commands
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="admet", description="ADMET: the kernel that drives the rig and analyses its runs. admet serve runs it; "
-                                  "every other command is a one shot on a kernel: the one at --rig (or $ADMET_RIG_URL), "
+                                  "admet exec runs one of its commands on a kernel: the one at --rig (or $ADMET_RIG_URL), "
                                   "else one started in this process for the call.")
     sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
@@ -67,16 +66,23 @@ def build_parser() -> argparse.ArgumentParser:
     sdk.add_argument("--version", help="an fgt-SDK release tag (default: the one ADMET is tested with)")
     sdk.add_argument("--force", action="store_true", help="replace an SDK already there")
 
-    add_command_parsers(sub)
+    one_shot = sub.add_parser(
+        "exec", help="a command on a kernel: the one at --rig ($ADMET_RIG_URL), else one started here for the call",
+        description="Runs one of the kernel's commands as a one shot. With --rig URL (or $ADMET_RIG_URL and "
+                    "$ADMET_RIG_TOKEN) it goes to that kernel over HTTP: a job is submitted, its output streamed and "
+                    "its files fetched into rig_jobs/<session>_<time>/<name>_<job id>/; a service command prints its "
+                    "answer. Without --rig a kernel is started in this process on --home for the call; the rig's "
+                    "commands then need instruments or --simulated. COMMAND --help gives a command's options.")
+    add_command_parsers(one_shot.add_subparsers(dest="exec_command", required=True, metavar="COMMAND"))
     return parser
 
 
 def add_command_parsers(sub: Any) -> None:
-    """Every registered command as a subcommand with the client's options, and fetch, session and get."""
+    """Every registered command as a subcommand of exec with the client's options, and fetch and session."""
     from admet.kernel import commands
 
     for found in commands.commands():
-        parser = found.add_parser(sub)
+        parser = found.add_parser(sub, help=found.help + (f" (needs the {found.needs})" if found.needs else ""))
         if found.name == "setup":
             parser.add_argument("--session", default="session", metavar="NAME",
                                 help="the new session folder's name under --out (default session)")
@@ -89,10 +95,6 @@ def add_command_parsers(sub: Any) -> None:
     session = sub.add_parser("session", help="start a new session folder the jobs after it go into")
     session.add_argument("name", metavar="NAME")
     _client_options(session, out=True)
-    get = sub.add_parser("get", help="a file of the kernel's data folder (runs/<run>/run.db), printed or saved")
-    get.add_argument("path", metavar="PATH", help="the file, relative to the data folder")
-    get.add_argument("out", nargs="?", metavar="OUT", help="save it here instead of printing it")
-    _client_options(get)
 
 
 def _client_options(parser: argparse.ArgumentParser, *, job: bool = False, out: bool = False) -> None:
@@ -134,7 +136,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Fluigent SDK {version} installed in {path}")
         return 0
 
-    if args.command != "serve":
+    if args.command == "exec":
         return run_command(args)
 
     if args.temp and args.home:
@@ -148,10 +150,10 @@ def _given(flag: str, value: str | None) -> list[str]:
 
 # -- one shots -------------------------------------------------------------------------------------
 def run_command(args: argparse.Namespace) -> int:
-    """A one shot: on the kernel at --rig ($ADMET_RIG_URL), else on a kernel started here for the call."""
+    """admet exec: ARGS's command on the kernel at --rig ($ADMET_RIG_URL), else on one started here for the call."""
     from admet.kernel import client
 
-    if args.command == "session":
+    if args.exec_command == "session":
         print(f"session folder {client.new_session(args.out, args.name)}")
         return 0
     url = args.rig or os.environ.get(client.ENV_URL, "")
@@ -165,20 +167,13 @@ def run_command(args: argparse.Namespace) -> int:
 
 
 def _on(args: argparse.Namespace, rig: Any, *, local: bool = False) -> int:
-    """ARGS's command sent to RIG: a job followed and its files fetched, a service command's lines, a file."""
+    """ARGS's command sent to RIG: a job followed and its files fetched, or a service command's lines."""
     from admet.kernel import client, commands
 
-    if args.command == "fetch":
+    if args.exec_command == "fetch":
         client.fetch(rig, args.job, args.out, args.wait_analysis)
         return 0
-    if args.command == "get":
-        data = rig.call("GET", f"/data/{args.path}", raw=True)
-        if args.out:
-            Path(args.out).write_bytes(data)
-        else:
-            sys.stdout.write(data.decode(errors="replace"))
-        return 0
-    found = commands.get(args.command)
+    found = commands.get(args.exec_command)
     given = found.given(args)
     if not found.job:
         result = rig.call("POST", f"/commands/{found.name}", {"args": given})

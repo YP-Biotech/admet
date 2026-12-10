@@ -13,7 +13,7 @@ example.
 admet serve [--gui control|analyze] [--home H] [--host] [--port] [--token] [--simulated] [--temp]
 admet control   = admet serve --gui control
 admet analyze   = admet serve --gui analyze
-admet <command> [args] [--rig URL]     one shot on a kernel, prints the result
+admet exec <command> [args] [--rig URL]     one shot on a kernel, prints the result
 admet install-sdk
 ```
 
@@ -21,8 +21,8 @@ admet install-sdk
 at start exactly what it serves: `rig` (a camera and fluidics opened, or
 `--simulated`) or `analysis only` (no instruments), the home, the address and
 whether the home is temporary. `--gui` attaches a window in the same process.
-A one-shot `admet <command>` talks to a running kernel (local, or `--rig`),
-else starts one in process for that command. No aliases: `agent`, `describe`,
+A one-shot `admet exec <command>` talks to a running kernel (`--rig`), else
+starts one in process for that command. No aliases: `agent`, `describe`,
 `rig`, `export` and `export-run` are gone.
 
 Nothing about a run is a `serve` option. The liquid budget is set in `setup`

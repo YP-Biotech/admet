@@ -1,10 +1,10 @@
-"""The one-shot client: ``admet <command> --rig URL`` sends a command to a kernel over HTTP, follows
+"""The one-shot client: ``admet exec <command> --rig URL`` sends a command to a kernel over HTTP, follows
 its output, waits and fetches its files; without ``--rig`` the command runs on a kernel started in
 this process for the call.
 
 Each job's files go to ``rig_jobs/<session>_<YYYYmmdd_HHMMSS>/<name>_<job id>/``: ``setup`` and
-``admet session NAME`` start a session folder, ``rig_jobs/.current_session`` keeps the one later jobs
-go into, and the first job without one starts ``session_<time>``. ``fetch`` finds a job's folder
+``admet exec session NAME`` start a session folder, ``rig_jobs/.current_session`` keeps the one later
+jobs go into, and the first job without one starts ``session_<time>``. ``fetch`` finds a job's folder
 wherever it already is under the root (the old flat ``rig_jobs/<id>/`` too).
 """
 
@@ -110,7 +110,7 @@ def follow(rig: Rig, job: str, out: Path, name: str, *, local: bool = False, wri
         shown = state["output_count"]
         if state.get("waiting") and state["waiting"] != waiting:
             write(f">>> waiting: {state['waiting']}\n>>> " + ("press Enter here" if local else
-                                                               f"Enter at the rig, or: admet continue {job}"))
+                                                               f"Enter at the rig, or: admet exec continue {job}"))
         waiting = state.get("waiting", "")
         if state["state"] in ENDED:
             break
@@ -123,7 +123,7 @@ def follow(rig: Rig, job: str, out: Path, name: str, *, local: bool = False, wri
     if unmeasured:
         write(f"full analysis pending for {', '.join(unmeasured)}: " + (
             "a kernel serving this home measures it while idle" if local else
-            f"it runs while the rig is idle; later: admet fetch {job} --wait-analysis"))
+            f"it runs while the rig is idle; later: admet exec fetch {job} --wait-analysis"))
     return state
 
 

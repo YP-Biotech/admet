@@ -233,9 +233,9 @@ class Command:
             raise ValueError(f"{self.name} has no argument {name!r}")
         return found
 
-    def add_parser(self, sub: Any, **given: Any) -> argparse.ArgumentParser:
+    def add_parser(self, sub: Any, *, help: str | None = None, **given: Any) -> argparse.ArgumentParser:
         """The command as a subparser of SUB (the subparsers action), each parameter an argument."""
-        parser = sub.add_parser(self.name, help=self.help, description=self.help, **given)
+        parser = sub.add_parser(self.name, help=self.help if help is None else help, description=self.help, **given)
         group = parser.add_mutually_exclusive_group(required=True) if self.one_of else None
         for parameter in self.parameters:
             parameter.add_to(group if parameter.name in self.one_of else parser)

@@ -8,12 +8,12 @@ admet serve [--gui control|analyze] [--home PATH] [--host HOST] [--port 8765] [-
             [--simulated] [--temp] [--analyze-port 8080]
 admet control  [--home PATH]                                  = admet serve --gui control
 admet analyze  [--host HOST] [--port 8080] [--home PATH]      = admet serve --gui analyze
-admet <command> [options] [--rig URL] [--token TOKEN]         one shot on a kernel: see below
+admet exec <command> [options] [--rig URL] [--token TOKEN]    one shot on a kernel: see below
 admet install-sdk [--version TAG] [--force]
 ```
 
 The commands of 0.2 that are gone: `agent` (it is `serve`), `describe`, `rig`,
-`export` and `export-run`; `tools/rig.py` is gone too, its commands are `admet <command>`
+`export` and `export-run`; `tools/rig.py` is gone too, its commands are `admet exec <command>`
 (`run-reference` is `reference`).
 
 ## admet serve
@@ -71,35 +71,35 @@ possible): runs, videos, `agent.db`, the jobs and `agent.log` go with it. It doe
 and the optics of a 125 µm channel at 2.5 µm/px, so the camera steps work at once. The start
 banner says SIMULATED and names the temporary home.
 
-## admet COMMAND: one shots on a kernel
+## admet exec: one shots on a kernel
 
-Every command of the kernel is a subcommand of `admet`. With `--rig URL` (or
-`ADMET_RIG_URL` and `ADMET_RIG_TOKEN` in the environment) it goes to that kernel over
-HTTP: a job is submitted, its output streamed as it comes, and its files fetched when it
-ends; a service command prints its answer. Without `--rig`, a kernel is started in this
-process for the call, on `--home`: the service commands print the local state, the rig's
-commands need instruments or `--simulated`.
+Every command of the kernel is a subcommand of `admet exec`; `admet exec --help` lists
+them, the ones that need the rig marked. With `--rig URL` (or `ADMET_RIG_URL` and
+`ADMET_RIG_TOKEN` in the environment) it goes to that kernel over HTTP: a job is
+submitted, its output streamed as it comes, and its files fetched when it ends; a service
+command prints its answer. Without `--rig`, a kernel is started in this process for the
+call, on `--home`: the service commands print the local state, the rig's commands need
+instruments or `--simulated`.
 
 ```bash
 export ADMET_RIG_URL=http://<rig ip>:8765 ADMET_RIG_TOKEN=<secret>
-uv run admet session etrack                    # a new session folder for the jobs after it
-uv run admet setup --session etrack --budget 5000,1000,1000   # the session: camera, priming, reference, rest, liquid
-uv run admet stepped --pressures "790,410,520;790,360,470" --hold 10
-uv run admet stepped --flows "300,40,40;300,60,60" --hold 30 --method outline --collect 2
-uv run admet stepped --pressures "790,410,520" --no-guards --keep-video
-uv run admet reference --hold 30               # the session's reference pressures, recorded
-uv run admet wash                              # --ipa 300,80,80 --ipa-s 60 --dry 2000,2000,2000 --dry-s 120
-uv run admet view --minutes 3 --method caps
-uv run admet run tools/newtest.py              # a script: output as it comes, files into the session's folder
-uv run admet fetch <job> --wait-analysis       # its files once its videos are measured in full
-uv run admet status                            # the liquid left, the session, what runs, the analysis queue
-uv run admet sessions --limit 5                # the session setups kept on the rig, newest first
-uv run admet continue <job>                    # the person at the rig has done what the job waits for
-uv run admet continue <job> "31,21,36"         # ... with what they would type at the rig
-uv run admet cancel <job>                      # or admet estop: every channel to zero, the job stopped
-uv run admet get runs/<run>/run.db run.db      # a file of the kernel's data folder
-uv run admet status --home ~/.admet            # no --rig: a kernel in this process, the local state
-uv run admet stepped --flows "300,40,40" --hold 5 --simulated   # a simulated kernel in this process
+uv run admet exec session etrack                    # a new session folder for the jobs after it
+uv run admet exec setup --session etrack --budget 5000,1000,1000   # the session: camera, priming, reference, rest, liquid
+uv run admet exec stepped --pressures "790,410,520;790,360,470" --hold 10
+uv run admet exec stepped --flows "300,40,40;300,60,60" --hold 30 --method outline --collect 2
+uv run admet exec stepped --pressures "790,410,520" --no-guards --keep-video
+uv run admet exec reference --hold 30               # the session's reference pressures, recorded
+uv run admet exec wash                              # --ipa 300,80,80 --ipa-s 60 --dry 2000,2000,2000 --dry-s 120
+uv run admet exec view --minutes 3 --method caps
+uv run admet exec run tools/newtest.py              # a script: output as it comes, files into the session's folder
+uv run admet exec fetch <job> --wait-analysis       # its files once its videos are measured in full
+uv run admet exec status                            # the liquid left, the session, what runs, the analysis queue
+uv run admet exec sessions --limit 5                # the session setups kept on the rig, newest first
+uv run admet exec continue <job>                    # the person at the rig has done what the job waits for
+uv run admet exec continue <job> "31,21,36"         # ... with what they would type at the rig
+uv run admet exec cancel <job>                      # or admet exec estop: every channel to zero, the job stopped
+uv run admet exec status --home ~/.admet            # no --rig: a kernel in this process, the local state
+uv run admet exec stepped --flows "300,40,40" --hold 5 --simulated   # a simulated kernel in this process
 ```
 
 Every one shot takes `--rig URL` and `--token TOKEN` (defaults from the environment), and
@@ -113,7 +113,7 @@ Each job's files go to `rig_jobs/<session>_<YYYYmmdd_HHMMSS>/<name>_<job id>/` o
 for example `rig_jobs/etrack_20260612_081345/setup_20260612_081456_3e41d6/`: `job.json` (the
 job's state, output and result), `script.py` and what the job wrote. Every `setup` starts a
 new session folder, named by `--session NAME` (`session` by default), and so does
-`admet session NAME`; `rig_jobs/.current_session` holds the path of the current one, and
+`admet exec session NAME`; `rig_jobs/.current_session` holds the path of the current one, and
 every later job (`run`, `stepped`, `wash`, `view`, `reference`, `fetch`) goes into it. The first
 job with no session yet starts `session_<time>`. `fetch` writes into the job's folder wherever
 it already is under `rig_jobs` (older jobs in `rig_jobs/<id>/` too), else into the current
@@ -216,12 +216,11 @@ The service commands run at once on the kernel, not as jobs, and print their lin
 | `estop` | every channel to zero, the job stopped |
 | `continue JOB [TEXT]` | the person at the rig has done what the job waits for, with what they would type |
 
-#### fetch, session, get
+#### fetch, session
 
-Three one shots of the client alone: `fetch JOB [--wait-analysis]` downloads a job's files
-into its folder (with `--wait-analysis` once the full analysis of its videos is over),
-`session NAME` starts a new session folder, `get PATH [OUT]` prints or saves a file of the
-kernel's data folder (`runs/<run>/run.db`).
+Two one shots of the client alone: `fetch JOB [--wait-analysis]` downloads a job's files
+into its folder (with `--wait-analysis` once the full analysis of its videos is over), and
+`session NAME` starts a new session folder.
 
 ### Jobs
 
@@ -246,7 +245,7 @@ and with `{"script": "...", "name": "...", "keep_video": false}` a script; `GET 
 (`?since=N` for the output after line N), `GET /jobs/<id>/files/<name>`, `POST /jobs/<id>/cancel`,
 `POST /jobs/<id>/continue` (`{"text": "..."}`), `POST /commands/<name>` (`{"args": {...}}`) runs
 a service command at once, `GET /status`, `GET /sessions?limit=N`, `POST /estop`,
-`GET /data/<path>`.
+`GET /data/<path>` (a file of the data folder).
 
 - **stepped** connects the camera (the rig's saved settings and offsets at 320×80, live QC by
   `caps` or `outline`) and the fluidics on the rig's calibration, records one video from a second
@@ -350,7 +349,7 @@ the reason (`cancelled`).
 
 **setup** (`rig.session_setup(...)`) is the session setup, done with the person at the rig. Each
 phase is announced on the kernel's console; each wait is Enter there (or
-`admet continue <job>`), and each window ends with Esc or by closing it:
+`admet exec continue <job>`), and each window ends with Esc or by closing it:
 
 1. The fluidics connect on the rig's calibration.
 2. Camera position. A live window of the full sensor (640×480) shows the 320×80 region runs
@@ -379,7 +378,7 @@ phase is announced on the kernel's console; each wait is Enter there (or
    reference pressures, and three fields "liquid in the reservoirs, µL" prefilled with `--budget`
    when given, else the kernel's current limits; OK keeps the edited ones, Cancel the measured
    rest and the liquid as shown. Without a window they are typed in the kernel's console, the rest
-   as `oil,M1,M2` in mbar, then the liquid in µL (or sent with `admet continue <job> "31,21,36"`);
+   as `oil,M1,M2` in mbar, then the liquid in µL (or sent with `admet exec continue <job> "31,21,36"`);
    a bare Enter keeps the measured ones, or the prefilled liquid. The chip goes to those rest
    pressures and they are checked.
 9. The session is kept as a row of `agent.db` in the home's control folder (its own database,
@@ -397,7 +396,7 @@ reference (`"A"`, `reference`) and back to its rest pressures; the flows are onl
 
 A job waits for the person at the rig with `wait_for_user(message)`: the message shows on the
 kernel's console and as `waiting` in `status`, and the job goes on when Enter is pressed in the
-console or `admet continue <job>` is sent; cancelling the job ends the wait. With
+console or `admet exec continue <job>` is sent; cancelling the job ends the wait. With
 `answer=True` it returns the line typed before Enter (or the text sent with `continue`).
 
 ### The console
@@ -405,7 +404,7 @@ console or `admet continue <job>` is sent; cancelling the job ends the wait. Wit
 The kernel's own console takes **commands** too, so the person at the rig can work without the
 Mac or the network: a line typed while no job waits is a command, run with Enter (`help` lists
 them from the registry, with the ones this kernel cannot run marked; `COMMAND --help` gives a
-command's options, the same as `admet COMMAND --help`). The commands that run liquid or hardware
+command's options, the same as `admet exec COMMAND --help`). The commands that run liquid or hardware
 are sent as ordinary jobs, named `console-<command>`: the same queue, liquid budget and files as
 a job sent from another computer, the same one-line script. The service commands run at once.
 
@@ -413,10 +412,10 @@ a job sent from another computer, the same one-line script. The service commands
 status                     the liquid used, the session, the job under way, the analysis queue
 jobs [--limit N]           the last jobs and their state
 sessions [--limit N]       the session setups kept, newest first
-setup [...]                as admet setup
-reference [--hold S ...]   as admet reference (--no-guards, --keep-video too)
+setup [...]                as admet exec setup
+reference [--hold S ...]   as admet exec reference (--no-guards, --keep-video too)
 stepped --pressures "o,m1,m2;..." | --flows "o,m1,m2;..." [--hold S --method caps|outline --label L --collect 2,3 --no-guards]
-wash [...]                 as admet wash
+wash [...]                 as admet exec wash
 view [--minutes N --method caps|outline]
 run SCRIPT                 a script on the rig computer, as a job
 cancel [JOB]               cancel the job under way, or JOB
@@ -471,7 +470,7 @@ L/w, CV of L, rate, phi, pressures, flows and sensor volume, the drift of its pe
 per 10 s) and `steady` when that drift is under 1 % and the CV of L under 5 %; report2.png then
 marks the steps and adds their table. These go to the run's folder and the job's, and the video
 is then removed unless the job asked to keep it (a video whose analysis fails stays). `status`
-shows the queue; `admet fetch <job> --wait-analysis` downloads the job's files once it is done. A
+shows the queue; `admet exec fetch <job> --wait-analysis` downloads the job's files once it is done. A
 video left unmeasured when the kernel stopped is measured after it starts again. The run's record,
 timeline and the rest stay. A script runs as Python on the rig's computer: keep the token private
 and stop the kernel when it is not in use.
@@ -521,6 +520,6 @@ uv run admet install-sdk --force            # replace an SDK already there
 |---|---|
 | `ADMET_HOME` | The admet home, instead of `~/.admet` |
 | `ADMET_AGENT_TOKEN` | The token `admet serve` asks of every HTTP request, when `--token` is not given |
-| `ADMET_RIG_URL` | The kernel a one shot (`admet <command>`) goes to, when `--rig` is not given |
+| `ADMET_RIG_URL` | The kernel a one shot (`admet exec <command>`) goes to, when `--rig` is not given |
 | `ADMET_RIG_TOKEN` | Its token, when `--token` is not given |
 | `ADMET_FLUIGENT_SDK_PATH` | The Python folder of a Fluigent SDK to use (the one containing `Fluigent/SDK`); it takes precedence over the vendored copy |

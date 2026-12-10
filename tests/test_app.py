@@ -25,28 +25,39 @@ def _free_port() -> int:
 
 
 class SurfaceTests(unittest.TestCase):
-    def test_the_command_line_is_serve_its_fronts_install_sdk_and_the_registry_s_commands_as_one_shots(self):
+    def test_the_command_line_is_serve_its_fronts_install_sdk_and_exec_with_the_registry_s_commands(self):
         from admet.kernel import commands
 
-        self.assertEqual(set(_commands()), {"serve", "control", "analyze", "install-sdk", "fetch", "session", "get",
-                                            *commands.COMMANDS})
+        self.assertEqual(set(_commands()), {"serve", "control", "analyze", "install-sdk", "exec"})
         shown = build_parser().format_help()
-        for command in ("serve", "control", "analyze", "install-sdk", "stepped", "setup", "status", "continue", "fetch"):
+        for command in ("serve", "control", "analyze", "install-sdk", "exec"):
             self.assertIn(f"  {command} ", shown)
-        for gone in ("agent", "describe", "rig", "export", "export-run", "run-reference"):
+        one_shots = _commands()["exec"]._subparsers._group_actions[0].choices
+        self.assertEqual(set(one_shots), {"fetch", "session", *commands.COMMANDS})
+        shown = _commands()["exec"].format_help()
+        self.assertIn("    stepped    steps of three pressures or flows, one recording, back to rest", shown)
+        flat = " ".join(shown.split())                                          # argparse wraps the lines
+        self.assertEqual(flat.count("(needs the rig)"), 5)                      # stepped, reference, wash, setup, view
+        self.assertNotIn("(needs the rig)", flat.split(" run ", 1)[1])
+        self.assertIn("    status     the liquid used, the session, the job under way, the analysis", shown)
+        self.assertIn("    fetch      download a job's files", shown)
+        for gone in ("agent", "describe", "rig", "export", "export-run", "run-reference", "get", "stepped", "status"):
             with self.subTest(gone=gone), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
                 build_parser().parse_args([gone])
             self.assertEqual(caught.exception.code, 2)
-        args = build_parser().parse_args(["stepped", "--flows", "300,40,40", "--rig", "http://rig:8765", "--token", "t",
-                                          "--name", "dose", "--out", "jobs"])
-        self.assertEqual((args.command, args.flows, args.rig, args.token, args.name, str(args.out), args.simulated),
-                         ("stepped", [(300.0, 40.0, 40.0)], "http://rig:8765", "t", "dose", "jobs", False))
-        args = build_parser().parse_args(["setup", "--session", "etrack", "--budget", "5000,1000,1000"])
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            build_parser().parse_args(["exec", "get", "runs/x"])
+        args = build_parser().parse_args(["exec", "stepped", "--flows", "300,40,40", "--rig", "http://rig:8765",
+                                          "--token", "t", "--name", "dose", "--out", "jobs"])
+        self.assertEqual((args.command, args.exec_command, args.flows, args.rig, args.token, args.name, str(args.out),
+                          args.simulated),
+                         ("exec", "stepped", [(300.0, 40.0, 40.0)], "http://rig:8765", "t", "dose", "jobs", False))
+        args = build_parser().parse_args(["exec", "setup", "--session", "etrack", "--budget", "5000,1000,1000"])
         self.assertEqual((args.session, args.budget, args.rig, str(args.out)), ("etrack", (5000.0, 1000.0, 1000.0), None, "rig_jobs"))
-        args = build_parser().parse_args(["fetch", "20260612_081456_3e41d6", "--wait-analysis"])
+        args = build_parser().parse_args(["exec", "fetch", "20260612_081456_3e41d6", "--wait-analysis"])
         self.assertEqual((args.job, args.wait_analysis, str(args.out)), ("20260612_081456_3e41d6", True, "rig_jobs"))
-        self.assertEqual(build_parser().parse_args(["continue", "abc", "31,21,36"]).text, "31,21,36")
-        self.assertEqual(build_parser().parse_args(["session", "etrack"]).name, "etrack")
+        self.assertEqual(build_parser().parse_args(["exec", "continue", "abc", "31,21,36"]).text, "31,21,36")
+        self.assertEqual(build_parser().parse_args(["exec", "session", "etrack"]).name, "etrack")
 
     def test_serve_parses_its_options_and_nothing_about_a_run(self):
         args = build_parser().parse_args(["serve"])
@@ -79,7 +90,8 @@ class SurfaceTests(unittest.TestCase):
                 self.assertEqual({key: getattr(args, key) for key in expected}, expected)
 
     def test_help_starts_nothing(self):
-        for argv in (["serve", "--help"], ["control", "--help"], ["analyze", "--help"]):
+        for argv in (["serve", "--help"], ["control", "--help"], ["analyze", "--help"], ["exec", "--help"],
+                     ["exec", "wash", "--help"]):
             with self.subTest(argv=argv), patch("admet.app.run_serve", side_effect=AssertionError("served")):
                 with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as caught:
                     main(argv)
