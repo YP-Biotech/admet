@@ -24,7 +24,10 @@ from admet.core.droplets import dispersed_flow_ul_min, expected_rate_hz  # noqa:
 from admet.engines.acquisition.fluidics.config import FLUIDIC_CHANNEL_LABELS
 from admet.engines.opencv.blur import blur_px
 from admet.ui import theme
+from admet.ui.analyze_gates import classify, excluded_classes, gate_report, normalize_gates, object_properties, report_text
 from admet.ui.series_style import SeriesStyle, series_styles
+
+SUMMARY = "summary.json"               # beside rows.jsonl: the gates the summary was last made with, and what they did
 
 
 @dataclass(frozen=True)
@@ -39,10 +42,21 @@ class StoredResult:
     run: str = ""                      # the run folder the source came from, if any
     replicate: int | None = None       # which replicate of its run the source is, if any
     condition: str = ""                      # the generation condition of the source, if any
+    summary: dict[str, Any] = field(default_factory=dict)   # summary.json: the gates last applied and their report
 
     @property
     def rows_path(self) -> Path:
         return self.result_dir / "rows.jsonl"
+
+    @property
+    def summary_path(self) -> Path:
+        return self.result_dir / SUMMARY
+
+    @property
+    def applied_gates(self) -> dict[str, Any] | None:
+        """The gates the summary was last made with; None when no summary was made yet."""
+        gates = self.summary.get("gates") if self.summary else None
+        return normalize_gates(gates) if isinstance(gates, dict) else None
 
     @property
     def settings(self) -> dict[str, Any]:
@@ -109,6 +123,8 @@ class FileResult:
     # area µm², centroid x and y µm, inclusions (None where the engine has none or they are not shown),
     # then a video droplet's length and width µm, L/w and plug volume nL (None for an image's).
     droplet_rows: tuple[tuple, ...] = ()
+    gates: dict[str, Any] = field(default_factory=dict)          # the gates applied, as kept; empty when none were
+    gate_report: dict[str, Any] = field(default_factory=dict)    # what they did: the mode, each class's count and volume
 
     @property
     def protocol(self) -> str:
@@ -142,6 +158,20 @@ class FileResult:
     @property
     def mean_l_over_w(self) -> float:
         return mean(self.l_over_w) if self.l_over_w else 0.0
+
+    @property
+    def median_l_over_w(self) -> float:
+        """The main mode's size: the median L/w of the droplets the gates kept."""
+        return median(self.l_over_w) if self.l_over_w else 0.0
+
+    @property
+    def median_diameter(self) -> float:
+        return median(self.diameters) if self.diameters else 0.0
+
+    @property
+    def excluded_text(self) -> str:
+        """What the gates left out, in one line; empty when nothing was."""
+        return report_text(self.gate_report)
 
     @property
     def std_l_over_w(self) -> float:
@@ -206,7 +236,30 @@ def load_stored_result(result_dir: Path, *, source_path: Path, engine: str, samp
     if not isinstance(metadata, dict):
         return None
     return StoredResult(source_path=Path(source_path), engine=engine, sample_id=sample_id, result_dir=result_dir,
-                        metadata=metadata, run=run, replicate=replicate, condition=condition)
+                        metadata=metadata, run=run, replicate=replicate, condition=condition,
+                        summary=read_summary(result_dir))
+
+
+def read_summary(result_dir: Path) -> dict[str, Any]:
+    """The summary kept beside a result's rows, empty when none was made yet."""
+    try:
+        loaded = json.loads((Path(result_dir) / SUMMARY).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def write_summary(result_dir: Path, result: FileResult) -> dict[str, Any]:
+    """Keep a result's summary beside its rows: the gates it was made with and what they did, so the next
+    read tells whether the gates changed since. Detection is never run for this."""
+    from admet.core.files import write_atomic
+
+    summary = {"computed_at": datetime.now().astimezone().isoformat(timespec="seconds"), "gates": dict(result.gates),
+               "report": dict(result.gate_report), "droplets": result.droplets,
+               "median": result.median_l_over_w if result.lengths else result.median_diameter,
+               "cv_pct": result.size_cv_percent}
+    write_atomic(Path(result_dir) / SUMMARY, json.dumps(summary, indent=2, default=str) + "\n")
+    return summary
 
 
 def stale_window(metadata: dict[str, Any]) -> bool:
@@ -247,7 +300,8 @@ PLOT_POINTS = 6000      # detections kept per file for the plots: a uniform samp
 
 def file_results(stored: StoredResult, rows, corrections: dict[tuple[str, str], dict[str, Any]] | None = None,
                  scales: dict[tuple[str, str], tuple[float, float]] | None = None,
-                 settings: dict[tuple[str, str], dict[str, Any]] | None = None) -> list[FileResult]:
+                 settings: dict[tuple[str, str], dict[str, Any]] | None = None,
+                 gates: dict[tuple[str, str], dict[str, Any] | None] | None = None) -> list[FileResult]:
     """The source's result from its stored rows, in one pass: distributions per droplet, rate and speed.
 
     CORRECTIONS, by (engine, source path), are what the user changed by hand on imaging droplets:
@@ -257,8 +311,10 @@ def file_results(stored: StoredResult, rows, corrections: dict[tuple[str, str], 
     read-time settings: for a video the window (skip left and right, % of the width) and the gate
     (% of the width), which choose among the droplets the whole-width run found and where they are
     counted, and the blur (exposure, camera rate, share) its outlines are unblurred by; for an image folder the frame limit (the first frames only) and whether inclusions
-    are shown. Rows are grouped by the file id they carry, so a rows file holding more than one
-    file (as none written now does) still gives one result each.
+    are shown. GATES, by the same key, are the rules every object is classed by once all are read
+    (see analyze_gates): the classes a gate excludes leave the distributions and are reported; a
+    file with no gates (None) keeps every object. Rows are grouped by the file id they carry, so a
+    rows file holding more than one file (as none written now does) still gives one result each.
     """
     source = str(stored.source_path)
     files: dict[tuple[str, str], dict[str, Any]] = {}
@@ -267,17 +323,20 @@ def file_results(stored: StoredResult, rows, corrections: dict[tuple[str, str], 
         kind = row.get("kind")
         acc = files.get(key)
         if acc is None:
-            acc = files[key] = {"context": {}, "per_droplet": {}, "loose_d": [], "loose_a": [], "points": [],
-                                "seen": 0, "inclusions": [], "frames": set(), "um": False,
+            file_gates = (gates or {}).get((stored.engine, source))
+            acc = files[key] = {"context": {}, "per_droplet": {}, "loose": [], "points": [],
+                                "seen": 0, "frames": set(), "um": False,
                                 "job": stored.metadata, "source": source, "rng": random.Random(0),
                                 "fixes": (corrections or {}).get((stored.engine, source), {}),
                                 "scale": tuple((scales or {}).get((stored.engine, source), (0.0, 0.0))),
                                 "read": dict((settings or {}).get((stored.engine, source), {})),
-                                "width": None, "frames_kept": [], "loose_rows": [], "smear_px": 0.0,
-                                "blur_px": 0.0}
+                                "gates": normalize_gates(file_gates) if isinstance(file_gates, dict) else None,
+                                "width": None, "height": None, "frames_kept": [], "smear_px": 0.0, "blur_px": 0.0}
+            acc["margin"] = float(acc["gates"]["whole"]["margin_px"]) if acc["gates"] else 2.0
         if kind == "run_context":
             acc["context"] = _values(row)
             acc["width"] = _num(acc["context"].get("frame_width"))
+            acc["height"] = _num(acc["context"].get("frame_height"))
             acc["smear_px"] = blur_px(_num(acc["context"].get("speed_px_frame")),
                                       _num(acc["read"].get("exposure_us")), _num(acc["read"].get("camera_fps")))
             acc["blur_px"] = acc["smear_px"] * max(_num(acc["read"].get("blur_share")) or 0.0, 0.0)
@@ -304,8 +363,6 @@ def file_results(stored: StoredResult, rows, corrections: dict[tuple[str, str], 
         elif kind == "detection" and area and acc["blur_px"]:
             area = unblurred_area(area, _num(values.get("bbox_height")) or 0.0, acc["blur_px"])
             diameter = 2 * math.sqrt(area / math.pi)
-        if kind == "droplet":
-            acc["inclusions"].append(corrected_inclusions(values, fix))
         cx = _num(values.get("centroid_x", values.get("center_x")))
         cy = _num(values.get("centroid_y", values.get("center_y")))
         if frame is not None and cx is not None and cy is not None:
@@ -315,15 +372,12 @@ def file_results(stored: StoredResult, rows, corrections: dict[tuple[str, str], 
         droplet_id = None if kind == "droplet" else _num(
             values.get("droplet_id") if values.get("droplet_id") is not None else values.get("track_id"))
         if droplet_id is None:
-            if diameter:
-                acc["loose_d"].append(diameter)
-            if area:
-                acc["loose_a"].append(area)
-            if kind == "droplet":
-                acc["loose_rows"].append((frame, diameter, area, cx, cy, corrected_inclusions(values, fix)))
+            if diameter or area:
+                acc["loose"].append({"frame": frame, "d": diameter, "a": area, "cx": cx, "cy": cy, "kind": kind,
+                                     "inclusions": corrected_inclusions(values, fix), "values": values})
             continue
         entry = acc["per_droplet"].setdefault(int(droplet_id), {"d": [], "a": [], "f": [], "x": [], "cx": [], "cy": [],
-                                                                "l": [], "w": []})
+                                                                "l": [], "w": [], "shape": [], "cut": []})
         length, height = _num(values.get("length_subpx")), _num(values.get("height_subpx"))
         if kind == "detection" and length and height:
             # Along the flow (x) the streak is taken off, as it is off the area; across, the droplet is as seen.
@@ -339,7 +393,67 @@ def file_results(stored: StoredResult, rows, corrections: dict[tuple[str, str], 
         if cx is not None and cy is not None:
             entry["cx"].append(cx)
             entry["cy"].append(cy)
+        if kind == "detection":                        # what the gates judge a droplet by, per sighting
+            entry["shape"].append((_num(values.get("circularity")), _num(values.get("solidity")),
+                                   _ratio(values.get("interior_mean"), values.get("background_mean"))))
+            entry["cut"].append(_cut_flag(values, acc["width"], acc["margin"]))
     return [_finish(stored, key, acc) for key, acc in sorted(files.items())]
+
+
+def _ratio(above: Any, below: Any) -> float | None:
+    numerator, denominator = _num(above), _num(below)
+    return numerator / denominator if numerator is not None and denominator else None
+
+
+def _cut_flag(values: dict[str, Any], width: float | None, margin: float) -> bool | None:
+    """Whether a video detection touches the frame's left or right edge; None without a box or a width."""
+    x, w = _num(values.get("bbox_x")), _num(values.get("bbox_width"))
+    if x is None or w is None or not width:
+        return None
+    return x <= margin or x + w >= width - margin
+
+
+def _gated(acc: dict[str, Any], engine: str, scale: float, channel: float) -> tuple[dict, list, dict, dict]:
+    """The file's objects classed under its gates: the tracked droplets and the loose objects kept, the
+    gates as applied and their report; without gates everything is kept and nothing reported."""
+    per_droplet, loose, gates = acc["per_droplet"], acc["loose"], acc["gates"]
+    if gates is None:
+        return per_droplet, loose, {}, {}
+    frame = (int(acc["width"]), int(acc["height"] or 0)) if acc["width"] else None
+    margin = acc["margin"]
+    ids = sorted(per_droplet)
+    objects = [_tracked_properties(per_droplet[droplet_id], acc["um"], scale, engine, channel) for droplet_id in ids]
+    for item in loose:
+        values = item["values"]
+        own = (int(_num(values.get("image_width")) or 0), int(_num(values.get("image_height")) or 0))
+        objects.append(object_properties(values, scale=scale, engine=engine, frame=own if own[0] else frame,
+                                         channel_um=channel, blur_px=acc["blur_px"], margin_px=margin))
+    classes = classify(objects, gates)
+    excluded = excluded_classes(gates)
+    kept = {droplet_id: per_droplet[droplet_id] for droplet_id, klass in zip(ids, classes) if klass not in excluded}
+    kept_loose = [item for item, klass in zip(loose, classes[len(ids):]) if klass not in excluded]
+    return kept, kept_loose, gates, gate_report(objects, classes, gates)
+
+
+def _tracked_properties(entry: dict[str, Any], in_um: bool, scale: float, engine: str, channel: float) -> dict[str, Any]:
+    """A followed droplet as one object: the medians over its sightings; cut when most of them were."""
+    shapes = [s for s in entry["shape"] if s is not None]
+    values = {("diameter_um" if in_um else "equivalent_diameter"): median(entry["d"]) if entry["d"] else None,
+              ("area_um2" if in_um else "area"): median(entry["a"]) if entry["a"] else None,
+              "length_subpx": median(entry["l"]) if entry["l"] else None,
+              "height_subpx": median(entry["w"]) if entry["w"] else None,
+              "centroid_x": mean(entry["cx"]) if entry["cx"] else None,
+              "centroid_y": mean(entry["cy"]) if entry["cy"] else None}
+    for index, key in enumerate(("circularity", "solidity")):
+        known = [s[index] for s in shapes if s[index] is not None]
+        values[key] = median(known) if known else None
+    brightness = [s[2] for s in shapes if s[2] is not None]
+    if brightness:
+        values["interior_mean"], values["background_mean"] = median(brightness), 1.0
+    props = object_properties(values, scale=scale, engine=engine, channel_um=channel)
+    cuts = [flag for flag in entry["cut"] if flag is not None]
+    props["cut"] = sum(cuts) > len(cuts) / 2 if cuts else None
+    return props
 
 
 def _within_read_settings(acc: dict[str, Any], kind: str, values: dict[str, Any], frame: float | None) -> bool:
@@ -420,26 +534,27 @@ def _finish(stored: StoredResult, key: tuple[str, str], acc: dict[str, Any]) -> 
     scale = acc["scale"][0] or _num(analysis.get("microns_per_pixel")) or 1.0
     fps = acc["scale"][1] or _num(analysis.get("fps")) or 0.0
     to_um = 1.0 if acc["um"] else scale                  # engine rows in px are scaled; µm rows are kept
-    diameters = [median(e["d"]) * to_um for e in acc["per_droplet"].values() if e["d"]] \
-        + [d * to_um for d in acc["loose_d"]]
-    areas = [median(e["a"]) * to_um * to_um for e in acc["per_droplet"].values() if e["a"]] \
-        + [a * to_um * to_um for a in acc["loose_a"]]
     slide = _num(acc["read"].get("slide_height_um")) or 0.0
-    if engine == "cellpose" and slide > 0:          # imaged in a slide lower than the droplets: unsquashed
-        diameters = [unsquashed_diameter(d, slide) for d in diameters]
     channel = (_num(acc["read"].get("channel_width_um")) or _num(analysis.get("channel_width_um"))
                or CHANNEL_WIDTH_UM) if engine != "cellpose" else 0.0
-    sized = [e for e in acc["per_droplet"].values() if e["l"]]
+    per_droplet, loose, gates, report = _gated(acc, engine, scale, channel)
+    diameters = [median(e["d"]) * to_um for e in per_droplet.values() if e["d"]] \
+        + [item["d"] * to_um for item in loose if item["d"]]
+    areas = [median(e["a"]) * to_um * to_um for e in per_droplet.values() if e["a"]] \
+        + [item["a"] * to_um * to_um for item in loose if item["a"]]
+    if engine == "cellpose" and slide > 0:          # imaged in a slide lower than the droplets: unsquashed
+        diameters = [unsquashed_diameter(d, slide) for d in diameters]
+    sized = [e for e in per_droplet.values() if e["l"]]
     lengths = [median(e["l"]) * scale for e in sized]
     widths = [median(e["w"]) * scale for e in sized]
     volumes = [plug_volume_nl(length, width, channel) for length, width in zip(lengths, widths)]
-    droplet_rows = _droplet_rows(acc, engine, to_um, scale, slide, channel)
+    droplet_rows = _droplet_rows(per_droplet, loose, acc["read"], engine, to_um, scale, slide, channel)
     spans: list[tuple[float, float, float]] = []
     arrivals: list[float] = []
     speeds: list[float] = []
     timed: list[tuple[float, float]] = []                 # (first frame, diameter) per tracked droplet
     timed_lengths: list[tuple[float, float]] = []         # (first frame, length) per tracked droplet
-    for droplet_id, entry in sorted(acc["per_droplet"].items()):
+    for droplet_id, entry in sorted(per_droplet.items()):
         if not entry["f"]:
             continue
         order = sorted(range(len(entry["f"])), key=lambda i: entry["f"][i])
@@ -465,7 +580,7 @@ def _finish(stored: StoredResult, key: tuple[str, str], acc: dict[str, Any]) -> 
     gate_pct = _num(acc["read"].get("gate_pct"))
     if acc["width"] and gate_pct is not None and 0 < gate_pct < 100:
         # The gate of the day, counted over the stored tracks: no new run for a moved gate.
-        passed = gate_crossings(acc["per_droplet"], acc["width"] * gate_pct / 100)
+        passed = gate_crossings(per_droplet, acc["width"] * gate_pct / 100)
         gaps = [b - a for a, b in zip(passed, passed[1:])]
         crossings, period_frames = len(passed), (mean(gaps) if gaps else 0.0)
         if generation.get("method") != "spacing":
@@ -493,6 +608,7 @@ def _finish(stored: StoredResult, key: tuple[str, str], acc: dict[str, Any]) -> 
         expected = expected_rate_hz(dispersed, median(diameters)) if dispersed and diameters else 0.0
     analyzed_at = str(meta.get("analyzed_at") or "")
     points = sorted(acc["points"])
+    counted = len(per_droplet) or len([item for item in loose if item["d"]])
     settings = _run_settings(stored, analysis, _as_dict(context.get("detection")))
     settings.update({"microns_per_pixel": scale, "fps": fps, "channel_width_um": channel} if engine != "cellpose"
                     else {"px_to_um": scale})
@@ -517,10 +633,8 @@ def _finish(stored: StoredResult, key: tuple[str, str], acc: dict[str, Any]) -> 
         fps=fps,
         scale=scale,
         frames=len(acc["frames"]),
-        droplets=(len(acc["loose_d"]) if acc["fixes"] else
-                  (len(acc["per_droplet"]) or len(acc["loose_d"])) if filtered else
-                  int(_num(meta.get("total_droplets") or meta.get("droplet_count")) or 0)
-                  or len(acc["per_droplet"]) or len(acc["loose_d"])),
+        droplets=(counted if acc["fixes"] or filtered or report.get("excluded") else
+                  int(_num(meta.get("total_droplets") or meta.get("droplet_count")) or 0) or counted),
         rate_hz=float(rate or 0.0),
         speed_mm_s=float(speed or 0.0),
         rate_note=rate_note,
@@ -539,13 +653,16 @@ def _finish(stored: StoredResult, key: tuple[str, str], acc: dict[str, Any]) -> 
         timed_diameters=tuple(sorted(((f - arrivals[0]) / fps, d) for f, d in timed)) if arrivals and fps else (),
         timed_lengths=tuple(sorted(((f - arrivals[0]) / fps, d) for f, d in timed_lengths)) if arrivals and fps else (),
         spans=tuple(spans),
-        inclusion_counts=() if acc["read"].get("detect_inclusions") is False else tuple(acc["inclusions"]),
+        inclusion_counts=() if acc["read"].get("detect_inclusions") is False else
+        tuple(item["inclusions"] for item in loose if item["kind"] == "droplet"),
         droplet_rows=droplet_rows,
+        gates=gates,
+        gate_report=report,
     )
 
 
-def _droplet_rows(acc: dict[str, Any], engine: str, to_um: float, scale: float, slide: float,
-                  channel: float) -> tuple[tuple, ...]:
+def _droplet_rows(per_droplet: dict[int, dict[str, Any]], loose: list[dict[str, Any]], read: dict[str, Any],
+                  engine: str, to_um: float, scale: float, slide: float, channel: float) -> tuple[tuple, ...]:
     """A row per droplet kept, in µm: a tracked droplet's median size and mean centroid over its frames, with
     its length, width, L/w over CHANNEL and plug volume; an imaging droplet as found in its image
     (unsquashed when a slide height is set), numbered in order."""
@@ -555,7 +672,7 @@ def _droplet_rows(acc: dict[str, Any], engine: str, to_um: float, scale: float, 
         return round(value * factor, 3) if value is not None else None
 
     rows = []
-    for droplet_id, entry in sorted(acc["per_droplet"].items()):
+    for droplet_id, entry in sorted(per_droplet.items()):
         if not entry["d"] and not entry["a"]:
             continue
         length = um(median(entry["l"]), scale) if entry["l"] else None
@@ -567,8 +684,9 @@ def _droplet_rows(acc: dict[str, Any], engine: str, to_um: float, scale: float, 
                      um(median(entry["a"]) if entry["a"] else None, to_um * to_um),
                      um(mean(entry["cx"]) if entry["cx"] else None, to_um_xy),
                      um(mean(entry["cy"]) if entry["cy"] else None, to_um_xy), None, *size))
-    shown = acc["read"].get("detect_inclusions") is not False
-    for n, (frame, diameter, area, cx, cy, inclusions) in enumerate(acc["loose_rows"], start=1):
+    shown = read.get("detect_inclusions") is not False
+    for n, item in enumerate((item for item in loose if item["kind"] == "droplet"), start=1):
+        frame, diameter, area, cx, cy, inclusions = (item[key] for key in ("frame", "d", "a", "cx", "cy", "inclusions"))
         d = diameter * to_um if diameter is not None else None
         if d is not None and engine == "cellpose" and slide > 0:
             d = unsquashed_diameter(d, slide)
@@ -1353,11 +1471,13 @@ AGGREGATED_FIELDS = ("sample", "condition", "droplets", "l_over_w", "cv", "rate"
 
 
 SAMPLE_FIELDS = ("sample", "opencv", "cv_droplets", "cv_l_over_w", "cv_cv", "cv_volume", "cv_diameter", "cv_rate",
-                 "cellpose", "cp_diameter", "cp_cv", "cp_inclusions", "live", "live_rate", "live_cv")
+                 "cv_gates", "cellpose", "cp_diameter", "cp_cv", "cp_inclusions", "cp_gates", "live", "live_rate",
+                 "live_cv")
 SAMPLE_LABELS = {"sample": "Sample", "opencv": "OpenCV", "cv_droplets": "Droplets", "cv_l_over_w": "L/w",
                  "cv_cv": "CV of L, %", "cv_volume": "Volume, nL", "cv_diameter": "Projected d, µm",
-                 "cv_rate": "Rate, /s", "cellpose": "Cellpose", "cp_diameter": "d, µm",
-                 "cp_cv": "CV, %", "cp_inclusions": "Incl.", "live": "Live", "live_rate": "Rate, /s", "live_cv": "CV, %"}
+                 "cv_rate": "Rate, /s", "cv_gates": "Excluded", "cellpose": "Cellpose", "cp_diameter": "d, µm",
+                 "cp_cv": "CV, %", "cp_inclusions": "Incl.", "cp_gates": "Excluded", "live": "Live",
+                 "live_rate": "Rate, /s", "live_cv": "CV, %"}
 SAMPLE_TICKS = ("opencv", "cellpose", "live")
 SAMPLE_HTML = tuple(field for field in SAMPLE_FIELDS if field not in SAMPLE_TICKS)
 
@@ -1365,8 +1485,9 @@ SAMPLE_HTML = tuple(field for field in SAMPLE_FIELDS if field not in SAMPLE_TICK
 def sample_cells(name: str, style: SeriesStyle | None, opencv: FileResult | None, cellpose: FileResult | None,
                  live: LiveQC | None, ticks: dict[str, bool], *, status: dict[str, str] | None = None) -> dict[str, Any]:
     """One sample's line of the Results table: a tick per source it has, OpenCV, Cellpose and Live, and the
-    numbers of each beside its tick, greyed when the tick is off. STATUS says, per source, why a number is
-    missing: "stale", "not run"."""
+    numbers of each beside its tick, greyed when the tick is off: the main mode's median size with its
+    mean under it, the CV of the size, and what the gates excluded. STATUS says, per source, why a
+    number is missing: "stale", "not run"."""
     colour = style.color if style is not None else "var(--text-disabled)"
     status = status or {}
 
@@ -1380,23 +1501,33 @@ def sample_cells(name: str, style: SeriesStyle | None, opencv: FileResult | None
     def missing(kind: str) -> str:
         return html.escape(status.get(kind, "—"))
 
+    def excluded(result: FileResult | None) -> str:
+        if result is None:
+            return "—"
+        if not result.gate_report:
+            return "no gates yet" if result.engine else "—"
+        return html.escape(result.excluded_text or "nothing")
+
     on = {kind: bool(ticks.get(kind)) for kind in SAMPLE_TICKS}
     has = {"opencv": opencv is not None, "cellpose": cellpose is not None, "live": live is not None}
     cells: dict[str, Any] = {
         "sample": cell(f'<span class="swatch" style="background:{colour}"></span>{html.escape(name)}'),
         "cv_droplets": cell(f"{opencv.droplets}" if opencv is not None else missing("opencv"), on=on["opencv"]),
-        "cv_l_over_w": cell(f"{opencv.mean_l_over_w:.2f}" if sized else "—", on=on["opencv"],
-                            sub=size_text(opencv) if sized else ""),
+        "cv_l_over_w": cell(f"{opencv.median_l_over_w:.2f}" if sized else "—", on=on["opencv"],
+                            sub=f"mean {opencv.mean_l_over_w:.2f} · {size_text(opencv)}" if sized else ""),
         "cv_cv": cell(f"{opencv.cv_length_percent:.1f}" if sized else "—", on=on["opencv"]),
         "cv_volume": cell(f"{opencv.volume_nl:.3f}" if sized else "—", on=on["opencv"],
                           sub=f"flow {opencv.flow_volume_nl:.3f}" if sized and opencv.flow_volume_nl else ""),
         "cv_diameter": cell(f"{opencv.mean_diameter:.1f}" if opencv is not None and opencv.diameters else "—", on=on["opencv"]),
         "cv_rate": cell(f"{opencv.rate_hz:.0f}" if opencv is not None and opencv.rate_hz else "—", on=on["opencv"]),
-        "cp_diameter": cell(f"{cellpose.mean_diameter:.1f}" if cellpose is not None and cellpose.diameters
-                            else missing("cellpose"), on=on["cellpose"]),
+        "cv_gates": cell(excluded(opencv), on=on["opencv"]),
+        "cp_diameter": cell(f"{cellpose.median_diameter:.1f}" if cellpose is not None and cellpose.diameters
+                            else missing("cellpose"), on=on["cellpose"],
+                            sub=f"mean {cellpose.mean_diameter:.1f}" if cellpose is not None and cellpose.diameters else ""),
         "cp_cv": cell(f"{cellpose.cv_percent:.1f}" if cellpose is not None and cellpose.diameters else "—", on=on["cellpose"]),
         "cp_inclusions": cell(f"{mean(cellpose.inclusion_counts):.2f}" if cellpose is not None and cellpose.inclusion_counts
                               else "—", on=on["cellpose"]),
+        "cp_gates": cell(excluded(cellpose), on=on["cellpose"]),
         "live_rate": cell(f"{live.rate_hz:.0f}" if live is not None and live.rate_hz else "—", on=on["live"],
                           sub=state_html(live.state) if live is not None else ""),
         "live_cv": cell(f"{live.cv_percent:.1f}" if live is not None and live.cv_percent else "—", on=on["live"]),
@@ -1481,10 +1612,14 @@ def summary_csv(results: list[FileResult], lives: Sequence[LiveQC] = ()) -> byte
                      "length_mean_um", "length_sd_um", "length_cv_percent", "width_mean_um", "channel_width_um",
                      "volume_nl", "flow_volume_nl", "projected_diameter_mean_um", "projected_diameter_sd_um",
                      "projected_diameter_cv_percent", "area_mean_um2", "area_sd_um2", "rate_hz", "speed_mm_s",
-                     "inclusions_mean", "state"])
+                     "inclusions_mean", "state", "l_over_w_median", "projected_diameter_median_um", "mode_size_um",
+                     "excluded_count", "excluded_volume_percent", "excluded"])
     for r in results:
         imaging = r.engine == "cellpose"
         sized = bool(r.lengths)
+        report = r.gate_report or {}
+        excluded_volume = sum(entry.get("volume_pct", 0.0) for entry in (report.get("classes") or {}).values()
+                              if entry.get("excluded"))
         writer.writerow([r.sample_id, r.condition, r.replicate or "", r.engine, r.droplets,
                          _fmt(r.mean_l_over_w, 4) if sized else "", _fmt(r.std_l_over_w, 4) if sized else "",
                          _fmt(r.mean_length, 3) if sized else "", _fmt(r.std_length, 3) if sized else "",
@@ -1496,12 +1631,16 @@ def summary_csv(results: list[FileResult], lives: Sequence[LiveQC] = ()) -> byte
                          _fmt(r.std_area, 2) if r.areas else "",
                          "" if imaging or not r.rate_hz else _fmt(r.rate_hz, 3),
                          "" if imaging or not r.speed_mm_s else _fmt(r.speed_mm_s, 3),
-                         _fmt(mean(r.inclusion_counts), 3) if imaging and r.inclusion_counts else "", ""])
+                         _fmt(mean(r.inclusion_counts), 3) if imaging and r.inclusion_counts else "", "",
+                         _fmt(r.median_l_over_w, 4) if sized else "", _fmt(r.median_diameter, 3) if r.diameters else "",
+                         _fmt(report.get("mode"), 3) if report.get("mode") else "",
+                         report.get("excluded", "") if report else "", _fmt(excluded_volume, 2) if report else "",
+                         r.excluded_text])
     for live in lives:
         in_um = live.diameter and live.diameter_unit == "um"
         writer.writerow([live.sample_id, live.condition, live.replicate or "", "live", f"{live.count:.0f}",
                          "", "", "", "", "", "", "", "", "", _fmt(live.diameter, 1) if in_um else "", "", _fmt(live.cv_percent, 2) if live.cv_percent else "",
-                         "", "", _fmt(live.rate_hz, 1) if live.rate_hz else "", "", "", live.state])
+                         "", "", _fmt(live.rate_hz, 1) if live.rate_hz else "", "", "", live.state, "", "", "", "", "", ""])
     return out.getvalue().encode("utf-8")
 
 

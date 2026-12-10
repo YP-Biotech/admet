@@ -222,9 +222,13 @@ class CellposeDetection:
                 self._save_overlay(frame_idx, overlay)
             return
 
+        masks = [self.coordinates_to_mask(coords, min_projection.shape) for coords in droplet_coords]
+        covered = np.zeros(min_projection.shape, dtype=bool)
+        for droplet_mask in masks:
+            covered |= droplet_mask > 0
+        background_mean = float(np.median(min_projection[~covered])) if not covered.all() else float(np.median(min_projection))
         valid_droplet_idx = 0
-        for coords in droplet_coords:
-            droplet_mask = self.coordinates_to_mask(coords, min_projection.shape)
+        for droplet_mask in masks:
             contours, _ = cv2.findContours(
                 droplet_mask,
                 cv2.RETR_EXTERNAL,
@@ -305,6 +309,7 @@ class CellposeDetection:
                     "area_px": area,
                     "area_um2": area * (self.config["px_to_um"] ** 2),
                     "inclusions": inclusion_count,
+                    **shape_properties(contours[0], min_projection, eroded_mask, background_mean),
                 }
             )
             valid_droplet_idx += 1
@@ -372,6 +377,25 @@ class CellposeDetection:
             return
         cv2 = _require_cv2()
         cv2.imwrite(str(self._frame_output / f"frame_{frame_idx}.png"), overlay)
+
+def shape_properties(contour, image, interior_mask, background_mean: float) -> dict[str, Any]:
+    """What the gates judge a droplet by, beside its size: its box in the image, the image's size, its
+    circularity and solidity, and its mean brightness inside against the field's."""
+    cv2 = _require_cv2()
+    x, y, w, h = cv2.boundingRect(contour)
+    area = float(cv2.contourArea(contour))
+    perimeter = float(cv2.arcLength(contour, True))
+    hull = float(cv2.contourArea(cv2.convexHull(contour)))
+    height, width = image.shape[:2]
+    return {
+        "bbox_x": int(x), "bbox_y": int(y), "bbox_width": int(w), "bbox_height": int(h),
+        "image_width": int(width), "image_height": int(height),
+        "circularity": 4 * np.pi * area / perimeter ** 2 if perimeter > 0 else 0.0,
+        "solidity": area / hull if hull else 0.0,
+        "interior_mean": float(cv2.mean(image, mask=interior_mask)[0]),
+        "background_mean": float(background_mean),
+    }
+
 
 def _require_cv2():
     try:
