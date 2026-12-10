@@ -141,6 +141,10 @@ def detect(frame: np.ndarray, background: np.ndarray, config: dict[str, Any] | N
             contours.append(contour)
     for props, size in zip(droplets, subpixel_sizes(contours, darker, threshold)):
         props.update(size)
+    if droplets:
+        level = float(np.median(matched[int(round(walls[0])) + 1:int(round(walls[1]))] if walls is not None else matched))
+        for props, contour, interior in zip(droplets, contours, interior_means(matched, contours)):
+            props.update({"interior_mean": interior, "background_mean": level})
     for contour in cv2.findContours(crumbs, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
         area = cv2.contourArea(contour)
         x, y, w, h = cv2.boundingRect(contour)
@@ -193,6 +197,20 @@ def complete_rims(filled: np.ndarray, min_area: float, max_area: float, min_soli
         cv2.fillConvexPoly(filled, hull, 255)
         completed += 1
     return completed
+
+
+def interior_means(image: np.ndarray, contours: list) -> list[float]:
+    """Each droplet's mean brightness inside its outline, the rim left out (the outline shrunk by two
+    pixels; the whole outline for one too small to shrink), on the frame matched to the background."""
+    means = []
+    for contour in contours:
+        x, y, w, h = cv2.boundingRect(contour)
+        mask = np.zeros((h, w), np.uint8)
+        cv2.drawContours(mask, [contour], -1, 255, -1, offset=(-x, -y))
+        inner = cv2.erode(mask, _ellipse(5))
+        patch = image[y:y + h, x:x + w]
+        means.append(float(cv2.mean(patch, inner if cv2.countNonZero(inner) else mask)[0]))
+    return means
 
 
 def properties(contour) -> dict[str, Any]:

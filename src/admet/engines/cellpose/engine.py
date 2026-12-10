@@ -8,6 +8,7 @@ from admet.core.run import RunJob, RunResult
 
 from .config import load_config
 from .detection import CellposeDetection
+from .metadata import folder_metadata
 from .settings import CELLPOSE_SETTINGS
 
 
@@ -64,7 +65,7 @@ class CellposeAnalysisEngine:
         cache_dir: Path | None,
         job: RunJob | None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any], CellposeDetection, int]:
-        config = self._config_from_settings(settings)
+        config = self._config_from_settings(settings, input_dir)
         detector = CellposeDetection(
             config,
             use_cache=settings.get("use_cache", True),
@@ -79,9 +80,12 @@ class CellposeAnalysisEngine:
         row_count = self._write_raw_rows(job, rows, config=config, detector=detector) if job is not None else 0
         return rows, config, detector, row_count
 
-    def _config_from_settings(self, settings: dict[str, Any]) -> dict[str, Any]:
+    def _config_from_settings(self, settings: dict[str, Any], input_dir: str | Path = "") -> dict[str, Any]:
+        """The detection config: the scale as set, else as the images' metadata gives it, else the default."""
         config = load_config()
-        config["px_to_um"] = settings["px_to_um"]
+        metadata = folder_metadata(input_dir) if input_dir else {}
+        config["px_to_um"] = settings.get("px_to_um") or metadata.get("pixel_size_um") or config["px_to_um"]
+        config["metadata"] = image_positions(metadata)
         config.setdefault("cache", {})["enabled"] = settings.get("use_cache", True)
         return config
 
@@ -134,10 +138,23 @@ def _job_input(job: RunJob, key: str, setting_key: str) -> Path:
     raise ValueError(f"{job.id} requires input {key!r} or setting {setting_key!r}")
 
 
+def image_positions(metadata: dict[str, Any]) -> dict[str, Any]:
+    """What the images' metadata says about where they were taken, kept with the analysis for later: the
+    pixel size and, per frame number, the stage position and the field."""
+    detector = CellposeDetection(use_cache=False)
+    positions: dict[str, Any] = {}
+    for name, found in (metadata.get("images") or {}).items():
+        _z, frame = detector.parse_filename(name)
+        if frame is not None and found.get("position_um"):
+            positions[str(frame)] = {"position_um": found["position_um"], "field": found.get("field")}
+    return {"pixel_size_um": metadata.get("pixel_size_um"), "positions": positions}
+
+
 def _analysis_context(config: dict[str, Any], detector: CellposeDetection) -> dict[str, Any]:
     settings = config.get("settings", {})
     return {
         "px_to_um": config.get("px_to_um"),
+        "metadata": config.get("metadata", {}),
         "detect_inclusions": detector.detect_inclusions,
         "use_inclusions": bool(settings.get("inclusions", True)),
         "use_poisson": bool(settings.get("poisson", True)),

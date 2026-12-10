@@ -160,19 +160,24 @@ class Registry:
     def add_source(self, path: str | Path, *, engine: str = "", sample_id: str = "", run: str | Path | None = None,
                    settings: dict[str, Any] | None = None, protocol: str = "", run_time: str = "",
                    replicate: int | None = None, condition: str = "", note: str = "",
-                   sample_code: str = "") -> dict[str, Any] | None:
+                   sample_code: str = "", gates: dict[str, Any] | None = None) -> dict[str, Any] | None:
         """Know a file; None when it was known already. SAMPLE_ID empty means the name is built;
         CONDITION is the generation condition the file starts in, the one its run was planned with;
-        SAMPLE_CODE the id of the sample it is of (K7Q-03-r2), from its run or its folder's name."""
+        SAMPLE_CODE the id of the sample it is of (K7Q-03-r2), from its run or its folder's name; GATES
+        the rules its summary is made with. An image folder from no run, with no sample's id in its
+        name, is a sample of its own, named after the folder."""
         source = Path(path).expanduser().resolve()
         record = self.read()
         if any(_canonical(entry.get("path")) == str(source) for entry in record["sources"] if isinstance(entry, dict)):
             return None
-        entry = {"path": str(source), "engine": engine or infer_engine(source), "sample_id": sample_id,
+        engine = engine or infer_engine(source)
+        if engine == "cellpose" and not run and not sample_id and not sample_code and not find_sample_id(source.name):
+            sample_id = source.name
+        entry = {"path": str(source), "engine": engine, "sample_id": sample_id,
                  "cache_policy": "use", "active": True, "settings": dict(settings or {}),
                  "run": str(Path(run).resolve()) if run else "", "protocol": protocol, "run_time": run_time,
                  "replicate": replicate, "condition": str(condition or "").strip(), "note": str(note or ""),
-                 "sample_code": str(sample_code or ""), "added_at": _now()}
+                 "sample_code": str(sample_code or ""), "gates": dict(gates or {}), "added_at": _now()}
         record["sources"].append(entry)
         self.write(record)
         return dict(entry)
@@ -219,13 +224,10 @@ class Registry:
                 run_dir = record_path.parent
                 protocol = str(record.get("tag") or (record.get("normalized_settings") or {}).get("protocol", {}).get("name")
                                or record.get("name") or run_dir.name)
-                videos = [video for video in record.get("artifacts", {}).get("videos", [])
-                          if isinstance(video, dict) and video.get("video_path")]
-                if isinstance(record.get("recording"), dict) and record["recording"].get("video_path"):
-                    videos.append(record["recording"])
+                videos = run_videos(record)
                 for video in videos:
-                    path = run_dir / Path(str(video["video_path"])).name
-                    if not path.is_file():
+                    path = next((run_dir / name for name in video_names(video) if (run_dir / name).is_file()), None)
+                    if path is None:
                         continue
                     # The protocol, the run's time and the replicate are fields of their own; the sample name
                     # is built from them and the file's condition unless the user writes one over it. The condition is
@@ -288,6 +290,34 @@ class Registry:
     # -- results ------------------------------------------------------------------------
     def result_dir(self, source: str | Path, settings: dict[str, Any] | None = None) -> Path:
         return self.results_dir / content_key(source, settings)
+
+
+def run_videos(record: dict[str, Any]) -> list[dict[str, Any]]:
+    """The videos a run's record names: its artifacts' videos, and its recording when it names a file
+    or has a recording id (a kernel-recorded run has only the id: its video is <id>.avi in the folder)."""
+    videos = [video for video in record.get("artifacts", {}).get("videos", [])
+              if isinstance(video, dict) and video.get("video_path")]
+    recording = record.get("recording") if isinstance(record.get("recording"), dict) else {}
+    recording_id = recording.get("recording_id") or record.get("recording_id")
+    if recording.get("video_path") or recording_id:
+        videos.append({**recording, "recording_id": recording_id})
+    return videos
+
+
+def video_names(video: dict[str, Any]) -> list[str]:
+    """The file names a video entry may be in its run folder: its path's file name (split on either
+    separator, so a Windows path read on a Mac still gives the name), then <recording id>.avi."""
+    names = []
+    if video.get("video_path"):
+        names.append(file_name(video["video_path"]))
+    if video.get("recording_id"):
+        names.append(f"{video['recording_id']}.avi")
+    return list(dict.fromkeys(name for name in names if name))
+
+
+def file_name(path: Any) -> str:
+    """The last part of a path written on any system: a Windows path read on a Mac still gives the name."""
+    return re.split(r"[\\/]", str(path))[-1]
 
 
 def run_sample_code(record: dict[str, Any], replicate: int | None, videos: int) -> str:
