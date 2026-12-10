@@ -570,7 +570,8 @@ class DriftTests(unittest.TestCase):
                 return lambda *a, **k: {"settled": True, "hold": 0.0}.get(name)
 
         for given in (False, True, {"walls": 12.0, "cv": False}):
-            with mock.patch.object(rig_commands, "_open_camera", lambda *a, **k: None), \
+            with mock.patch.multiple(rig_commands, LEAD_S=0.05, TAIL_S=0.05), \
+                    mock.patch.object(rig_commands, "_open_camera", lambda *a, **k: None), \
                     mock.patch.object(rig_commands, "_close_camera", lambda service: None), \
                     mock.patch.object(rig_commands, "_drift_check", lambda context, steps, *a: watched.append("drift") or (steps, None)), \
                     mock.patch.object(rig_commands, "Guard", Worker), \
