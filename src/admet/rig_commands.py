@@ -21,6 +21,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
 
+from admet.guards import Guard, GuardTrip, checks_for, gray
+
 REST = (37.0, 25.0, 40.0)                 # mbar, oil/M1/M2: the chip at rest without a session
 CHANNELS = 3
 NAMES = ("L", "M1", "M2")
@@ -84,14 +86,14 @@ def add_job_commands(sub: Any, *, reference_name: str = "run-reference") -> list
     s.add_argument("--label", default="stepped", help="the recording's label")
     s.add_argument("--no-record", action="store_true", help="no camera, no recording")
     s.add_argument("--guards", action=argparse.BooleanOptionalAction, default=True,
-                   help="the drift check (by pressure) and the camera guard (default on)")
+                   help="the run guards: the drift check (by pressure), the camera, frame rate, QC and fluidics checks (default on)")
     a = sub.add_parser(reference_name, help="the session's reference pressures held and recorded, back to rest")
     a.add_argument("--hold", type=float, default=30.0, help="s the reference is held (default 30)")
     a.add_argument("--method", default="caps", choices=("caps", "outline"), help="live QC method (default caps)")
     a.add_argument("--label", default="reference", help="the recording's label")
     a.add_argument("--no-record", action="store_true", help="no camera, no recording")
     a.add_argument("--guards", action=argparse.BooleanOptionalAction, default=True,
-                   help="the drift check and the camera guard (default on)")
+                   help="the run guards (default on)")
     w = sub.add_parser("wash", help="IPA, wait for empty tubes, air to dry, then every channel at 0")
     w.add_argument("--ipa", default="300,80,80", help="IPA flows, uL/min, oil,m1,m2 (default 300,80,80)")
     w.add_argument("--ipa-s", type=float, default=60.0, help="s of IPA (default 60)")
@@ -226,14 +228,17 @@ def rest_check(service: Any, pressures: tuple[float, ...] = REST, tolerance: flo
     return {"pressures": read, "target": list(pressures), "ok": ok, "all_ok": bool(read) and all(ok)}
 
 
-def _hold(context: Context, seconds: float, watch: Any = None) -> None:
+def _hold(context: Context, seconds: float, guard: Guard | None = None) -> None:
+    """SECONDS of waiting, the job's check and GUARD's polled every 0.2 s."""
     end = time.monotonic() + seconds
     while (left := end - time.monotonic()) > 0:
         context.check()
-        if watch is not None:
-            watch.check()
+        if guard is not None:
+            guard.check()
         time.sleep(min(0.2, left))
     context.check()
+    if guard is not None:
+        guard.check()
 
 
 def _simulated(context: Context, simulated: bool | None) -> bool:
@@ -268,92 +273,14 @@ def _close_camera(service: Any) -> None:
 
 
 # -- run guards --------------------------------------------------------------------------------------
-GUARD_MOVE_PX, GUARD_SCALE_PERCENT = 3.0, 2.0  # a wall moved more, or the walls' spacing changed more
-GUARD_S = 2.0                             # off this long without a break: the camera moved
-GUARD_FRAMES, GUARD_EVERY_S = 5, 0.1      # the walls on the last 5 frames, one kept every 0.1 s
-GUARD_WINDOW_S = 600.0                    # the region window waits this long for the person at the rig
+GUARD_WINDOW_S = 600.0                    # the region window and a guard's question wait this long for the person
 WARMUP_S = 15.0                           # at a step's values before it starts again; each part of the drift check
-DRIFT_LIMIT = 0.10                        # a channel's drift beyond this pauses the run
 REFERENCE_FLOWS = (300.0, 40.0, 40.0)     # µL/min: setup's reference flows when the session keeps none
 
 
 class RunStopped(Exception):
-    """A guard ended the run with the chip at rest: the region window or the drift question went unanswered."""
-
-
-class _CameraMoved(Exception):
-    def __init__(self, reason: str, walls: tuple[float, float] | None) -> None:
-        super().__init__(reason)
-        self.reason, self.walls = reason, walls
-
-
-class CameraGuard:
-    """The channel's two walls against WALLS (the first ones found when none are given): off when
-    either wall moved more than GUARD_MOVE_PX, their spacing changed more than GUARD_SCALE_PERCENT
-    or no walls are found; tripped once off for GUARD_S without a break."""
-
-    def __init__(self, walls: tuple[float, float] | None = None) -> None:
-        self.walls = (float(walls[0]), float(walls[1])) if walls else None
-        self._off_since: float | None = None
-
-    def off(self, walls: tuple[float, float] | None) -> str | None:
-        """How WALLS differ from the guard's, None when within the limits."""
-        if walls is None:
-            return "walls lost"
-        if self.walls is None:
-            return None
-        top, bottom = walls[0] - self.walls[0], walls[1] - self.walls[1]
-        scale = ((walls[1] - walls[0]) / (self.walls[1] - self.walls[0]) - 1.0) * 100.0
-        if max(abs(top), abs(bottom)) > GUARD_MOVE_PX or abs(scale) > GUARD_SCALE_PERCENT:
-            return f"top wall {top:+.0f} px, bottom wall {bottom:+.0f} px, scale {scale:+.1f} %"
-        return None
-
-    def feed(self, walls: tuple[float, float] | None, now: float) -> str | None:
-        """WALLS found at NOW (monotonic s); the reason once the guard trips, else None."""
-        if self.walls is None and walls is not None:
-            self.walls = (float(walls[0]), float(walls[1]))
-        reason = self.off(walls)
-        if reason is None:
-            self._off_since = None
-            return None
-        self._off_since = now if self._off_since is None else self._off_since
-        return reason if now - self._off_since >= GUARD_S else None
-
-
-class _WallWatch:
-    """The camera guard fed from the live frames: one kept every GUARD_EVERY_S, the walls on the
-    background of the last GUARD_FRAMES."""
-
-    def __init__(self, service: Any, walls: tuple[float, float] | None) -> None:
-        self.guard = CameraGuard(walls)
-        self.engine = service.engine("acquisition")
-        self.frames: deque = deque(maxlen=GUARD_FRAMES)
-        self._at, self._lock = 0.0, threading.Lock()
-        self._unsubscribe = self.engine.subscribe_camera_frames(self._take)
-
-    def _take(self, frame: Any) -> None:
-        now = time.monotonic()
-        if now - self._at >= GUARD_EVERY_S:
-            with self._lock:
-                self.frames.append(frame)
-                self._at = now
-        self.engine.acknowledge_camera_frame()
-
-    def check(self) -> None:
-        from admet.engines.opencv.detection import percentile_background
-        from admet.engines.opencv.scale import wall_rows
-
-        with self._lock:
-            frames = list(self.frames)
-        if len(frames) < GUARD_FRAMES or len({frame.shape for frame in frames}) != 1:
-            return
-        walls = wall_rows(percentile_background([_gray(frame) for frame in frames]))
-        reason = self.guard.feed(walls, time.monotonic())
-        if reason is not None:
-            raise _CameraMoved(reason, walls)
-
-    def close(self) -> None:
-        self._unsubscribe()
+    """A guard ended the run with the chip at rest: a stop_at_rest action, or the region window or a
+    guard's question went unanswered."""
 
 
 def drift_ratios(a_session: tuple[float, ...], a_now: list[float], rest_pressures: tuple[float, ...]) -> list[float]:
@@ -369,10 +296,11 @@ def drift_steps(steps: list[tuple[float, ...]], ratios: list[float],
 
 
 def _drift_check(context: Context, steps: list[tuple[float, ...]], rest_pressures: tuple[float, ...],
-                 timeout_s: float) -> tuple[list[tuple[float, ...]], dict[str, Any] | None]:
+                 timeout_s: float, guard: Guard) -> tuple[list[tuple[float, ...]], dict[str, Any] | None]:
     """WARMUP_S at the session's reference pressures A, then WARMUP_S at its reference flows by flow;
     the pressures of the last MEAN_S are A now, and the steps are mapped by each channel's drift.
-    Beyond DRIFT_LIMIT the chip goes to rest and the person at the rig is asked whether to go on."""
+    The worst channel's drift goes through GUARD's ``drift`` check: beyond its limit the chip goes to
+    rest and the person at the rig is asked whether to go on."""
     service = context.service
     known = session(service)
     if not known.get("reference_pressures"):
@@ -383,9 +311,11 @@ def _drift_check(context: Context, steps: list[tuple[float, ...]], rest_pressure
     print(f"drift check: {WARMUP_S:g} s at the session's A {_row(a_session).strip()} mbar, then {WARMUP_S:g} s at "
           f"{_row(flows).strip()} uL/min by flow")
     started = datetime.now()
+    guard.begin("drift", a_session, mode="pressure")
     set_pressures(service, a_session)
     _hold(context, WARMUP_S)
     by_flow = datetime.now()
+    guard.begin("drift", flows, mode="flow")
     set_flows(service, flows)
     _hold(context, WARMUP_S)
     a_now = readings(service, MEAN_S)["pressures"]
@@ -394,7 +324,7 @@ def _drift_check(context: Context, steps: list[tuple[float, ...]], rest_pressure
         return steps, None
     ratios = drift_ratios(a_session, a_now, rest_pressures)
     corrected = drift_steps(steps, ratios, rest_pressures)
-    worst = max(abs(r - 1.0) for r in ratios)
+    worst = max(abs(r - 1.0) for r in ratios) * 100.0
     record = {"a_session": list(a_session), "a_now": list(a_now), "rest": list(rest_pressures),
               "reference_flows": list(flows), "ratios": ratios, "steps_given": [list(s) for s in steps],
               "steps_corrected": [list(s) for s in corrected], "paused": False,
@@ -404,15 +334,17 @@ def _drift_check(context: Context, steps: list[tuple[float, ...]], rest_pressure
     print(f"drift check: A now {_row(a_now).strip()} mbar, ratios {ratios}")
     for given, mapped in zip(steps, corrected):
         print(f"  {_row(given)}  ->  {_row(mapped)} mbar")
-    if worst > DRIFT_LIMIT:
+    tripped = guard.judge("drift", worst, f"the chip drifted {worst:.1f} % from the session")
+    if tripped is not None and "stop_at_rest" in tripped["action"]:
+        raise RunStopped(f"the chip drifted {worst:.1f} % from the session (limit {guard.limit('drift'):g} %): "
+                         "the run ended at rest")
+    if tripped is not None and "pause_and_ask" in tripped["action"]:
         record["paused"] = True
         rest(service, rest_pressures)
-        print(f"drift check: {worst * 100:.1f} % off (limit {DRIFT_LIMIT * 100:g} %): the chip at rest, "
-              f"waiting at the rig")
-        if not context.wait_for_user(f"the chip drifted {worst * 100:.1f} % from the session: press Enter to go on "
+        print(f"drift check: {worst:.1f} % off (limit {guard.limit('drift'):g} %): the chip at rest, waiting at the rig")
+        if not context.wait_for_user(f"the chip drifted {worst:.1f} % from the session: press Enter to go on "
                                      f"with the corrected steps, or cancel the job", timeout_s):
-            raise RunStopped(f"the drift of {worst * 100:.1f} % was not confirmed at the rig in time: "
-                             "the run ended at rest")
+            raise RunStopped(f"the drift of {worst:.1f} % was not confirmed at the rig in time: the run ended at rest")
     return corrected, record
 
 
@@ -436,7 +368,7 @@ def _keep_optics(service: Any, optics: dict[str, Any]) -> None:
 def stepped(context: Context, steps: list, *, mode: str = "pressure", hold_s: float = 10.0, record: bool = True,
             qc_method: str = "caps", qc_burst_frames: int = 16, qc_window_s: float = 5.0,
             camera_size: tuple[int, int] | None = (320, 80), rest_pressures: tuple[float, ...] | None = None,
-            label: str = "stepped", guards: bool = True, guard_window_s: float = GUARD_WINDOW_S,
+            label: str = "stepped", guards: bool | dict[str, Any] = True, guard_window_s: float = GUARD_WINDOW_S,
             simulated: bool | None = None) -> dict[str, Any]:
     """Each step's three values (pressures in mbar, or flows in µL/min) held for HOLD_S, in one
     recording with live QC from a second before the first step to a few seconds after rest; the
@@ -445,11 +377,15 @@ def stepped(context: Context, steps: list, *, mode: str = "pressure", hold_s: fl
     5 s, the rest check and the recording's facts. Where each step was goes to the job's steps.json
     (see write_steps).
 
-    GUARDS (on by default): a pressure run first checks the chip's drift against the session
-    (_drift_check) and maps its steps; a recorded run watches the channel's walls (CameraGuard), and
-    when the camera moved it rests the chip, stops the recording's segment, opens the region window
-    (GUARD_WINDOW_S to accept it, else RunStopped), then records a new segment: WARMUP_S at the
-    step's values and the step again from its start."""
+    GUARDS (on by default; a dict overrides the checks, see guards.checks_for): the run guards'
+    worker (Guard) watches the walls, the camera's frame rate, the live QC and the fluidics against
+    its check list while the run goes, and a pressure run first checks the chip's drift against the
+    session (_drift_check) and maps its steps. A check that pauses the run rests the chip, stops
+    the recording's segment and asks at the rig: for the camera, setup's region window (the camera
+    reconnected first when it was lost; GUARD_WINDOW_S to accept it, else RunStopped), else Enter;
+    then it records a new segment, WARMUP_S at the coming step's values and the interrupted step
+    again from its start (repeat_step) or the next one. stop_at_rest ends the run at rest. The
+    guards' events go to steps.json and the result (``guard_events``)."""
     if mode not in ("pressure", "flow"):
         raise ValueError(f"mode is 'pressure' or 'flow', not {mode!r}")
     service = context.service
@@ -464,7 +400,11 @@ def stepped(context: Context, steps: list, *, mode: str = "pressure", hold_s: fl
     stops: list[dict[str, Any]] = []
     pauses: list[dict[str, Any]] = []
     drift: dict[str, Any] | None = None
-    watch: _WallWatch | None = None
+    guard: Guard | None = None
+    if guards:
+        checks = checks_for(session(service), guards if isinstance(guards, dict) else None)
+        guard = Guard(context, checks, mode=mode, record=record, rest_pressures=rest_pressures,
+                      session_walls=_session_walls(service, camera_size) if record else None)
     fluidics = rested = False
     origin: datetime | None = None
     print(f"stepped: {len(steps)} steps of {hold_s:g} s by {mode} ({unit}), rest at {list(rest_pressures)} mbar"
@@ -481,31 +421,41 @@ def stepped(context: Context, steps: list, *, mode: str = "pressure", hold_s: fl
         segments[-1]["video"] = str(stopped.get("video_path") or "")
         stops.append(stopped)
 
-    def pause(moved: _CameraMoved, number: int) -> None:
-        nonlocal watch
-        print(f"camera moved: {moved.reason}")
-        note = {"at": datetime.now().isoformat(timespec="milliseconds"), "step": number,
-                  "why": f"camera moved: {moved.reason}", "walls_before": list(watch.guard.walls or []) or None,
-                  "walls_seen": list(moved.walls) if moved.walls else None, "segment_before": len(segments)}
+    def pause(trip: GuardTrip, number: int) -> None:
+        """TRIP's pause: the chip at rest, the segment stopped, the person asked (the region window
+        for the camera, reconnected first when it was lost), then the guard and a new segment on again."""
+        print(trip.headline)
+        note = {"at": datetime.now().isoformat(timespec="milliseconds"), "step": number, "check": trip.field,
+                "action": list(trip.actions), "why": trip.headline, "walls_before": trip.event.get("reference"),
+                "walls_seen": trip.event.get("walls"), "segment_before": len(segments) or None}
         pauses.append(note)
-        watch.close()
-        watch = None
+        guard.pause()
         rest(service, rest_pressures)
-        print(f"rest at {list(rest_pressures)} mbar; the region window opens on the rig")
-        stop_segment()
-        try:
-            _camera, optics = _place_camera(context, guard_window_s, guard_window_s, None, again=True, must_accept=True)
-        except TimeoutError as exc:
-            note["ended"] = str(exc)
-            raise RunStopped(f"camera moved ({moved.reason}) and {exc}: the run ended at rest") from exc
-        if optics:
-            _keep_optics(service, optics)
-        walls = tuple(optics["wall_px"]) if optics else None
-        _open_camera(service, qc_method, camera_size, **qc)
-        watch = _WallWatch(service, walls)
-        start_segment()
-        note |= {"walls_after": list(walls) if walls else None, "segment_after": len(segments),
-                   "resumed_at": datetime.now().isoformat(timespec="milliseconds")}
+        if segments and "ended_at" not in segments[-1]:
+            stop_segment()
+        if trip.field in ("walls", "scale", "frames"):
+            lost = trip.field == "frames"
+            print(f"rest at {list(rest_pressures)} mbar; "
+                  + ("the camera reconnects" if lost else "the region window opens on the rig"))
+            try:
+                _camera, optics = _place_camera(context, guard_window_s, guard_window_s, None, again=True,
+                                                must_accept=True, ask=not lost)
+            except TimeoutError as exc:
+                note["ended"] = str(exc)
+                raise RunStopped(f"{trip.headline} and {exc}: the run ended at rest") from exc
+            if optics:
+                _keep_optics(service, optics)
+            note["walls_after"] = list(optics["wall_px"]) if optics else None
+            _open_camera(service, qc_method, camera_size, **qc)
+        else:
+            print(f"rest at {list(rest_pressures)} mbar; waiting at the rig")
+            if not context.wait_for_user(f"{trip.headline}: press Enter to go on, or cancel the job", guard_window_s):
+                note["ended"] = "not confirmed in time"
+                raise RunStopped(f"{trip.headline} was not confirmed at the rig in time: the run ended at rest")
+        guard.resume()
+        if record:
+            start_segment()
+        note |= {"segment_after": len(segments) or None, "resumed_at": datetime.now().isoformat(timespec="milliseconds")}
 
     try:
         if record:
@@ -513,51 +463,69 @@ def stepped(context: Context, steps: list, *, mode: str = "pressure", hold_s: fl
         service.do("connect_fluidics", {"simulated": _simulated(context, simulated)})
         fluidics = True
         service.do("apply_corrections", rig_corrections(service))
+        if guard is not None:
+            guard.start()
         _hold(context, 1.0)
         if record:
             origin = datetime.now()
             start_segment()
+            if guard is not None:
+                guard.begin("lead")
             _hold(context, LEAD_S)
-        if guards and mode == "pressure":
-            steps, drift = _drift_check(context, steps, rest_pressures, guard_window_s)
-        if guards and record:
-            watch = _WallWatch(service, _session_walls(service, camera_size))
+        if guard is not None and mode == "pressure":
+            steps, drift = _drift_check(context, steps, rest_pressures, guard_window_s, guard)
         print(f"{'step':>4} {'set':>22} {'pressure mbar':>24} {'flow uL/min':>24}")
-        number, resume = 1, False
+        number, warm = 1, False
         while number <= len(steps):
             values, started = steps[number - 1], False
             try:
-                if resume:
+                if guard is not None:
+                    guard.check()
+                if warm:
                     print(f"warm-up: {WARMUP_S:g} s at step {number}'s values, then the step from its start")
+                    guard.begin("warmup", values, number)
                     apply(service, values)
-                    _hold(context, WARMUP_S, watch)
+                    _hold(context, WARMUP_S, guard)
                 started_at = datetime.now()
                 origin = origin or started_at
                 timed.append({"name": f"step {number}", "mode": mode, "values": list(values), "started_at": started_at,
                               "segment": len(segments) or None})
                 started = True
+                if guard is not None:
+                    guard.begin("step", values, number)
                 apply(service, values)
-                _hold(context, hold_s, watch)
-            except _CameraMoved as moved:
+                _hold(context, hold_s, guard)
+            except GuardTrip as trip:
                 if started:
                     timed[-1] |= {"ended_at": datetime.now(), "name": f"step {number} (interrupted)",
-                                  "interrupted": f"camera moved: {moved.reason}"}
-                pause(moved, number)
-                resume = True
+                                  "interrupted": trip.headline}
+                if "stop_at_rest" in trip.actions:
+                    print(f"{trip.headline}: the run ends at rest")
+                    raise RunStopped(f"{trip.headline}: the run ended at rest") from trip
+                pause(trip, number)
+                warm = True
+                if started and "repeat_step" not in trip.actions:
+                    number += 1
                 continue
             timed[-1]["ended_at"] = datetime.now()
             means = readings(service, MEAN_S)
             done.append({"step": number, mode: list(values), **means})
             print(f"{number:>4} {_row(values):>22} {_row(means['pressures']):>24} {_row(means['flows']):>24}")
-            number, resume = number + 1, False
+            number, warm = number + 1, False
+        if guard is not None:
+            guard.begin("rest", rest_pressures, mode="pressure")
         rest(service, rest_pressures)
         rested = True
         print(f"rest at {list(rest_pressures)} mbar")
         _hold(context, TAIL_S if record else 1.0)
+        if guard is not None:                     # the rest check: held until the pressures are there, or it warns
+            end = time.monotonic() + guard.hold("rest")
+            while not guard.settled("rest") and time.monotonic() < end:
+                _hold(context, 0.25)
     finally:
         try:
-            if watch is not None:
-                watch.close()
+            if guard is not None:
+                guard.close()
             if fluidics and not rested:
                 rest(service, rest_pressures)
                 print(f"rest at {list(rest_pressures)} mbar")
@@ -574,9 +542,10 @@ def stepped(context: Context, steps: list, *, mode: str = "pressure", hold_s: fl
                     service.do("disconnect_fluidics")
                 if record:
                     _close_camera(service)
-                if timed or pauses or drift:
+                events = guard.events if guard is not None else []
+                if timed or pauses or drift or events:
                     write_steps(context.out, timed, origin, label, segments[-1]["video"] if segments else "",
-                                segments=segments, pauses=pauses, drift=drift)
+                                segments=segments, pauses=pauses, drift=drift, guard_events=events)
     keys = ("frames_recorded", "acquisition_fps", "duration_s", "stopped_by")
     kept = [{k: (stopped.get("recording") or {}).get(k) for k in keys} | {"video": str(stopped.get("video_path") or "")}
             for stopped in stops]
@@ -584,8 +553,8 @@ def stepped(context: Context, steps: list, *, mode: str = "pressure", hold_s: fl
         print("recording:", {k: v for k, v in kept[-1].items() if k != "video"} if len(kept) == 1 else kept)
     result = {"mode": mode, "hold_s": hold_s, "steps": done, "rest": end,
               "recording": kept[-1] | ({"segments": kept} if len(kept) > 1 else {}) if record else None}
-    if guards:
-        result |= {"drift": drift, "pauses": pauses}
+    if guard is not None:
+        result |= {"drift": drift, "pauses": pauses, "guard_events": guard.events}
     return result
 
 
@@ -596,11 +565,11 @@ STEPS_CLOCK = ("started_at/ended_at: the rig computer's wall clock (datetime.now
 
 def write_steps(out: Path, timed: list[dict[str, Any]], origin: datetime | None, label: str, video: str, *,
                 segments: list[dict[str, Any]] | None = None, pauses: list[dict[str, Any]] | None = None,
-                drift: dict[str, Any] | None = None) -> Path:
+                drift: dict[str, Any] | None = None, guard_events: list[dict[str, Any]] | None = None) -> Path:
     """Each step's name, mode, values and its start and end into OUT/steps.json, after the steps an
     earlier stepped call of the job left there. A step cut short ends now. A step recorded in one of
     several SEGMENTS (the recording stopped and started again) names its segment and that one's
-    video; the PAUSES between them and the DRIFT check are kept beside the steps."""
+    video; the PAUSES between them, the DRIFT check and the GUARD_EVENTS are kept beside the steps."""
     path = out / "steps.json"
     try:
         document = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
@@ -629,6 +598,8 @@ def write_steps(out: Path, timed: list[dict[str, Any]], origin: datetime | None,
         document.setdefault("pauses", []).extend({"label": label, **pause} for pause in pauses)
     if drift:
         document.setdefault("drift", []).append({"label": label, **drift})
+    if guard_events:
+        document.setdefault("guard_events", []).extend({"label": label, **event} for event in guard_events)
     document["clock"] = STEPS_CLOCK
     path.write_text(json.dumps(document, indent=1), encoding="utf-8")
     return path
@@ -730,7 +701,7 @@ def view(context: Context, *, minutes: float = 3, qc_method: str = "caps",
                 if cv2.waitKey(30) == 27:
                     break
                 continue
-            frame = _gray(frames[-1])
+            frame = gray(frames[-1])
             recent.append(frame)
             if time.monotonic() - background_at >= 1.0 and len(recent) >= 5:
                 background, background_at = percentile_background(list(recent)), time.monotonic()
@@ -739,7 +710,7 @@ def view(context: Context, *, minutes: float = 3, qc_method: str = "caps",
                 found = detect(frame, background, {"method": qc_method})
                 counts.append(len(found["properties"]))
                 if len(frames) == 2:
-                    before = detect(_gray(frames[0]), background, {"method": qc_method})
+                    before = detect(gray(frames[0]), background, {"method": qc_method})
                     rate = rate_hz(_positions(before), _positions(found), fps)
                     if rate is not None:
                         rates.append(rate)
@@ -751,7 +722,7 @@ def view(context: Context, *, minutes: float = 3, qc_method: str = "caps",
             cv2.imshow(title, image)
             if cv2.waitKey(30) == 27 or cv2.getWindowProperty(title, cv2.WND_PROP_VISIBLE) < 1:
                 break
-        files, kept = [], [_gray(f) for f in latest()]
+        files, kept = [], [gray(f) for f in latest()]
         if kept:
             cv2.imwrite(str(context.out / "view_last.png"), kept[-1])
             np.save(context.out / "view_burst.npy", np.stack(kept))
@@ -1239,12 +1210,14 @@ def _rest_typed(context: Context, timeout_s: float) -> list[float] | None:
 
 
 def _place_camera(context: Context, sensor_s: float, roi_s: float, channel_width_um: float | None, *,
-                  again: bool = False, must_accept: bool = False) -> tuple[dict[str, Any], dict[str, Any] | None]:
+                  again: bool = False, must_accept: bool = False,
+                  ask: bool = True) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """The full sensor with the region runs record drawn on it, then that region live with its
     walls, moved with the arrow keys until Enter or Esc. The offsets go to the rig's camera
     settings and the walls' scale to its optics. AGAIN starts at the region and shows the full
-    sensor first only when the region shows no walls. MUST_ACCEPT raises TimeoutError, nothing
-    saved, when the region window ran out its ROI_S."""
+    sensor first only when the region shows no walls; with ASK False it keeps the region without
+    a window when it shows its walls (the camera lost and found again). MUST_ACCEPT raises
+    TimeoutError, nothing saved, when the region window ran out its ROI_S."""
     import cv2
 
     service = context.service
@@ -1263,7 +1236,8 @@ def _place_camera(context: Context, sensor_s: float, roi_s: float, channel_width
     try:
         _open_camera(service, "caps", ROI if again else SENSOR, (x, y) if again else (0, 0))
         unsubscribe = engine.subscribe_camera_frames(take)
-        if again and _walls_seen(context, frames) is None:
+        seen = _walls_seen(context, frames) if again else None
+        if again and seen is None:
             print(f"camera: no walls in the region at ({x}, {y}): the full sensor first")
             _move_region(service, 0, 0, SENSOR)
             frames.clear()
@@ -1272,17 +1246,21 @@ def _place_camera(context: Context, sensor_s: float, roi_s: float, channel_width
             print(f"camera: the full sensor with the {ROI[0]}x{ROI[1]} region at ({x}, {y}); Esc or Enter goes on "
                   f"(at most {sensor_s / 60:g} min)")
             _sensor_window(context, titles[0], frames, (x, y), sensor_s)
-        step_x, step_y, top_x, top_y = _offset_limits(engine)
-        x, y = min(max(0, x), top_x), min(max(0, y), top_y)
-        _move_region(service, x, y)
-        frames.clear()
-        print(f"camera: the region at ({x}, {y}); arrows move it by {step_x}/{step_y} px, Enter or Esc accepts "
-              f"(at most {roi_s / 60:g} min)")
-        opened = time.monotonic()
-        x, y, walls = _region_window(context, titles[1], frames, service, (x, y), (step_x, step_y, top_x, top_y),
-                                     width_um, roi_s)
-        if must_accept and time.monotonic() - opened >= roi_s:
-            raise TimeoutError(f"the region window was not accepted within {roi_s / 60:g} min")
+        if again and not ask:
+            walls = seen
+            print(f"camera: the region at ({x}, {y}) shows its walls again, {walls[0]:.1f} and {walls[1]:.1f} px")
+        else:
+            step_x, step_y, top_x, top_y = _offset_limits(engine)
+            x, y = min(max(0, x), top_x), min(max(0, y), top_y)
+            _move_region(service, x, y)
+            frames.clear()
+            print(f"camera: the region at ({x}, {y}); arrows move it by {step_x}/{step_y} px, Enter or Esc accepts "
+                  f"(at most {roi_s / 60:g} min)")
+            opened = time.monotonic()
+            x, y, walls = _region_window(context, titles[1], frames, service, (x, y), (step_x, step_y, top_x, top_y),
+                                         width_um, roi_s)
+            if must_accept and time.monotonic() - opened >= roi_s:
+                raise TimeoutError(f"the region window was not accepted within {roi_s / 60:g} min")
     finally:
         if unsubscribe is not None:
             unsubscribe()
@@ -1337,7 +1315,7 @@ def _walls_seen(context: Context, frames: deque, seconds: float = 3.0) -> tuple[
         if frames and (not seen or frames[-1] is not seen[-1]):
             seen.append(frames[-1])
         time.sleep(0.02)
-    return wall_rows(percentile_background([_gray(f) for f in seen])) if len(seen) >= 5 else None
+    return wall_rows(percentile_background([gray(f) for f in seen])) if len(seen) >= 5 else None
 
 
 def _sensor_window(context: Context, title: str, frames: deque, at: tuple[int, int], seconds: float) -> None:
@@ -1348,7 +1326,7 @@ def _sensor_window(context: Context, title: str, frames: deque, at: tuple[int, i
     while (left := end - time.monotonic()) > 0:
         context.check()
         if frames:
-            frame = cv2.cvtColor(_gray(frames[-1]), cv2.COLOR_GRAY2BGR)
+            frame = cv2.cvtColor(gray(frames[-1]), cv2.COLOR_GRAY2BGR)
             cv2.rectangle(frame, at, (at[0] + ROI[0] - 1, at[1] + ROI[1] - 1), (0, 220, 255), 1)
             image = cv2.resize(frame, None, fx=SENSOR_ZOOM, fy=SENSOR_ZOOM, interpolation=cv2.INTER_AREA)
             cv2.putText(image, f"region {ROI[0]}x{ROI[1]} at {at}   {left:.0f} s left   Esc goes on", (8, 22),
@@ -1376,7 +1354,7 @@ def _region_window(context: Context, title: str, frames: deque, service: Any, at
     while (left := end - time.monotonic()) > 0:
         context.check()
         if frames:
-            frame = _gray(frames[-1])
+            frame = gray(frames[-1])
             if frames[-1] is not seen:
                 seen = frames[-1]
                 recent.append(frame)
@@ -1426,12 +1404,6 @@ def rate_hz(previous: list[float], current: list[float], fps: float) -> float | 
 
 def _positions(found: dict[str, Any]) -> list[float]:
     return list(found.get("fronts") or [p["centroid_x"] for p in found.get("properties", [])])
-
-
-def _gray(frame: Any) -> Any:
-    import cv2
-
-    return frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
 
 def _draw(frame: Any, walls: tuple[float, float] | None, found: dict[str, Any], lines: list[str], zoom: int = 3) -> Any:

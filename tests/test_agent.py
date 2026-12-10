@@ -28,9 +28,15 @@ TOKEN = "test-token-123"
 
 class AgentCase(unittest.TestCase):
     def setUp(self):
+        from dataclasses import replace
+
+        from admet import guards
+
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.home = AdmetHome(tmp.name).ensure()
+        quick_rest = tuple(replace(c, hold_s=0.2) if c.field == "rest" else c for c in guards.CHECKS)
+        self.enterContext(mock.patch.object(guards, "CHECKS", quick_rest))     # the simulated pressures lag
 
     def start(self, budget=None, analyse=None, simulated=False):
         agent = Agent(self.home, TOKEN, budget, simulated=simulated)
@@ -880,12 +886,13 @@ class SimulatedAgentTests(AgentCase):
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg is not installed")
     def test_a_camera_moved_mid_step_pauses_at_rest_and_restarts_the_step_in_a_new_segment(self):
-        from admet import rig_commands
+        from admet import guards, rig_commands
         from admet.engines.acquisition.camera import simulated
 
         seed_simulated_rig(self.home)
         self.enterContext(mock.patch.object(simulated, "FPS", 400.0))
-        self.enterContext(mock.patch.multiple(rig_commands, LEAD_S=0.2, TAIL_S=0.3, GUARD_S=0.4, WARMUP_S=0.3))
+        self.enterContext(mock.patch.multiple(rig_commands, LEAD_S=0.2, TAIL_S=0.3, WARMUP_S=0.3))
+        self.enterContext(mock.patch.object(guards, "REFERENCE_S", 0.5))
         agent = self.start(simulated=True, analyse=fake_analyser())
         events, set_pressures = [], rig_commands.set_pressures
 
@@ -894,32 +901,43 @@ class SimulatedAgentTests(AgentCase):
             events.append(values)
             set_pressures(service, values)
             if values == (790.0, 410.0, 520.0) and events.count(values) == 1:     # the chip moves under the camera
-                agent.service.engine("acquisition").camera.device._frames = simulated.frames_at(320, 80, 0, 8)
+                agent.service.engine("acquisition").camera.device._frames = simulated.frames_at(320, 80, 0, 10)
 
-        def window(context, sensor_s, roi_s, width_um, *, again=False, must_accept=False):
-            events.append(("window", again, must_accept))
+        def window(context, sensor_s, roi_s, width_um, *, again=False, must_accept=False, ask=True):
+            events.append(("window", again, must_accept, ask))
+            self.enterContext(mock.patch.object(simulated, "WALLS", (5.0, 55.0)))   # the chip stays where it moved to
             return ({"offset_x": 0, "offset_y": 0}, {"channel_width_um": 125.0, "frame": [320, 80],
                                                      "microns_per_pixel": 2.5, "wall_px": [15.0, 65.0]})
 
         self.enterContext(mock.patch.object(rig_commands, "set_pressures", apply))
         self.enterContext(mock.patch.object(rig_commands, "_place_camera", window))
-        job = self.wait(self.submit("RESULT = rig.stepped(steps=[(700, 300, 400), (790, 410, 520)], hold_s=2.0)"),
+        job = self.wait(self.submit("RESULT = rig.stepped(steps=[(700, 300, 400), (790, 410, 520)], hold_s=2.0, "
+                                    "guards={'walls': {'hold_s': 0.4}, 'scale': {'hold_s': 0.4}, 'frames': {'hold_s': 1.0}})"),
                         seconds=60)
         self.assertEqual(job["state"], "done", job["error"])
         rest = tuple(rig_commands.REST)
-        self.assertEqual(events, [(700.0, 300.0, 400.0), (790.0, 410.0, 520.0), rest, ("window", True, True),
+        self.assertEqual(events, [(700.0, 300.0, 400.0), (790.0, 410.0, 520.0), rest, ("window", True, True, True),
                                   (790.0, 410.0, 520.0), (790.0, 410.0, 520.0), rest])     # warm-up, then the step
         pause, = job["result"]["pauses"]
         self.assertTrue(pause["why"].startswith("camera moved: "), pause)
         self.assertEqual((pause["step"], pause["segment_before"], pause["segment_after"]), (2, 1, 2))
         self.assertEqual(([round(w) for w in pause["walls_before"]], pause["walls_after"]), ([15, 65], [15.0, 65.0]))
+        self.assertEqual([round(w) for w in pause["walls_seen"]], [5, 55])
         self.assertEqual([step["step"] for step in job["result"]["steps"]], [1, 2])
         self.assertEqual(len(job["result"]["recording"]["segments"]), 2)
+        guard_events = job["result"]["guard_events"]
+        trips = [e for e in guard_events if e["kind"] == "trip" and e["check"] in ("walls", "scale", "frames")]
+        self.assertEqual([(t["check"], t["action"], t["step"]) for t in trips],
+                         [("walls", ["pause_and_ask", "repeat_step"], 2)])
+        references = [e for e in guard_events if e["kind"] == "reference"]        # the start, then after the window
+        self.assertEqual([[round(w) for w in r["walls"]] for r in references], [[15, 65], [5, 55]])
+        self.assertEqual([r["session"] for r in references], [None, None])     # the rig has optics, no session
         document = json.loads((agent.jobs_dir / job["id"] / "steps.json").read_text())
         self.assertEqual([(s["name"], s["segment"]) for s in document["steps"]],
                          [("step 1", 1), ("step 2 (interrupted)", 1), ("step 2", 2)])
         self.assertEqual([s["segment"] for s in document["segments"]], [1, 2])
         self.assertEqual(document["pauses"][0]["step"], 2)
+        self.assertEqual([e["check"] for e in document["guard_events"]], [e["check"] for e in guard_events])
         self.assertEqual(len(job["runs"]), 2)                                          # each segment a run of its own
         self.assertEqual(len(job["thumbnails"]), 2)
         analysed = self.analysed(job["id"])

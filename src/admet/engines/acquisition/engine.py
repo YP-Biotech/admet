@@ -15,6 +15,7 @@ from typing import Any, Callable
 from admet.core.engine import READ, ActionSpec, ParamSchema, validate_action_settings
 from admet.core.run import RunJob, RunResult
 from admet.engines.acquisition.camera import CameraController
+from admet.engines.acquisition.camera.qc import qc_as_dict
 from admet.engines.acquisition.fluidics import (
     AcquisitionThread,
     ChannelManager,
@@ -1051,6 +1052,14 @@ class AcquisitionEngine:
 
     def acknowledge_camera_frame(self) -> None:
         self._camera.acknowledge_frame()
+
+    def camera_stats(self) -> dict[str, Any]:
+        """The live camera's latest statistics and resulting rate (CameraController.live_stats)."""
+        return self._camera.live_stats()
+
+    def camera_qc(self) -> dict[str, Any] | None:
+        """The live QC's latest summary as plain values; None between recordings."""
+        return qc_as_dict(self._camera.qc_summary)
 
     def recording_metadata_sources(self) -> list[dict[str, Any]]:
         return self._recordings.metadata_sources()

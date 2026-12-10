@@ -430,6 +430,13 @@ class CameraController:
         with self._lock:
             return self._last_frame
 
+    def live_stats(self) -> dict[str, Any]:
+        """The acquisition's latest statistics (total_frames, latest_frame_monotonic, the recording's
+        frames) with the camera's resulting rate as camera_fps; empty before the first frames."""
+        with self._lock:
+            stats = dict(self._stats)
+        return stats | {"camera_fps": self._resulting_fps if self.camera.connected else 0.0} if stats else {}
+
     def subscribe_frames(
         self,
         callback: Callable[[np.ndarray], None],
