@@ -1,13 +1,18 @@
-"""A run: its record and its timeline in the data folder's control.db, its videos in its folder.
+"""A run: its record and its timeline in the home's admet.db, its recordings in its folder.
 
-control.db (see rundb) keeps every run control recorded: the plan and the protocol as they ran,
-the state and the times, the rig mapping and the corrections in force, the step events, the
-measurements typed during the run, the videos it made, and the results calculated from it
+admet.db (see rundb) keeps every run the kernel made: the plan and the protocol as they ran, the
+state and the times, the rig mapping and the corrections in force, the step events, the
+measurements typed during the run, the recordings it made, and the results calculated from it
 afterwards; and its timeline, fluidics and QC rows on one clock. Each change to a record is one
-transaction. The run's folder, data/runs/<date>_<name>/, holds its videos; once the run has
-finished it holds its run.db too, the run sealed on its own, sealed again whenever its record
-changes. That folder is what goes to the server and what analyze reads: nothing in it points
-outside it, so a folder copied elsewhere is whole.
+transaction. The run's folder, runs/<word>/, holds its recordings; once the run has finished it
+holds its run.db too, the run sealed on its own, sealed again whenever its record changes. That
+folder is what goes to the server and what analyze reads: nothing in it points outside it, so a
+folder copied elsewhere is whole.
+
+A run's id is a word (admet.kernel.words): unused in the home, compared without case. A run of
+0.2 keeps its long folder name as its id. A run is one command execution: a job's first recording
+opens it, every further recording of the job attaches to it as a segment, ``<word>-<n>.avi``; a
+recording started by hand in the control window is a run of its own, so is a protocol run.
 """
 
 from __future__ import annotations
@@ -24,10 +29,11 @@ from admet.core import rundb
 from admet.core.files import write_atomic
 
 RECORD = rundb.DB_NAME             # a sealed run's file in its folder
-CONTROL_DB = rundb.CONTROL_DB      # every run of a data folder, in the data folder
+HOME_DB = rundb.HOME_DB            # every run of a home, in the home
 RUNS_DIR = "runs"
-RUN_ID = re.compile(r"\d{8}_\d{6}_[a-z0-9_]+")
+RUN_ID = re.compile(r"[a-z]+\d*|\d{8}_\d{6}_[a-z0-9_]+")       # a word, or a run of 0.2 by its folder's name
 FINISHED = frozenset({"completed", "failed", "cancelled"})
+RECORDED = ("recording", "command")                            # the kinds a recording's stop completes
 # An event is kept when one of these changed since the last one kept; the ticks between only carry progress.
 EVENT_KEYS = ("state", "outcome", "step_index", "step_name", "confirmation_message", "error")
 
@@ -57,17 +63,35 @@ def sealed_record(folder: str | Path) -> dict[str, Any]:
     return rundb.read_record(Path(folder) / RECORD)
 
 
+def run_videos(record: dict[str, Any]) -> list[dict[str, Any]]:
+    """The videos a record names, each once: a protocol's step videos, a command's recordings, the
+    last recording of a run by hand."""
+    found, seen = [], set()
+    for video in _video_entries(record):
+        name = Path(str(video.get("video_path") or "")).name
+        if name and name not in seen:
+            seen.add(name)
+            found.append(video)
+    return found
+
+
+def _video_entries(record: dict[str, Any]) -> list[dict[str, Any]]:
+    entries = [*(record.get("artifacts") or {}).get("videos", []), *(record.get("recordings") or []),
+               record.get("recording")]
+    return [entry for entry in entries if isinstance(entry, dict)]
+
+
 class Run:
-    """One run of a data folder: its folder, data/runs/<id>/, and its record in control.db."""
+    """One run of a home: its folder, runs/<id>/, and its record in admet.db."""
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self.run_id = self.path.name
-        self.database = self.path.parent.parent / CONTROL_DB
+        self.database = self.path.parent.parent / HOME_DB
 
     @property
     def ref(self) -> str:
-        """Where the run's record and timeline are: its locator in control.db."""
+        """Where the run's record and timeline are: its locator in admet.db."""
         return rundb.locator(self.database, self.run_id)
 
     @property
@@ -100,7 +124,14 @@ class Run:
 
     @property
     def name(self) -> str:
-        return str(self.read().get("name") or self.run_id.split("_", 2)[-1])
+        return str(self.read().get("name") or self.run_id)
+
+    def attach(self) -> str:
+        """The next recording's id, ``<word>-<n>``, counted in the record: a job's second recording is
+        the run's second segment."""
+        counted = rundb.update_record(self.ref, lambda record: {**record,
+                                                                "recording_count": int(record.get("recording_count") or 0) + 1})
+        return f"{self.run_id}-{counted['recording_count']}"
 
     def event(self, described: dict[str, Any]) -> bool:
         """Keep a protocol event when it changes what the run is doing; a progress tick is not kept."""
@@ -168,11 +199,7 @@ class Run:
         found = []
 
         def mark(record: dict[str, Any]) -> dict[str, Any] | None:
-            videos = list(record.get("artifacts", {}).get("videos", []))
-            recording = record.get("recording")
-            if isinstance(recording, dict):
-                videos.append(recording)
-            for video in videos:
+            for video in _video_entries(record):
                 if Path(str(video.get("video_path") or "")).name == video_name:
                     video["encoded"] = bool(encoded)
                     if not encoded:
@@ -185,12 +212,12 @@ class Run:
 
 
 class RunStore:
-    """The runs of one data folder: their records in its control.db, their folders under runs/."""
+    """The runs of one home: their records in its admet.db, their folders under runs/."""
 
-    def __init__(self, data_dir: str | Path) -> None:
-        self.root = Path(data_dir)
+    def __init__(self, root: str | Path) -> None:
+        self.root = Path(root)
         self.runs_dir = self.root / RUNS_DIR
-        self.database = self.root / CONTROL_DB
+        self.database = self.root / HOME_DB
 
     def exists(self, run_id: Any) -> bool:
         return isinstance(run_id, str) and RUN_ID.fullmatch(run_id) is not None \
@@ -203,55 +230,90 @@ class RunStore:
             raise LookupError(f"unknown run {run_id!r}")
         return Run(self.runs_dir / run_id)
 
-    def _new(self, name: str) -> Run:
-        base = f"{datetime.now():%Y%m%d_%H%M%S}_{name}"
-        taken = set(rundb.run_ids(self.database))
-        folder, n = base, 2
-        while (self.runs_dir / folder).exists() or folder in taken:
-            folder, n = f"{base}_{n}", n + 1
-        (self.runs_dir / folder).mkdir(parents=True)
-        return Run(self.runs_dir / folder)
+    def ids(self) -> list[str]:
+        return rundb.run_ids(self.database)
 
-    def begin(self, plan: dict[str, Any]) -> Run:
-        """A protocol run starts: its folder, named after the run's tag or the protocol, and its record."""
+    def _new(self) -> Run:
+        """A run's folder under an unused word: none in the index, none on disk."""
+        from admet.kernel.words import new_run_id
+
+        taken = set(self.ids())
+        if self.runs_dir.is_dir():
+            taken |= {path.name for path in self.runs_dir.iterdir()}
+        word = new_run_id(taken)
+        (self.runs_dir / word).mkdir(parents=True)
+        return Run(self.runs_dir / word)
+
+    def begin(self, plan: dict[str, Any], *, facts: dict[str, Any] | None = None) -> Run:
+        """A protocol run starts: its folder and its record, named after the run's tag or the protocol;
+        FACTS are the session and the camera and optics in force."""
         from admet.workflows.json_protocol import resolve
 
         protocol = (plan.get("normalized_settings") or {}).get("protocol") or {}
         name = run_name(plan.get("tag") or protocol.get("name") or plan.get("operation_id"))
-        run = self._new(name)
+        run = self._new()
         fields = resolve(protocol).get("measurements", {}) if protocol else {}
         run.write({
-            **plan, "run_id": run.run_id, "name": name, "kind": "protocol", "artifacts": {}, "events": [],
+            **plan, **(facts or {}), "run_id": run.run_id, "name": name, "kind": "protocol", "artifacts": {},
+            "events": [], "recordings": [],
             "measurements": ({"fields": fields, "values": {key: None for key in fields}, "revision": 0}
                              if fields else None),
             "calculations": [],
         })
         return run
 
-    def begin_recording(self, label: str) -> Run:
+    def begin_recording(self, label: str, *, facts: dict[str, Any] | None = None) -> Run:
         """A recording started by hand is a run of its own."""
-        name = run_name(label)
-        run = self._new(name)
-        run.write({"run_id": run.run_id, "name": name, "kind": "recording", "state": "recording",
-                   "started_at": _now(), "artifacts": {}, "events": [], "measurements": None, "calculations": []})
+        return self._begin_recorded("recording", label, facts)
+
+    def begin_command(self, job_id: str, label: str, *, facts: dict[str, Any] | None = None) -> Run:
+        """A job's command started recording: the job's run, which every recording of the job joins."""
+        return self._begin_recorded("command", label, facts, job=job_id)
+
+    def _begin_recorded(self, kind: str, label: str, facts: dict[str, Any] | None, **more: Any) -> Run:
+        run = self._new()
+        run.write({**(facts or {}), **more, "run_id": run.run_id, "name": run_name(label), "kind": kind,
+                   "state": "recording", "started_at": _now(), "artifacts": {}, "events": [], "recordings": [],
+                   "measurements": None, "calculations": []})
         return run
+
+    def rebuild(self) -> list[str]:
+        """Every run folder whose run.db the index lacks read back into it, record and timeline: a
+        home whose admet.db is missing, or runs/ copied in. The ids added."""
+        if not self.runs_dir.is_dir():
+            return []
+        known, added = set(self.ids()), []
+        for folder in sorted(self.runs_dir.iterdir()):
+            if not folder.is_dir() or folder.name in known or RUN_ID.fullmatch(folder.name) is None:
+                continue
+            record = sealed_record(folder)
+            if not record:
+                continue
+            target = rundb.locator(self.database, folder.name)
+            rundb.write_record(target, record)
+            rows = rundb.timeline_rows(folder / RECORD)
+            if rows:
+                rundb.write_timeline(target, rows, *rundb.channel_counts(rundb.timeline_columns(folder / RECORD)))
+            added.append(folder.name)
+        return added
 
     def list(self) -> list[dict[str, Any]]:
         """Every run, newest first: where it is, what it is called, how it ended."""
         entries = []
-        for run_id in rundb.run_ids(self.database):
-            record = rundb.read_record(rundb.locator(self.database, run_id))
+        for entry in rundb.run_index(self.database):
+            record = entry["record"]
             if not record:
                 continue
-            protocol = (record.get("normalized_settings") or {}).get("protocol") or {}
             entries.append({
-                "run_id": run_id,
-                "directory": str(self.runs_dir / run_id),
-                "name": record.get("tag") or protocol.get("name") or record.get("name") or run_id,
+                "run_id": entry["run_id"],
+                "directory": str(self.runs_dir / entry["run_id"]),
+                "name": entry["label"] or entry["run_id"],
                 "condition": str(record.get("condition") or ""),
                 "kind": record.get("kind", "protocol"),
-                "state": record.get("state", ""),
-                "at": record.get("executed_at") or record.get("started_at") or "",
+                "state": entry["state"],
+                "session": entry["session"],
+                "recordings": entry["recordings"],
+                "at": entry["started"],
                 "completed_at": record.get("completed_at") or record.get("stopped_at") or "",
                 "measurements": isinstance(record.get("measurements"), dict),
             })

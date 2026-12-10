@@ -439,9 +439,9 @@ class MetrologyTests(unittest.TestCase):
         self.assertEqual((tables["Correction for a profile"]["rows"][0][0], tables["Correction for a profile"]["highlight"]),
                          ("Scale only (suggested)", 0))
         self.assertEqual(len(tables["Collections"]["rows"]), 9)
-        copied = Path(self.tmp.name) / "copied"                # the data folder: its runs and its control.db
+        copied = Path(self.tmp.name) / "copied"                # the home: its runs and its admet.db
         shutil.copytree(Path(self.tmp.name) / "runs", copied / "runs")
-        for part in Path(self.tmp.name).glob("control.db*"):
+        for part in Path(self.tmp.name).glob("admet.db*"):
             shutil.copy2(part, copied / part.name)
         self.assertFalse(saved_results(copied / "runs" / "gravimetry")[0]["outdated"])
 

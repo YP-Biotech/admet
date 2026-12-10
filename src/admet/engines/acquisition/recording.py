@@ -386,15 +386,16 @@ class RecordingCoordinator:
         recording_label: str,
     ) -> dict[str, Any]:
         report_dir = create_recording_report_dir(report_root)
-        fluidics_dir = report_dir / "fluidics"
-        fluidics_dir.mkdir(parents=True, exist_ok=True)
-        recording_id = create_recording_id(recording_label)
-        explicit_timeline = settings.get("timeline_path")
+        explicit_video, explicit_timeline = settings.get("video_path"), settings.get("timeline_path")
+        # Named by the paths core handed over, as a camera recording is: the run's next segment.
+        recording_id = Path(str(explicit_video)).stem if explicit_video else create_recording_id(recording_label)
         if explicit_timeline:
             timeline_file = Path(str(explicit_timeline))
             fluidics_dir = timeline_file.parent
             timeline_filename = timeline_file.name
         else:
+            fluidics_dir = report_dir / "fluidics"
+            fluidics_dir.mkdir(parents=True, exist_ok=True)
             timeline_filename = f"{recording_id}.db"
         timeline_path = self._start_timeline(str(fluidics_dir), timeline_filename=timeline_filename)
         metadata = RecordingMetadata(

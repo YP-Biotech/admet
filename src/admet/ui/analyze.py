@@ -2692,16 +2692,14 @@ def _run_condition(run_dir: str) -> str:
 def _run_origin(run_dir: str, video_name: str) -> dict[str, str]:
     """A file's protocol, time and step from its run folder, for a file listed before these were fields."""
     from admet.core.registry import replicate_of, run_time
-    from admet.core.runs import sealed_record
+    from admet.core.runs import run_videos, sealed_record
 
     record = sealed_record(run_dir)
     protocol = str(record.get("tag") or (record.get("normalized_settings") or {}).get("protocol", {}).get("name")
                    or record.get("name") or Path(run_dir).name[16:] or Path(run_dir).name)
-    videos = [v for v in record.get("artifacts", {}).get("videos", []) if isinstance(v, dict) and v.get("video_path")]
-    if isinstance(record.get("recording"), dict) and record["recording"].get("video_path"):
-        videos.append(record["recording"])
+    videos = run_videos(record)
     mine = next((v for v in videos if Path(str(v["video_path"])).name == video_name), None)
-    return {"protocol": protocol, "run_time": run_time(run_dir),
+    return {"protocol": protocol, "run_time": run_time(run_dir, record),
             "replicate": replicate_of(mine, len(videos)) if mine is not None else None}
 
 

@@ -6,26 +6,30 @@ rig's ADMET service in hand (``service``), a folder of its own for what it write
 to stop early when the job is cancelled, and ``RESULT`` for what it hands back; ``rig`` holds the built-in
 commands (admet.rig_commands) and ``wait_for_user(message)`` waits for the person at the rig to press Enter
 in the agent's console or for ``POST /jobs/<id>/continue``. Its printed lines and the warnings of
-its log come back with it; the agent's whole log, each request included, goes to agent/agent.log in
-the home. Every request carries the agent's token; every job is kept with its script. A line typed
+its log come back with it; the agent's whole log, each request included, goes to logs/agent.log in
+the home. Every request carries the agent's token; every job is kept with its script in jobs/<id>/
+and indexed in the home's admet.db, so the jobs are listed after a restart too. A line typed
 in the agent's console while no job waits is a command (``help`` lists them from the registry): the
 rig's commands, sent as ordinary jobs, and status, cancel and estop, so the rig works without the
 network too. A command that needs the rig is refused on an analysis-only kernel.
 
-The liquid budget is the agent's, not the script's: it counts what the flow sensors deliver on each
-channel and, once a channel has given its share, zeroes every channel, stops the job and refuses
-any job after it. Its limits come from the latest session's setup (details.budget), else the default,
-and setup resets them. After each job every video the job recorded, once encoded, becomes a grid of 128
-of its frames, denser towards its start and end, each frame tinted green where the live QC passed
-then; a video that gives no grid stays, and the job's warnings say so. Everything else the run wrote
-stays. Each run the job recorded leaves, in its folder and copied to the job's, its grid, data.csv
-(its timeline with the video frame of each row) and report.png (pressures, flows and live QC over
-time).
+A job that records opens one run, runs/<word>/, with its first recording; every further recording
+of the job (a stepped that paused and resumed) is another segment of that run, <word>-<n>.avi, so
+one command execution is one run however often the camera stopped. The liquid budget is the
+agent's, not the script's: it counts what the flow sensors deliver on each channel and, once a
+channel has given its share, zeroes every channel, stops the job and refuses any job after it. Its
+limits come from the latest session's setup (details.budget), else the default, and setup resets
+them. After each job every video the job recorded, once encoded, becomes a grid of 128 of its
+frames, denser towards its start and end, each frame tinted green where the live QC passed then; a
+video that gives no grid stays, and the job's warnings say so. Everything else the run wrote stays.
+The job's run leaves, in its folder, its grids, data.csv (its timeline with the video and frame of
+each row) and report.png (pressures, flows and live QC over time); the job's files, fetched by
+clients, are its own and its run's.
 
 Each video with a grid is then measured in full, every frame, by a thread of its own at a lower
 priority and only while no job runs: a job that starts pauses it within a frame, and it goes on once
 the job has ended. It leaves report2.png (the full analysis against the live QC, droplet size as
-L/w), tracks.csv, steps.csv (when the job's steps.json says where its steps were) and analysis.json
+L/w), tracks.csv, steps.csv (when the run's steps.json says where its steps were) and analysis.json
 beside the run's other files, and the video is removed (unless the agent keeps videos, or the job asked
 to keep its own); a video
 whose analysis fails stays. The analysis goes in chunks of 20 s of video, each kept in the run's
@@ -74,6 +78,7 @@ ALWAYS_TYPED = ("help", "status", "cancel", "estop", "continue")   # console com
 ANALYSIS_SAY_S = 5.0                              # the least time between two progress lines of an analysis
 ANALYSIS_YIELD_S = 30.0                           # the longest a starting job waits for the analysis to pause
 ANALYSIS_STOP_S = 10.0                            # the longest a stopping agent waits for the analysis to leave
+NOT_FETCHED = (".avi", ".raw", ".video.json")     # a run folder's files a client never fetches, with run.db
 
 
 class Cancelled(Exception):
@@ -163,23 +168,62 @@ class Job:
     waiting: str = ""                             # what the job waits for the person at the rig to do
     proceed: threading.Event = field(default_factory=threading.Event)
     answer: str = ""                              # the line typed with the Enter that let the job go on
-    runs: list[str] = field(default_factory=list)                     # the runs it recorded
+    runs: list[str] = field(default_factory=list)                     # the run it opened (one at most)
     analysis: dict[str, dict[str, Any]] = field(default_factory=dict)  # each video's full analysis, by run
     keep_video: bool = False                      # its recordings keep their video after the full analysis
+    runs_dir: Path | None = None                  # where the runs are, for the run's files among the job's
+
+    def files(self) -> list[str]:
+        """The job's own files, then its runs' (prefixed with the run's word when it has several):
+        the reports and analyses, never the videos nor run.db."""
+        found = sorted(p.name for p in self.folder.iterdir() if p.is_file()) if self.folder.is_dir() else []
+        for word in self.runs:
+            folder = self._run_folder(word)
+            if folder is not None:
+                found += [f"{self._prefix(word)}{name}" for name in run_files(folder)]
+        return found
+
+    def file(self, name: str) -> Path | None:
+        """The file NAME of files() on disk; None when the job has none so named."""
+        if "/" in name or "\\" in name or name in (".", "..") or not name:
+            return None
+        if (self.folder / name).is_file():
+            return self.folder / name
+        for word in self.runs:
+            prefix, folder = self._prefix(word), self._run_folder(word)
+            if folder is not None and name.startswith(prefix) and name[len(prefix):] in run_files(folder):
+                return folder / name[len(prefix):]
+        return None
+
+    def _prefix(self, word: str) -> str:
+        return "" if len(self.runs) == 1 else f"{word}."
+
+    def _run_folder(self, word: str) -> Path | None:
+        return self.runs_dir / word if self.runs_dir is not None else None
 
     def summary(self, *, lines: int = 200) -> dict[str, Any]:
-        files = sorted(p.name for p in self.folder.iterdir() if p.is_file()) if self.folder.is_dir() else []
         return {"id": self.id, "name": self.name, "state": self.state, "waiting": self.waiting,
                 "submitted_at": self.submitted_at,
                 "started_at": self.started_at, "ended_at": self.ended_at, "error": self.error,
-                "result": self.result, "output": self.output[-lines:], "files": files, "thumbnails": self.thumbnails,
+                "result": self.result, "output": self.output[-lines:], "files": self.files(),
+                "thumbnails": self.thumbnails,
                 "warnings": self.warnings, "runs": self.runs, "keep_video": self.keep_video,
                 "analysis": {key: dict(entry) for key, entry in list(self.analysis.items())}}
 
+    def indexed(self) -> dict[str, Any]:
+        """The job's row of the home's jobs index."""
+        return {"id": self.id, "name": self.name, "state": self.state, "runs": list(self.runs),
+                "submitted_at": self.submitted_at, "started_at": self.started_at, "ended_at": self.ended_at}
+
     @classmethod
-    def saved(cls, folder: Path) -> Job:
-        """The job kept in FOLDER by an earlier agent, from its job.json."""
-        data = json.loads((folder / "job.json").read_text(encoding="utf-8"))
+    def saved(cls, folder: Path, row: dict[str, Any] | None = None) -> Job:
+        """The job kept in FOLDER by an earlier agent: its job.json, and ROW, its row of the jobs index,
+        which says what it was when the kernel last wrote it."""
+        try:
+            data = json.loads((folder / "job.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        data = {**data, **(row or {})}
         script = folder / "script.py"
         return cls(str(data.get("id") or folder.name), str(data.get("name") or folder.name),
                    script.read_text(encoding="utf-8") if script.is_file() else "", folder,
@@ -188,9 +232,11 @@ class Job:
                    submitted_at=str(data.get("submitted_at") or ""), started_at=str(data.get("started_at") or ""),
                    ended_at=str(data.get("ended_at") or ""), thumbnails=list(data.get("thumbnails") or []),
                    warnings=list(data.get("warnings") or []), runs=list(data.get("runs") or []),
-                   analysis=dict(data.get("analysis") or {}), keep_video=bool(data.get("keep_video")))
+                   analysis=dict(data.get("analysis") or {}), keep_video=bool(data.get("keep_video")),
+                   runs_dir=folder.parent.parent / "runs")
 
     def save(self) -> None:
+        self.folder.mkdir(parents=True, exist_ok=True)
         (self.folder / "job.json").write_text(json.dumps(self.summary(lines=OUTPUT_LINES), indent=1, default=str),
                                               encoding="utf-8")
 
@@ -201,6 +247,14 @@ class Job:
         say(f"  {self.name} | warning: {text}")
 
 
+def run_files(folder: Path) -> list[str]:
+    """A run folder's files a client fetches: its reports and analyses, not its videos nor its record."""
+    if not folder.is_dir():
+        return []
+    return sorted(p.name for p in folder.iterdir() if p.is_file() and not p.name.startswith(".")
+                  and not p.name.endswith(NOT_FETCHED) and not p.name.startswith("run.db"))
+
+
 @dataclass
 class Analysis:
     """A recorded video waiting for, or under, its full analysis."""
@@ -209,7 +263,6 @@ class Analysis:
     video: Path
     stem: str                                      # before each output's name in the run's folder
     job: Job | None                                # the job that recorded it, when known
-    prefix: str = ""                               # before each output's name in the job's folder
     keep_video: bool = False
     entry: dict[str, Any] = field(default_factory=dict)
     paused_s: float = 0.0
@@ -399,9 +452,9 @@ class _ConsoleWarnings(logging.Handler):
 
 
 def log_to_file(root: Any) -> Path:
-    """The admet logs from DEBUG up in ROOT/agent/agent.log, rotated, and their warnings on the agent's
+    """The admet logs from DEBUG up in ROOT/logs/agent.log, rotated, and their warnings on the agent's
     console; nothing else of them reaches stdout or stderr. The log file."""
-    path = Path(root) / "agent" / "agent.log"
+    path = Path(root) / "logs" / "agent.log"
     path.parent.mkdir(parents=True, exist_ok=True)
     file = logging.handlers.RotatingFileHandler(path, maxBytes=LOG_BYTES, backupCount=LOG_FILES, encoding="utf-8")
     file.setLevel(logging.DEBUG)
@@ -494,9 +547,13 @@ class Agent:
 
             self.service.engine("acquisition").camera = Camera(pylon_module=simulated_pylon())
         self.budget = Budget(budget, "given") if budget else self._session_budget()
+        from admet.kernel.jobs import JobStore
+
         self.jobs: dict[str, Job] = {}
-        self.jobs_dir = Path(home.root) / "agent" / "jobs"
+        self.jobs_dir = Path(home.jobs_dir)
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
+        self.jobs_store = JobStore(home.database)
+        self._load_jobs()
         self._queue: list[Job] = []
         self._wake = threading.Condition()
         self._stop = threading.Event()
@@ -511,9 +568,22 @@ class Agent:
         self.analysing: Analysis | None = None
         self._recover_analyses()
 
+    def _load_jobs(self) -> None:
+        """The jobs an earlier kernel indexed, as they were when it last wrote them; one it left queued
+        or running ended with it, so it is cancelled with the reason."""
+        for row in self.jobs_store.list():
+            job = Job.saved(self.jobs_dir / row["id"], row)
+            if job.state in ("queued", "running"):
+                job.state, job.error = "cancelled", f"the kernel stopped while the job was {row['state']}"
+                job.ended_at = job.ended_at or datetime.now().isoformat(timespec="seconds")
+                self.jobs_store.save(job.indexed())
+                with contextlib.suppress(OSError):
+                    job.save()
+            self.jobs[job.id] = job
+
     def _session_budget(self) -> Budget:
         """The budget the latest session's setup left (details.budget), else the default."""
-        from admet.rig_commands import SessionStore
+        from admet.core.sessions import SessionStore
 
         with contextlib.suppress(Exception):
             latest = SessionStore.of(self.service).latest()
@@ -532,10 +602,12 @@ class Agent:
             raise RuntimeError(f"the liquid budget is spent on {', '.join(self.budget.tripped)}; once the reservoirs "
                                f"are refilled, setup sets the new budget (or restart admet serve)")
         job_id = f"{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:6]}"
-        job = Job(job_id, name or job_id, script, self.jobs_dir / job_id, keep_video=keep_video)
+        job = Job(job_id, name or job_id, script, self.jobs_dir / job_id, keep_video=keep_video,
+                  runs_dir=Path(self.home.runs_dir))
         job.folder.mkdir(parents=True)
         (job.folder / "script.py").write_text(script, encoding="utf-8")
         self.jobs[job_id] = job
+        self.jobs_store.save(job.indexed())
         say(f"job {job.name} ({job_id}) received: {_headline(script)}")
         with self._wake:
             self._queue.append(job)
@@ -651,9 +723,10 @@ class Agent:
 
     def _run(self, job: Job) -> None:
         job.state, job.started_at = "running", datetime.now().isoformat(timespec="seconds")
+        self.jobs_store.save(job.indexed())
         started = time.time()
         say(f"job {job.name} started")
-        runs_before = self._run_folders()
+        self.service.begin_job(job.id)
 
         def check() -> None:
             if self.budget.tripped:
@@ -710,76 +783,68 @@ class Agent:
             logging.getLogger("admet").removeHandler(handler)
             job.ended_at = datetime.now().isoformat(timespec="seconds")
             job.keep_video = job.keep_video or context.keep_video
+            job.runs = self.service.end_job()
             try:
-                job.thumbnails = self._settle_videos(job, runs_before, started)
+                job.thumbnails = self._settle_videos(job, state)
             except Exception as exc:
                 log.exception("videos of job %s could not be settled", job.id)
                 job.warn(f"the recorded runs could not be settled: {exc}")
             job.state = state
             job.save()
+            self.jobs_store.save(job.indexed())
             used = ", ".join(f"{name} {spent['used_ul']:g}/{spent['limit_ul']:g} uL"
                              for name, spent in self.budget.as_dict().items() if isinstance(spent, dict))
             reason = f": {job.error.strip().splitlines()[-1]}" if job.error else ""
             say(f"job {job.name} {job.state} after {time.time() - started:.1f} s{reason}; liquid used {used}")
 
-    def _run_folders(self) -> set[str]:
-        runs = Path(self.home.data_dir) / "runs"
-        return {p.name for p in runs.iterdir()} if runs.is_dir() else set()
-
-    def _settle_videos(self, job: Job, before: set[str], started: float) -> list[str]:
-        """Each run the job recorded gets its review files: each video's grid of frames (the video
-        gone unless kept), data.csv and report.png, in the run's folder and copied to the job's,
-        under plain names. The grids' names in the job's folder."""
+    def _settle_videos(self, job: Job, state: str) -> list[str]:
+        """The run the job opened gets its review files in its folder: each video's grid of frames
+        (the video gone unless kept), data.csv and report.png, and the job's end in its record. The
+        grids' names among the job's files."""
         from admet.core.full_analysis import read_rows
         from admet.core.run_report import draw_run_report
         from admet.core.rundb import timeline_rows
-        from admet.core.runs import RUN_ID
         from admet.core.thumbnails import frame_grid
         from admet.engines.acquisition.camera.tags import read_recording_tag
         from admet.engines.acquisition.camera.video import wait_for_writers
 
+        if not job.runs:
+            return []
         wait_for_writers(120)
-        runs = Path(self.home.data_dir) / "runs"
-        folders = [folder for folder in sorted(runs.iterdir() if runs.is_dir() else [])
-                   if folder.is_dir() and RUN_ID.fullmatch(folder.name)
-                   and not (folder.name in before and folder.stat().st_mtime < started)]
         made = []
-        job.runs = [folder.name for folder in folders]
-        for folder in folders:
-            prefix = "" if len(folders) == 1 else f"{folder.name}."
+        for word in job.runs:
+            folder = Path(self.home.runs_dir) / word
+            prefix = "" if len(job.runs) == 1 else f"{word}."
             unfinished = self._wait_for_encodes(folder)
             for name, why in unfinished.items():
-                job.warn(f"no frame grid for {folder.name}/{name}: {why}; what it recorded is kept")
-            videos = [video for video in sorted(folder.glob("*.avi")) if video.stat().st_mtime >= started]
+                job.warn(f"no frame grid for {word}/{name}: {why}; what it recorded is kept")
+            videos = [video for video in sorted(folder.glob("*.avi")) if not video.name.endswith(".part.avi")]
             spans = [_video_span(video, read_recording_tag(video)) for video in videos]
-            reviews, framed = [], []
+            framed = []
             try:
                 timeline = self._timeline_of(folder)
                 rows = timeline_rows(timeline)
                 if rows:
-                    reviews.append(_write_data(timeline, rows, [span for span in spans if span], folder / "data.csv"))
-                    reviews.append(draw_run_report(rows, folder / "report.png", title=folder.name))
+                    _write_data(timeline, rows, [span for span in spans if span], folder / "data.csv")
+                    draw_run_report(rows, folder / "report.png", title=word)
                     framed = read_rows(folder / "data.csv")
             except Exception as exc:
-                log.warning("no data.csv or report.png for run %s: %s", folder.name, exc)
-            grids, measured = [], []
+                log.warning("no data.csv or report.png for run %s: %s", word, exc)
             for video, span in zip(videos, spans):
                 if video.name in unfinished:
                     continue
                 qc = [row for row in framed if row.get("kind") == "qc" and row.get("video") == video.name]
                 try:
-                    grids.append(frame_grid(video, folder / "grid.png" if len(videos) == 1 else None,
-                                            qc_rows=qc, fps=span[2] if span else 0.0))
+                    grid = frame_grid(video, folder / "grid.png" if len(videos) == 1 else None,
+                                      qc_rows=qc, fps=span[2] if span else 0.0)
                 except Exception as exc:
-                    job.warn(f"no frame grid for {folder.name}/{video.name}, the video is kept: {exc}")
+                    job.warn(f"no frame grid for {word}/{video.name}, the video is kept: {exc}")
                     continue
-                measured.append(video)
-            for path in grids + reviews:
-                shutil.copyfile(path, job.folder / f"{prefix}{path.name}")
-            made += [f"{prefix}{grid.name}" for grid in grids]
-            for video in measured:
-                self._queue_analysis(Analysis(folder.name, folder, video, "" if len(videos) == 1 else f"{video.stem}.",
-                                              job, prefix, self.keep_videos or job.keep_video))
+                made.append(f"{prefix}{grid.name}")
+                self._queue_analysis(Analysis(word, folder, video, "" if len(videos) == 1 else f"{video.stem}.",
+                                              job, self.keep_videos or job.keep_video))
+            with contextlib.suppress(Exception):
+                self.service.runs.open(word).update(job_state=state, job_ended_at=job.ended_at)
         return made
 
     def _wait_for_encodes(self, folder: Path) -> dict[str, str]:
@@ -799,7 +864,7 @@ class Agent:
                 for name, info in infos.items()}
 
     def _timeline_of(self, folder: Path) -> Any:
-        """Where a run's timeline is: its run.db once sealed, else its place in control.db."""
+        """Where a run's timeline is: its run.db once sealed, else its place in admet.db."""
         sealed = folder / "run.db"
         return sealed if sealed.is_file() else self.service.runs.open(folder.name).ref
 
@@ -935,10 +1000,10 @@ class Agent:
             f" alternation {info['sequence'].get('alternation_index') or 0:g}")
 
     def _write_analysis(self, item: Analysis, result: dict[str, Any], seconds: float) -> dict[str, Any]:
-        """report2.png, tracks.csv, steps.csv (with a stepped job's steps.json) and analysis.json (the
-        last, as the mark the video is measured) in the run's folder, each copied to the job's; the
-        summary. The steps are placed on the video by their wall-clock times against the video's
-        first frame (result's first_frame_at)."""
+        """report2.png, tracks.csv, steps.csv (with the run's steps.json) and analysis.json (the last,
+        as the mark the video is measured) in the run's folder; the summary. The steps are placed on
+        the video by their wall-clock times against the video's first frame (result's first_frame_at),
+        so a run of several segments gives each its own steps."""
         from admet.core.full_analysis import (duration_s, read_rows, read_steps, sequence_analysis, summarise,
                                               video_steps, write_steps, write_tracks)
         from admet.core.run_report import draw_analysis_report
@@ -948,9 +1013,7 @@ class Agent:
         scale = float(result.get("microns_per_pixel") or 0.0)
         width = float(result.get("channel_width_um") or 0.0) or None
         sizes = {"microns_per_pixel": scale or 1.0, "channel_width_um": width}
-        folders = [item.job.folder] if item.job is not None else []
-        document = next((found for found in (read_steps(f / "steps.json") for f in folders + [item.folder]) if found),
-                        None)
+        document = read_steps(item.folder / "steps.json")
         steps = video_steps(document, result.get("first_frame_at"), duration_s(tracks, fps, frames))
         info = {"run": item.run, "video": item.video.name, "total_droplets": len(tracks), "frames": frames,
                 "fps": fps, "microns_per_pixel": scale, "scale_source": result.get("scale_source", ""),
@@ -968,9 +1031,6 @@ class Agent:
             written.append(write_steps(info["steps"], item.folder / f"{item.stem}steps.csv"))
         summary = item.folder / f"{item.stem}analysis.json"
         summary.write_text(json.dumps(info, indent=1, default=str), encoding="utf-8")
-        if item.job is not None:
-            for path in written + [summary]:
-                shutil.copyfile(path, item.job.folder / f"{item.prefix}{path.name}")
         return info
 
     def _save(self, job: Job | None) -> None:
@@ -982,22 +1042,14 @@ class Agent:
 
     def _recover_analyses(self) -> None:
         """Queue each recorded video an earlier agent left unmeasured: a run's .avi without its
-        analysis.json. The job that recorded it, from the job.json files, gets its outputs; a video
-        no job recorded is measured into its run's folder only; either goes once measured."""
+        analysis.json. The job that recorded it (the jobs index says) follows its analysis; a video
+        no job recorded is measured into its run's folder alone; either goes once measured."""
         from admet.core.runs import RUN_ID
 
-        runs = Path(self.home.data_dir) / "runs"
+        runs = Path(self.home.runs_dir)
         if not runs.is_dir():
             return
-        owners: dict[str, Path] = {}
-        for path in sorted(self.jobs_dir.glob("*/job.json")):
-            try:
-                saved = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            named = [str(t).split(".", 1)[0] for t in saved.get("thumbnails") or []]
-            for run in list(saved.get("runs") or []) + [r for r in named if RUN_ID.fullmatch(r)]:
-                owners[run] = path.parent
+        owners = {run: job for job in self.jobs.values() for run in job.runs}
         for folder in sorted(runs.iterdir()):
             if not folder.is_dir() or not RUN_ID.fullmatch(folder.name):
                 continue
@@ -1008,17 +1060,8 @@ class Agent:
                 stem = f"{video.stem}." if several else ""
                 if video.name in encoding or (folder / f"{stem}analysis.json").exists():
                     continue
-                job, prefix = None, ""
-                if folder.name in owners:
-                    job_id = owners[folder.name].name
-                    if job_id not in self.jobs:
-                        try:
-                            self.jobs[job_id] = Job.saved(owners[folder.name])
-                        except (OSError, ValueError):
-                            log.warning("job %s could not be read back", job_id, exc_info=True)
-                    job = self.jobs.get(job_id)
-                    prefix = "" if job is None or len(job.runs) <= 1 else f"{folder.name}."
-                self._queue_analysis(Analysis(folder.name, folder, video, stem, job, prefix,
+                job = owners.get(folder.name)
+                self._queue_analysis(Analysis(folder.name, folder, video, stem, job,
                                               self.keep_videos or (job is not None and job.keep_video)))
                 say(f"analysis of {folder.name}/{video.name} queued: left unmeasured when the agent last stopped")
 
@@ -1048,7 +1091,7 @@ class Agent:
         current = self.current
         session: dict[str, Any] | None = None
         with contextlib.suppress(Exception):
-            from admet.rig_commands import SessionStore
+            from admet.core.sessions import SessionStore
 
             latest = SessionStore.of(self.service).latest()
             session = latest and {k: latest[k] for k in ("id", "started_at", "reference_pressures", "rest_final")}
@@ -1215,7 +1258,7 @@ def handler_for(agent: Agent) -> type[BaseHTTPRequestHandler]:
                     return self._send(200, [found.describe() | {"available": agent.can_run(found)}
                                             for found in commands.commands()])
                 if parts == ["sessions"]:
-                    from admet.rig_commands import SessionStore
+                    from admet.core.sessions import SessionStore
 
                     limit = int(parse_qs(urlparse(self.path).query).get("limit", ["20"])[0] or 20)
                     return self._send(200, SessionStore.of(agent.service).list(limit))
@@ -1225,14 +1268,17 @@ def handler_for(agent: Agent) -> type[BaseHTTPRequestHandler]:
                     return self._send(200, {**job.summary(lines=OUTPUT_LINES), "output": job.output[since:],
                                             "output_count": len(job.output)})
                 if len(parts) == 4 and parts[0] == "jobs" and parts[2] == "files":
-                    return self._file(agent.jobs[parts[1]].folder, parts[3])
-                if parts and parts[0] == "data":
-                    return self._file(Path(agent.home.data_dir), "/".join(parts[1:]))
+                    found = agent.jobs[parts[1]].file(parts[3])
+                    if found is None:
+                        return self._send(404, {"error": f"no {parts[3]}"})
+                    return self._file(Path(agent.home.root), found)
+                if parts and parts[0] == "runs":
+                    return self._file(Path(agent.home.runs_dir), "/".join(parts[1:]))
             except KeyError:
                 return self._send(404, {"error": "no such job"})
             self._send(404, {"error": f"nothing at {self.path}"})
 
-        def _file(self, root: Path, relative: str) -> None:
+        def _file(self, root: Path, relative: str | Path) -> None:
             path = (root / relative).resolve()
             if not path.is_relative_to(root.resolve()):
                 return self._send(403, {"error": "outside the agent's folders"})

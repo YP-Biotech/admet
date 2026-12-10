@@ -54,9 +54,9 @@ class CalculationTests(unittest.TestCase):
     def test_a_moved_project_still_finds_its_recording(self):
         import shutil
 
-        moved = Path(self.tmp.name) / "moved"                 # the data folder: its runs and its control.db
+        moved = Path(self.tmp.name) / "moved"                 # the home: its runs and its admet.db
         shutil.copytree(Path(self.tmp.name) / "runs", moved / "runs")
-        for part in Path(self.tmp.name).glob("control.db*"):
+        for part in Path(self.tmp.name).glob("admet.db*"):
             shutil.copy2(part, moved / part.name)
         result = calculate_run(moved / "runs" / RUN_ID, "fluid_density")
         self.assertAlmostEqual(result["result"]["density_g_ml"], 1.2)

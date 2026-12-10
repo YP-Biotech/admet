@@ -22,6 +22,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
 
+from admet.core.sessions import SessionStore
 from admet.guards import Guard, GuardTrip, checks_for, gray
 
 REST = (37.0, 25.0, 40.0)                 # mbar, oil/M1/M2: the chip at rest without a session
@@ -47,6 +48,13 @@ class Context:
     wait_for_user: Callable[..., bool] = _ask
     simulated: bool = False                   # simulated fluidics for every command (admet serve --simulated)
     keep_video: bool = False                  # the job's recordings keep their video after the full analysis
+
+
+def _out(context: Context) -> Path:
+    """Where a command's files go: the job's run folder once the job recorded, else the job's own."""
+    job_run = getattr(context.service, "job_run", None)
+    run = job_run() if callable(job_run) else None
+    return run.path if run is not None else context.out
 
 
 def bind(context: Context) -> SimpleNamespace:
@@ -287,8 +295,8 @@ def stepped(context: Context, steps: list, *, mode: str = "pressure", hold_s: fl
     recording with live QC from a second before the first step to a few seconds after rest; the
     chip back at rest whatever happens. A step "A" is the session's reference pressures, and the
     rest is the session's unless given (REST without a session). Each step's means over its last
-    5 s, the rest check and the recording's facts. Where each step was goes to the job's steps.json
-    (see write_steps).
+    5 s, the rest check and the recording's facts. Where each step was goes to steps.json in the
+    job's run folder (the job's own folder when nothing was recorded; see write_steps).
 
     COLLECT names the steps (1-based) whose droplets are collected into the CLEAN vessel; every
     other phase (the lead-in, the drift check, warm-ups, the other steps, the rest) is WASTE. The
@@ -354,14 +362,18 @@ def stepped(context: Context, steps: list, *, mode: str = "pressure", hold_s: fl
         return f"step {number}: WASTE vessel", "WASTE"
 
     def start_segment() -> None:
-        service.run("acquisition", "start_recording", {"recording_label": label, "include_video": True})
-        segments.append({"segment": len(segments) + 1, "started_at": datetime.now().isoformat(timespec="milliseconds"),
-                         "video": ""})
+        started = service.run("acquisition", "start_recording", {"recording_label": label, "include_video": True})
+        recording = (started.metadata or {}).get("recording") or {}
+        segments.append({"segment": len(segments) + 1, "recording_id": str(recording.get("recording_id") or ""),
+                         "started_at": datetime.now().isoformat(timespec="milliseconds"), "video": ""})
 
     def stop_segment() -> None:
+        """The segment's video named within the run's folder, <word>-<n>.avi: the recording's id when
+        the video is still being encoded at stop."""
         segments[-1]["ended_at"] = datetime.now().isoformat(timespec="milliseconds")
         stopped = service.run("acquisition", "stop_recording", {}).metadata or {}
-        segments[-1]["video"] = str(stopped.get("video_path") or "")
+        named = Path(str(stopped.get("video_path") or "")).name
+        segments[-1]["video"] = named or (f"{segments[-1]['recording_id']}.avi" if segments[-1]["recording_id"] else "")
         stops.append(stopped)
 
     def pause(trip: GuardTrip, number: int) -> None:
@@ -492,11 +504,11 @@ def stepped(context: Context, steps: list, *, mode: str = "pressure", hold_s: fl
                     _close_camera(service)
                 events = guard.events if guard is not None else []
                 if timed or pauses or drift or events:
-                    write_steps(context.out, timed, origin, label, segments[-1]["video"] if segments else "",
+                    write_steps(_out(context), timed, origin, label, segments[-1]["video"] if segments else "",
                                 segments=segments, pauses=pauses, drift=drift, guard_events=events)
     keys = ("frames_recorded", "acquisition_fps", "duration_s", "stopped_by")
-    kept = [{k: (stopped.get("recording") or {}).get(k) for k in keys} | {"video": str(stopped.get("video_path") or "")}
-            for stopped in stops]
+    kept = [{k: (stopped.get("recording") or {}).get(k) for k in keys} | {"video": segment["video"]}
+            for stopped, segment in zip(stops, segments)]
     if record:
         print("recording:", {k: v for k, v in kept[-1].items() if k != "video"} if len(kept) == 1 else kept)
     result = {"mode": mode, "hold_s": hold_s, "steps": done, "rest": end,
@@ -521,7 +533,8 @@ def write_steps(out: Path, timed: list[dict[str, Any]], origin: datetime | None,
     """Each step's name, mode, values and its start and end into OUT/steps.json, after the steps an
     earlier stepped call of the job left there. A step cut short ends now. A step recorded in one of
     several SEGMENTS (the recording stopped and started again) names its segment and that one's
-    video; the PAUSES between them, the DRIFT check and the GUARD_EVENTS are kept beside the steps."""
+    video, a file beside steps.json in the run's folder; the PAUSES between them, the DRIFT check and
+    the GUARD_EVENTS are kept beside the steps."""
     path = out / "steps.json"
     try:
         document = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
@@ -707,64 +720,6 @@ ARROWS = {2424832: (-1, 0), 65361: (-1, 0), 63234: (-1, 0), 2490368: (0, -1), 65
           2555904: (1, 0), 65363: (1, 0), 63235: (1, 0), 2621440: (0, 1), 65364: (0, 1), 63233: (0, 1)}
 
 
-class SessionStore:
-    """Every session setup, done or not, as a row of agent.db in the home's control folder."""
-
-    COLUMNS = ("started_at", "finished_at", "job_id", "state", "reference_flows", "reference_pressures",
-               "rest_measured", "rest_final", "prime1", "prime2", "camera", "optics", "notes", "details")
-    JSON = {"reference_flows", "reference_pressures", "rest_measured", "rest_final", "prime1", "prime2", "camera",
-            "optics", "details"}
-
-    def __init__(self, path: Path) -> None:
-        self.path = Path(path)
-
-    @classmethod
-    def of(cls, service: Any) -> SessionStore:
-        return cls(Path(service.home.control_dir) / "agent.db")
-
-    @contextlib.contextmanager
-    def _connect(self) -> Any:
-        import sqlite3
-
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(self.path, timeout=10.0)
-        connection.row_factory = sqlite3.Row
-        try:
-            with connection:
-                connection.execute("CREATE TABLE IF NOT EXISTS sessions (id INTEGER PRIMARY KEY, "
-                                   + ", ".join(f"{c} TEXT" for c in self.COLUMNS) + ")")
-                yield connection
-        finally:
-            connection.close()
-
-    def add(self, **row: Any) -> int:
-        values = [json.dumps(row.get(c)) if c in self.JSON else row.get(c) for c in self.COLUMNS]
-        with self._connect() as connection:
-            cursor = connection.execute(f"INSERT INTO sessions ({', '.join(self.COLUMNS)}) "
-                                        f"VALUES ({', '.join('?' * len(self.COLUMNS))})", values)
-            return int(cursor.lastrowid)
-
-    def update(self, row_id: int, **fields: Any) -> None:
-        """The session ROW_ID's FIELDS replaced."""
-        names = [name for name in fields if name in self.COLUMNS]
-        values = [json.dumps(fields[c]) if c in self.JSON else fields[c] for c in names]
-        with self._connect() as connection:
-            connection.execute(f"UPDATE sessions SET {', '.join(f'{c} = ?' for c in names)} WHERE id = ?",
-                               [*values, int(row_id)])
-
-    def list(self, limit: int = 20, *, done_only: bool = False) -> list[dict[str, Any]]:
-        """The newest sessions first."""
-        where = "WHERE state = 'done' " if done_only else ""
-        with self._connect() as connection:
-            rows = connection.execute(f"SELECT * FROM sessions {where}ORDER BY id DESC LIMIT ?", (int(limit),)).fetchall()
-        return [{k: json.loads(row[k]) if k in self.JSON and row[k] is not None else row[k] for k in row.keys()}
-                for row in rows]
-
-    def latest(self, done_only: bool = True) -> dict[str, Any] | None:
-        found = self.list(1, done_only=done_only)
-        return found[0] if found else None
-
-
 def session(service: Any) -> dict[str, Any]:
     """The rig's latest finished session setup: its reference and rest pressures, priming, camera and optics."""
     return SessionStore.of(service).latest() or {}
@@ -816,7 +771,7 @@ def session_setup(context: Context, *, position_min: float = 10.0, roi_min: floa
     zero flow to read the rest pressures, the region checked again (the tubing may have moved the
     chip), the rest pressures corrected by hand beside the liquid in the reservoirs (BUDGET, µL
     oil/M1/M2, prefilled with the kernel's limits when not given), and the chip left at them. The
-    session goes to agent.db (a cut-short one too, with its state), setup.json and the result, the
+    session goes to admet.db under a word of its own (a cut-short one too, with its state), setup.json and the result, the
     liquid as ``budget`` in its details; the camera's region and the optics to the rig's settings;
     the kernel's budget is reset to the liquid, its counters started over. On any error or cancel the
     chip ends at zero flow and rest pressures when known, else at 0 mbar; camera and fluidics are
@@ -920,8 +875,8 @@ def _prefilled_budget(context: Context, budget: tuple[float, ...] | None) -> lis
     return values
 
 
-def _keep_session(context: Context, record: dict[str, Any]) -> int:
-    """The session as a row of agent.db and as the job's setup.json; its row id."""
+def _keep_session(context: Context, record: dict[str, Any]) -> str:
+    """The session as a row of admet.db and as the job's setup.json; its id, a word."""
     reference = record.get("reference") or {}
     rest = record.get("rest") or {}
     row = SessionStore.of(context.service).add(

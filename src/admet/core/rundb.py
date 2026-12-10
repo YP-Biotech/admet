@@ -1,13 +1,14 @@
-"""A run's record and timeline: in control.db while control keeps it, in run.db when it goes out.
+"""A run's record and timeline: in the home's admet.db while the kernel keeps it, in run.db when it goes out.
 
 The record is the run as one document (the plan and the protocol as they ran, the state and the
-times, the events, the measurements, the videos, the results calculated later), kept whole in
-one row. The timeline is two tables on one clock, elapsed_s from the moment polling began:
-fluidics, ten readings a second, and qc, one row a second per burst of a recording; their
-columns are the ones run.csv had.
+times, the events, the measurements, the recordings, the results calculated later), kept whole in
+one row; the row's other columns index it (its label, start, session, state, folder and
+recordings), refreshed whenever the record is written. The timeline is two tables on one clock,
+elapsed_s from the moment polling began: fluidics, ten readings a second, and qc, one row a second
+per burst of a recording; their columns are the ones run.csv had.
 
-Control keeps every run in one database, control.db, beside the runs' folders: a run there is
-named by its locator, "<control.db>#<run id>", and its rows carry its id. A run that has finished
+The kernel keeps every run in one database, admet.db, beside the runs' folders: a run there is
+named by its locator, "<admet.db>#<run id>", and its rows carry its id. A run that has finished
 is sealed into its own folder as run.db, the same tables for that run alone, beside its videos:
 that is what goes to the server and what analyze reads. Every function here takes either, a
 locator or a run.db's path.
@@ -32,7 +33,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 DB_NAME = "run.db"
-CONTROL_DB = "control.db"
+HOME_DB = "admet.db"
 SCHEMA_VERSION = 2
 BUSY_TIMEOUT_S = 10.0
 COMMIT_INTERVAL_S = 1.0
@@ -40,18 +41,21 @@ READONLY_ATTEMPTS = 20            # tries at a read-only open of a database bein
 READONLY_RETRY_S = 0.05
 TEXT_QC_COLUMNS = {"timestamp", "recording_id", "step", "part", "diameter_unit", "state"}
 
-_SCHEMA = """
+INDEX_COLUMNS = ("label", "started", "session", "state", "folder", "recordings")   # of the runs table, from the record
+
+_SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS record (id INTEGER PRIMARY KEY CHECK (id = 1), body TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS runs (run_id TEXT PRIMARY KEY, body TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS runs (run_id TEXT PRIMARY KEY, {", ".join(f"{c} TEXT" for c in INDEX_COLUMNS)},
+                                 body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS experiments (code TEXT PRIMARY KEY, body TEXT NOT NULL);
 """
 
-Target = str | Path       # a run.db's path, or a run in control.db: "<control.db>#<run id>"
+Target = str | Path       # a run.db's path, or a run in admet.db: "<admet.db>#<run id>"
 
 
 def locator(database: str | Path, run_id: str) -> str:
-    """How a run in control.db is named wherever a run's file used to be."""
+    """How a run in admet.db is named wherever a run's file used to be."""
     return f"{Path(database)}#{run_id}"
 
 
@@ -100,11 +104,28 @@ def _select_record(connection: sqlite3.Connection, run_id: str | None):
     return connection.execute("SELECT body FROM runs WHERE run_id = ?", (run_id,)).fetchone()
 
 
-def _store_record(connection: sqlite3.Connection, run_id: str | None, body: str) -> None:
+def _store_record(connection: sqlite3.Connection, run_id: str | None, record: dict[str, Any]) -> None:
+    body = json.dumps(record, allow_nan=False, default=str)
     if run_id is None:
         connection.execute("INSERT OR REPLACE INTO record (id, body) VALUES (1, ?)", (body,))
-    else:
-        connection.execute("INSERT OR REPLACE INTO runs (run_id, body) VALUES (?, ?)", (run_id, body))
+        return
+    index = index_of(record)
+    columns = ["run_id", *INDEX_COLUMNS, "body"]
+    connection.execute(f"INSERT OR REPLACE INTO runs ({', '.join(columns)}) VALUES ({', '.join('?' * len(columns))})",
+                       (run_id, *(index[name] for name in INDEX_COLUMNS), body))
+
+
+def index_of(record: dict[str, Any]) -> dict[str, str]:
+    """The index columns a record gives: its label (the tag, the protocol's or the recording's name),
+    when it started, its session, its state, its folder and its recordings' ids as JSON."""
+    protocol = (record.get("normalized_settings") or {}).get("protocol") or {}
+    recordings = [str(item.get("recording_id") or Path(str(item.get("video_path") or "")).stem)
+                  for item in record.get("recordings") or [] if isinstance(item, dict)]
+    return {"label": str(record.get("tag") or protocol.get("name") or record.get("name") or ""),
+            "started": str(record.get("executed_at") or record.get("started_at") or ""),
+            "session": str(record.get("session") or ""), "state": str(record.get("state") or ""),
+            "folder": str(record.get("folder") or record.get("run_id") or ""),
+            "recordings": json.dumps([name for name in recordings if name])}
 
 
 def read_record(target: Target) -> dict[str, Any]:
@@ -132,11 +153,10 @@ def read_record(target: Target) -> dict[str, Any]:
 def write_record(target: Target, record: dict[str, Any]) -> None:
     """The run's record replaced whole, in one transaction."""
     path, run_id = locate(target)
-    body = json.dumps(record, allow_nan=False, default=str)
     connection = connect(path)
     try:
         with connection:
-            _store_record(connection, run_id, body)
+            _store_record(connection, run_id, record)
     finally:
         connection.close()
 
@@ -153,7 +173,7 @@ def update_record(target: Target, change) -> dict[str, Any]:
             record = json.loads(row[0]) if row else {}
             changed = change(record)
             if changed is not None:
-                _store_record(connection, run_id, json.dumps(changed, allow_nan=False, default=str))
+                _store_record(connection, run_id, changed)
                 record = changed
         return record
     finally:
@@ -161,17 +181,33 @@ def update_record(target: Target, change) -> dict[str, Any]:
 
 
 def run_ids(database: str | Path) -> list[str]:
-    """Every run control.db keeps."""
+    """Every run admet.db keeps."""
+    return [row["run_id"] for row in run_index(database)]
+
+
+def run_index(database: str | Path) -> list[dict[str, Any]]:
+    """Every run admet.db keeps, by id: its index columns and its record."""
     path = Path(database)
     if not path.is_file():
         return []
     connection = connect(path, readonly=True)
     try:
-        return [row[0] for row in connection.execute("SELECT run_id FROM runs ORDER BY run_id")]
+        columns = ["run_id", *INDEX_COLUMNS, "body"]
+        rows = connection.execute(f"SELECT {', '.join(columns)} FROM runs ORDER BY run_id").fetchall()
     except sqlite3.DatabaseError:
         return []
     finally:
         connection.close()
+    found = []
+    for row in rows:
+        entry = dict(zip(columns, row))
+        try:
+            entry["record"] = json.loads(entry.pop("body"))
+            entry["recordings"] = json.loads(entry["recordings"] or "[]")
+        except ValueError:
+            continue
+        found.append(entry)
+    return found
 
 
 def fold(path: str | Path) -> None:
@@ -206,7 +242,7 @@ def qc_columns() -> list[str]:
 def create_timeline(connection: sqlite3.Connection, pressure_count: int, sensor_count: int, *,
                     keyed: bool = False) -> None:
     """The two timeline tables, if the file has none yet, and any column a wider rig adds; KEYED
-    tables (control.db's) carry each row's run id."""
+    tables (admet.db's) carry each row's run id."""
     wanted = {"fluidics": fluidics_columns(pressure_count, sensor_count), "qc": qc_columns()}
     with connection:
         for table, columns in wanted.items():

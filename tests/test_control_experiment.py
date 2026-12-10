@@ -134,7 +134,7 @@ class RecoveryTests(Case):
         experiment = Experiment("K7Q", "recover")
         experiment.add(replicates=3)
         experiment.add(oil=250)
-        go = self.api.service.runs._new("k7q_01")
+        go = self.api.service.runs._new()
         go.write({"run_id": go.run_id, "state": "executing",
                   "events": [{"step_name": "K7Q-01 rep01", "outcome": "completed"},
                              {"step_name": "K7Q-01 rep02", "outcome": "running"}]})

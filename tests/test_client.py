@@ -2,6 +2,7 @@
 
 import io
 import json
+import shutil
 import tempfile
 import time
 import unittest
@@ -123,6 +124,32 @@ class OneShotTests(unittest.TestCase):
         self.assertEqual((code, text), (1, ""))
         self.assertIn("404: no such job", err)
 
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg is not installed")
+    def test_a_recorded_one_shot_fetches_its_run_s_files_from_the_run_s_folder(self):
+        from admet.agent import seed_simulated_rig
+        from admet.engines.acquisition.camera import simulated
+        from tests.test_agent import fake_analyser
+
+        seed_simulated_rig(self.home)
+        self.enterContext(mock.patch.object(simulated, "FPS", 400.0))
+        self.enterContext(mock.patch.multiple(rig_commands, LEAD_S=0.2, TAIL_S=0.3))
+        self.agent.analyse = fake_analyser()
+        code, text, _err = self.shot("stepped", "--pressures", "790,410,520", "--hold", "0.3", "--no-guards")
+        self.assertEqual(code, 0, text)
+        folder = next(self.out.glob("session_*/stepped_*"))
+        job_id = folder.name.split("stepped_", 1)[1]
+        [word] = json.loads((folder / "job.json").read_text())["runs"]
+        self.assertTrue({"job.json", "script.py", "steps.json", "grid.png", "data.csv", "report.png"}
+                        <= {p.name for p in folder.iterdir()}, sorted(p.name for p in folder.iterdir()))
+        self.assertEqual(sorted(p.name for p in (self.home.jobs_dir / job_id).iterdir()), ["job.json", "script.py"])
+        self.assertEqual((folder / "steps.json").read_bytes(), (self.home.runs_dir / word / "steps.json").read_bytes())
+        self.assertIn(f'"video": "{word}-1.avi"', text)
+        code, text, _err = self.shot("fetch", job_id, "--wait-analysis")
+        self.assertEqual(code, 0, text)
+        self.assertIn(f"analysis of {word}: done, 300 droplets", text)
+        self.assertTrue({"report2.png", "tracks.csv", "analysis.json"} <= {p.name for p in folder.iterdir()})
+        self.assertEqual((folder / "analysis.json").read_bytes(), (self.home.runs_dir / word / "analysis.json").read_bytes())
+
     def test_service_commands_print_their_lines_and_continue_answers_a_waiting_job(self):
         code, text, _err = self.shot("status", out=False)
         self.assertEqual(code, 0)
@@ -193,7 +220,7 @@ class LocalTests(unittest.TestCase):
         self.assertIn("   1   790.0   410.0   520.0", out.getvalue())
         folder = next((Path(tmp.name) / "rig_jobs").glob("session_*/stepped_*"))
         self.assertTrue((folder / "steps.json").is_file())
-        self.assertTrue((home / "agent" / "jobs" / folder.name.split("stepped_", 1)[1] / "script.py").is_file())
+        self.assertTrue((home / "jobs" / folder.name.split("stepped_", 1)[1] / "script.py").is_file())
 
 
 if __name__ == "__main__":

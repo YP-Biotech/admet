@@ -40,13 +40,13 @@ def calculation_readiness(directory, key, references=None):
     return ""
 
 
-def recorded_runs(data_dir):
-    """The finished runs of a data folder, newest first."""
-    if not data_dir:
+def recorded_runs(root):
+    """The finished runs of a home, newest first."""
+    if not root:
         return []
     return [{"directory": run["directory"], "name": run["name"], "condition": run["condition"],
              "at": run["completed_at"] or run["at"], "state": run["state"]}
-            for run in RunStore(data_dir).list() if run["state"] in FINISHED]
+            for run in RunStore(root).list() if run["state"] in FINISHED]
 
 
 def _density(context):
