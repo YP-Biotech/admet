@@ -1,98 +1,75 @@
 # Command line
 
-Everything starts from one command, `admet`.
+Everything starts from one command, `admet`. It runs one program, the kernel, and
+puts a window on it when asked.
 
 ```text
-admet control  [--home PATH]
-admet analyze  [--host HOST] [--port PORT] [--data DIR] [--home PATH]
-admet rig      [--home PATH]
-admet export   --tar FILE [--run RUN_ID ...] [--home PATH]
-admet describe [TARGET]
+admet serve [--gui control|analyze] [--home PATH] [--host HOST] [--port 8765] [--token TOKEN]
+            [--simulated] [--temp] [--gui-port 8080] [--data DIR]
+admet control  [--home PATH]                                  = admet serve --gui control
+admet analyze  [--host HOST] [--port 8080] [--data DIR] [--home PATH] = admet serve --gui analyze
 admet install-sdk [--version TAG] [--force]
-admet agent    --token TOKEN [--port 8765] [--budget oil=4000,m1=700,m2=700] [--keep-videos] [--simulated] [--temp]
 ```
 
-## admet control
+The commands of 0.2 that are gone: `agent` (it is `serve`), `describe`, `rig`,
+`export` and `export-run`.
 
-Opens the control desktop. It keeps the rig's settings and records every run in
-the admet home, `~/.admet` unless `ADMET_HOME` or `--home` says otherwise; see
-[the home](../control/overview#the-home). Requires the `control` extra.
+## admet serve
+
+Runs the kernel: a console on its own terminal, HTTP for other computers on the local
+network, one queue of jobs, and the full analysis of what the jobs record while no job
+runs. With a camera or Fluigent instruments it can open, or with `--simulated`, the
+rig's commands are available; without them the jobs that need the rig fail and the
+analysis works. Nothing is probed in a way that holds a device. The start banner says
+plainly what this kernel is, one line each: `serves` (`rig: 1 Basler camera(s), 3
+Fluigent instrument(s)`, `rig, SIMULATED`, or `analysis only (no instruments)`), `home`
+(the folder, and `temporary` with `--temp`), `http` (the address, and the token when one
+was made for this start), `gui` (the window attached, or none), `log` and `budget`.
 
 ```bash
-uv run --extra control admet control
-uv run --extra control admet control --home D:\admet
+uv run admet serve --token <secret>                       # every request must carry the token
+uv run admet serve --token <secret> --simulated --temp    # no hardware, nothing kept: a test on any computer
+uv run --extra control admet serve --gui control          # the control window beside it
+uv run --extra analyze admet serve --gui analyze          # the analyze page beside it
 ```
-
-## admet analyze
-
-Serves the analysis over the network. It watches the home's data folder from the
-start, so every run the rig recorded is listed; `--data` adds another folder of
-runs, for example the export folder on the server. Requires the `analyze` extra.
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--host` | `0.0.0.0` | Address to listen on (every interface) |
-| `--port` | `8080` | Port |
-| `--data` | none | Another folder to watch beside the home's data folder: runs, archives of runs (`.tar`), folders of images named with a sample's id |
-| `--home` | `ADMET_HOME` or `~/.admet` | The home whose data folder is watched and whose `analyze/` room keeps the registry and the results |
+| `--gui` | none | A window on this kernel: `control`, the Qt control window, or `analyze`, the analyze page |
+| `--home` | `ADMET_HOME` or `~/.admet` | The folder the kernel works in: `data/runs`, `control/agent.db`, `agent/jobs`; see [the home](../control/overview#the-home) |
+| `--host` | `0.0.0.0` | The network interface HTTP listens on: `127.0.0.1` for this machine only, `0.0.0.0` for the network |
+| `--port` | `8765` | The kernel's HTTP port |
+| `--token` | `$ADMET_AGENT_TOKEN` | The token every HTTP request must carry; when neither is given one is made for this start and printed |
+| `--simulated` | off | A simulated camera and simulated Fluigent instruments; no hardware is touched |
+| `--temp` | off | A fresh temporary home, deleted when the kernel stops (not with `--home`) |
+| `--gui-port` | `8080` | The analyze page's port, with `--gui analyze` |
+| `--data` | none | Another folder the analyze page watches beside the home's data folder: runs, archives of runs (`.tar`), folders of images named with a sample's id |
 
-```bash
-uv run --extra analyze admet analyze
-uv run --extra analyze admet analyze --home /Volumes/data/admet --port 9000
-```
+`--gui control` opens the control window in the same process, on the kernel's own
+service, so the window and the jobs share one camera and one Fluigent; the console
+and the HTTP keep answering while the window is open, and closing the window stops
+the kernel. `--gui analyze` serves the analyze page on its own port beside the
+kernel's HTTP and prints both addresses; Ctrl+C stops both. Each needs its extra,
+`control` or `analyze`.
 
-## admet rig
-
-Shows the home's rig settings: where `rig.json` is and each setting it keeps.
-
-```bash
-uv run admet rig
-```
-
-## admet export
-
-Puts finished runs into one tar archive, each run's folder as the server takes it:
-its videos and its sealed `run.db`. Copy the archive to a server the rig cannot reach
-and let analyze take it in. Nothing on the rig is removed; runs still going or still
-encoding are left out and named.
-
-```bash
-uv run admet export --tar runs.tar
-uv run admet export --tar k7q.tar --run 20261126_140000_k7q_03
-```
-
-## admet describe
-
-Lists what the Python API offers: every operation, or one operation or engine.
-
-```bash
-uv run admet describe              # everything
-uv run admet describe run_steps    # one operation: its settings and triggers
-uv run admet describe acquisition  # one engine
-```
-
-## admet agent
-
-Serves the rig on the local network, so another computer can run scripts on it and read what
-they recorded. Run it instead of `admet control`: it owns the camera and the Fluigent.
-
-```bash
-uv run admet agent --token <secret>                       # every request must carry the token
-uv run admet agent --token <secret> --budget oil=4000,m1=700,m2=700
-uv run admet agent --token <secret> --simulated --temp    # no hardware, nothing kept: a test on any computer
-```
+Nothing about a run is a `serve` option. The liquid budget starts at its default
+(oil 4000, M1 700, M2 700 µL) and is set on the running kernel with `set budget` in
+its console; whether a video is kept after its full analysis is `set keep-videos`
+there, off by default.
 
 `--simulated` runs every job on a simulated camera and simulated Fluigent instruments, without
 touching any hardware: the built-in commands need no `simulated=True`. The camera gives Mono8 frames
 of an empty straight channel (two dark walls 50 px apart, centred in the 320×80 region at offset
 (0, 0) of a 640×480 sensor) at 3640 frames a second (fewer on a taller region), so live view,
 recordings, frame grids and the full analysis run as on the rig; a wash keeps the simulated M units on
-water, as they have no IPA table. `--temp` gives the agent a fresh temporary home (`admet-temp-…` in
-the system's temporary folder), deleted when the agent stops (Ctrl+C, a kill, a crash as far as
+water, as they have no IPA table. `--temp` gives the kernel a fresh temporary home (`admet-temp-…` in
+the system's temporary folder), deleted when it stops (Ctrl+C, a kill, a crash as far as
 possible): runs, videos, `agent.db`, the jobs and `agent.log` go with it. It does not go with
 `--home`. With both, the temporary rig settings start with the camera at 320×80, offsets (0, 0),
 and the optics of a 125 µm channel at 2.5 µm/px, so the camera steps work at once. The start
 banner says SIMULATED and names the temporary home.
+
+### Jobs
 
 Each job is a Python script, run one at a time with the rig's ADMET service as `service`,
 a folder of its own as `out`, `check()` to stop when the job is cancelled, and `RESULT` for
@@ -155,8 +132,10 @@ uv run python tools/rig.py continue <job> "31,21,36" # ... with what they would 
 - **run-reference** (`rig.reference(hold_s=30)` in a job) is a stepped run of one step, the
   latest session's reference pressures, held for `--hold` s and recorded, then back to its rest.
 
-**Run guards.** `stepped` and `run-reference` run two guards by default; `--no-guards`
-(`guards=False` in a job, the same in the agent's console) turns both off.
+### Run guards
+
+`stepped` and `run-reference` run two guards by default; `--no-guards`
+(`guards=False` in a job, the same in the kernel's console) turns both off.
 
 - **Drift check** (runs by pressure with a session; flow runs skip it). Before the steps, and
   recorded: 15 s at the session's reference pressures A (a warm-up), then 15 s at the session's
@@ -181,8 +160,10 @@ uv run python tools/rig.py continue <job> "31,21,36" # ... with what they would 
   its `segment` and video, the cut-short one is named `step N (interrupted)`, and `pauses` keeps
   when, why, the step, and the walls before, at the trip and after.
 
+### Session setup
+
 **setup** (`rig.session_setup(...)`) is the session setup, done with the person at the rig. Each
-phase is announced on the agent's console; each wait is Enter there (or
+phase is announced on the kernel's console; each wait is Enter there (or
 `tools/rig.py continue <job>`), and each window ends with Esc or by closing it:
 
 1. The fluidics connect on the rig's calibration.
@@ -210,7 +191,7 @@ phase is announced on the agent's console; each wait is Enter there (or
    comes first. `--no-camera-check` skips only this check.
 8. A small window on the rig shows the measured rest pressures to edit (oil, M1, M2, mbar) and
    the reference pressures; OK keeps the edited ones, Cancel the measured ones. Without a window
-   they are typed in the agent's console as `oil,M1,M2` (or sent with
+   they are typed in the kernel's console as `oil,M1,M2` (or sent with
    `tools/rig.py continue <job> "31,21,36"`); a bare Enter keeps the measured ones. The chip goes to those rest pressures and
    they are checked.
 9. The session is kept as a row of `agent.db` in the home's control folder (its own database,
@@ -225,11 +206,13 @@ known, else at 0 mbar; the camera and fluidics are released, and the session is 
 reference (`"A"`, `run-reference`) and back to its rest pressures; the flows are only read.
 
 A job waits for the person at the rig with `wait_for_user(message)`: the message shows on the
-agent's console and as `waiting` in `status`, and the job goes on when Enter is pressed in the
-agent's console or `tools/rig.py continue <job>` is sent; cancelling the job ends the wait. With
+kernel's console and as `waiting` in `status`, and the job goes on when Enter is pressed in the
+console or `tools/rig.py continue <job>` is sent; cancelling the job ends the wait. With
 `answer=True` it returns the line typed before Enter (or the text sent with `continue`).
 
-The agent's own console takes **commands** too, so the person at the rig can work without the
+### The console
+
+The kernel's own console takes **commands** too, so the person at the rig can work without the
 Mac or the network: a line typed while no job waits is a command, run with Enter (`help` lists
 them; `COMMAND --help` gives a command's options, the same as `tools/rig.py`'s). The commands that
 run liquid or hardware are sent as ordinary jobs, named `console-<command>`: the same queue,
@@ -246,28 +229,34 @@ wash [...]                 as tools/rig.py wash
 view [--minutes N --method caps|outline]
 cancel                     cancel the job under way
 estop                      every channel to zero, the job stopped
+set budget oil=4000,m1=700,m2=700   the liquid each channel may deliver from now on, µL (between jobs)
+set keep-videos on|off     keep each video after its full analysis (off: the video is removed)
 ```
 
 While a job waits for the person at the rig, Enter (or the typed answer) answers it; only `help`,
 `status`, `cancel` and `estop` run then, any other command is refused with a note. A line the
-console cannot run says why in one line. The commands are there only when the agent runs in a
-terminal (its standard input a console).
+console cannot run says why in one line. The commands are there only when the kernel runs in a
+terminal (its standard input a console); with `--gui control` they are typed in that terminal
+while the window is open.
 
-The agent **logs** to `agent/agent.log` in its home (`~/.admet/agent/agent.log`; 5 MB, the last 5
+The kernel **logs** to `agent/agent.log` in its home (`~/.admet/agent/agent.log`; 5 MB, the last 5
 kept as `agent.log.1` ... `agent.log.5`), everything from DEBUG up with its time, each HTTP
 request included; the start banner names the file. Only warnings and errors also reach the
-agent's console, and only they reach a job's output, beside what its script prints.
+console, and only they reach a job's output, beside what its script prints.
 
-The **liquid budget** is the agent's own: it counts what each flow sensor delivers and, once a
+### The liquid budget and the analysis
+
+The **liquid budget** is the kernel's own: it counts what each flow sensor delivers and, once a
 channel has given its share, zeroes every channel, stops the job and refuses any job after it
-until the agent is restarted with a new `--budget`. After each job every video the job recorded
+until `set budget` in the console gives new limits (the default is oil 4000, M1 700, M2 700 µL;
+it is counted from the moment it is set). After each job every video the job recorded
 becomes a grid of 128 of its frames (`<video>.grid.png`, 16 × 8), spaced more densely towards the
 video's start and end (cosine spacing), each labelled with its frame and second and tinted green
 where the live QC row nearest it (within 1 s) measured droplets (a rate above 0 from at least 30
-of them) with a CV of the length under 5 %. While no job runs,
-the agent then measures each such video in full, every frame, as `admet analyze` does; a job that
-starts pauses it and it goes on after. The agent's console says every 10 % of it (at most every 5 s), with the
-chunk under way, the time it took so far without the pauses, and a guess of the time left.
+of them) with a CV of the length under 5 %. While no job runs, the kernel then measures each such
+video in full, every frame, as the analyze page does; a job that starts pauses it and it goes on
+after. The console says every 10 % of it (at most every 5 s), with the chunk under way, the time
+it took so far without the pauses, and a guess of the time left.
 
 Droplet size is **L/w**: the length along the channel over the channel's width (the rig optics'
 `channel_width_um`). The droplets fill the channel's width and only lengthen as they grow, so the
@@ -287,11 +276,42 @@ when the job left a `steps.json`, `steps.csv`: each step from 3 s after its star
 L/w, CV of L, rate, phi, pressures, flows and sensor volume, the drift of its per-second L/w (%
 per 10 s) and `steady` when that drift is under 1 % and the CV of L under 5 %; report2.png then
 marks the steps and adds their table. These go to the run's folder and the job's, and the video
-is then removed, unless `--keep-videos` (a video whose analysis fails stays). `status` shows the
+is then removed, unless `set keep-videos on` was typed in the console (a video whose analysis
+fails stays). `status` shows the
 queue; `tools/rig.py fetch <job> --wait-analysis` downloads the job's files once it is done. A
-video left unmeasured when the agent stopped is measured after it starts again. The run's record,
-timeline and the rest stay. A script runs as Python on the
-rig's computer: keep the token private and stop the agent when it is not in use.
+video left unmeasured when the kernel stopped is measured after it starts again. The run's record,
+timeline and the rest stay. A script runs as Python on the rig's computer: keep the token private
+and stop the kernel when it is not in use.
+
+## admet control
+
+`admet serve --gui control`: the kernel with the control window on it, which drives the rig.
+The window keeps the rig's settings and records every run in the admet home, `~/.admet` unless
+`ADMET_HOME` or `--home` says otherwise; see [the home](../control/overview#the-home). Requires
+the `control` extra.
+
+```bash
+uv run --extra control admet control
+uv run --extra control admet control --home D:\admet
+```
+
+## admet analyze
+
+`admet serve --gui analyze`: the kernel with the analyze page served over the network. It watches
+the home's data folder from the start, so every run the rig recorded is listed; `--data` adds
+another folder of runs, for example the export folder on the server. Requires the `analyze` extra.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--host` | `0.0.0.0` | Address to listen on (every interface), for the page and the kernel's HTTP alike |
+| `--port` | `8080` | The page's port (the kernel's HTTP stays on 8765) |
+| `--data` | none | Another folder to watch beside the home's data folder: runs, archives of runs (`.tar`), folders of images named with a sample's id |
+| `--home` | `ADMET_HOME` or `~/.admet` | The home whose data folder is watched and whose `analyze/` room keeps the registry and the results |
+
+```bash
+uv run --extra analyze admet analyze
+uv run --extra analyze admet analyze --home /Volumes/data/admet --port 9000
+```
 
 ## admet install-sdk
 
@@ -308,4 +328,5 @@ uv run admet install-sdk --force            # replace an SDK already there
 | Variable | Meaning |
 |---|---|
 | `ADMET_HOME` | The admet home, instead of `~/.admet` |
+| `ADMET_AGENT_TOKEN` | The token `admet serve` asks of every HTTP request, when `--token` is not given |
 | `ADMET_FLUIGENT_SDK_PATH` | The Python folder of a Fluigent SDK to use (the one containing `Fluigent/SDK`); it takes precedence over the vendored copy |

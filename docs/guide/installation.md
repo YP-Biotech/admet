@@ -68,7 +68,9 @@ controller (Fluigent page → *Simulated Hardware*). The camera is not simulated
 
 ## admet analyze as a service
 
-On a Linux server, run analyze as a system-wide systemd service, so it starts at
+`admet analyze` is `admet serve --gui analyze`: the kernel with the analyze page on
+it, an analysis service where there is no rig. On a Linux server, run it as a
+system-wide systemd service, so it starts at
 boot, does not depend on anyone being logged in, and is restarted if it stops:
 
 ```bash

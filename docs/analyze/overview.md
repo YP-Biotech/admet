@@ -87,9 +87,9 @@ by hand, it stays where you put it. A folder with an id no run has is a sample o
 its own until that run's video arrives.
 
 Runs reach the server through its export folder, or, when the rig cannot reach
-it, as an archive (`admet export --tar` on the rig): drop the `.tar` into a
-watched folder and the next scan unpacks it there, once, and lists its runs. The
-archive is left as it is.
+it, as a `.tar` archive of run folders (each `<run id>/` with its videos and its
+`run.db`): drop the `.tar` into a watched folder and the next scan unpacks it there,
+once, and lists its runs. The archive is left as it is.
 
 ## Generation conditions
 

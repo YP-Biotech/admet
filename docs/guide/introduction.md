@@ -1,13 +1,13 @@
 # Introduction
 
 ADMET — the **Automatic Droplet Management Extended Toolkit** — drives a
-microfluidics rig, records what happens on it, and analyses the results. It has three entry points, all from one `admet` command:
+microfluidics rig, records what happens on it, and analyses the results. One program, the kernel, does it all, from one `admet` command:
 
 | Command | What it does | Touches the rig |
 |---|---|---|
-| `admet control` | Desktop app (Qt). Connects the flow units and camera, runs protocols, records runs, calculates results. | Yes |
-| `admet analyze` | Web server (NiceGUI). Lists the recorded runs for the lab network and analyses their videos and images. | No |
-| `admet describe` | Lists the operations and engines the Python API offers. | No |
+| `admet serve` | The kernel: a console, HTTP for other computers, the jobs and the analysis of what they record. | When it has one |
+| `admet control` | The kernel with the desktop window (Qt): connects the flow units and camera, runs protocols, records runs, calculates results. | Yes |
+| `admet analyze` | The kernel with the web page (NiceGUI): lists the recorded runs for the lab network and analyses their videos and images. | No |
 
 ## The rig
 

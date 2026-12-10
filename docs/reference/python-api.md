@@ -33,7 +33,8 @@ rechecks the rig and refuses stale or cancelled plans.
 
 `admet.do(name, settings)` runs one guarded operation directly, without a plan —
 connecting devices, applying corrections, setting a channel, saving and listing
-protocols. `admet describe` lists them all with their settings.
+protocols. `admet.describe()` lists them all with their settings, and
+`admet.describe(name)` one operation or engine.
 
 ```python
 admet.do("save_protocol", {"protocol": definition, "replace": False})
