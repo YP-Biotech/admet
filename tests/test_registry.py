@@ -246,13 +246,15 @@ class SampleIdTests(unittest.TestCase):
         self.assertEqual(again, [])
 
     def test_an_archive_dropped_into_a_watched_folder_is_taken_in_once(self):
-        from admet.core.export import export_tar
+        import tarfile
 
         with tempfile.TemporaryDirectory() as tmp:
             run = experiment_run(Path(tmp) / "rig")
             server = Path(tmp) / "server"
             server.mkdir()
-            export_tar(RunStore(Path(tmp) / "rig"), server / "k7q.tar")
+            with tarfile.open(server / "k7q.tar", "w") as tar:                # the run's folder, as it goes to a server
+                for path in [*sorted(run.path.glob("*.avi")), run.seal()]:
+                    tar.add(path, arcname=f"{run.run_id}/{path.name}")
             registry = Registry(Path(tmp) / "analyze")
             added = registry.scan(server)
             self.assertTrue((server / run.run_id / "run.db").is_file())

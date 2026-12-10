@@ -245,7 +245,7 @@ class Registry:
         return added
 
     def ingest(self, folder: str | Path) -> list[str]:
-        """Archives of runs (admet export --tar) dropped into the folder, unpacked into it once each:
+        """Archives of runs (.tar) dropped into the folder, unpacked into it once each:
         their run folders join the folder's runs. The archives themselves are left as they are."""
         import tarfile
 

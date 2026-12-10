@@ -1,7 +1,5 @@
 """run.db: a run's record and timeline in one file, each change a transaction, whole once closed."""
 
-import csv
-import json
 import tempfile
 import threading
 import time
@@ -124,52 +122,6 @@ class TimelineTests(unittest.TestCase):
     def test_the_channels_follow_the_highest_index_a_column_names(self):
         self.assertEqual(rundb.channel_counts(["elapsed_s", "flow_1_ul_min"]), (0, 2))
         self.assertEqual(rundb.channel_counts(["pressure_2_mbar", "volume_0_ul", "stable_1"]), (3, 2))
-
-
-class ExportTests(unittest.TestCase):
-    def test_the_export_is_the_run_json_and_run_csv_of_before(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "run.db"
-            rundb.write_record(path, {"run_id": "r", "events": [{"step_name": "collect"}]})
-            rundb.write_timeline(path, [
-                {"timestamp": "10:00:00.000", "elapsed_s": "0", "pressure_0_mbar": "1300", "flow_0_ul_min": "300"},
-                {"timestamp": "10:00:00.050", "elapsed_s": "0.05", "recording_id": "a", "rate_hz": "1170",
-                 "state": "STABLE"},
-                {"timestamp": "10:00:00.100", "elapsed_s": "0.1", "pressure_0_mbar": "1301", "flow_0_ul_min": "301"},
-            ], 1, 1)
-
-            rows = rundb.export_csv(path, Path(tmp) / "run.csv")
-            rundb.export_json(path, Path(tmp) / "run.json")
-
-            with (Path(tmp) / "run.csv").open(newline="") as handle:
-                reader = csv.DictReader(handle)
-                exported = list(reader)
-            self.assertEqual(rows, 3)
-            self.assertEqual(reader.fieldnames[:4], ["timestamp", "elapsed_s", "pressure_0_mbar", "flow_0_ul_min"])
-            self.assertIn("state", reader.fieldnames)
-            self.assertEqual([(r["elapsed_s"], r["flow_0_ul_min"], r["state"]) for r in exported],
-                             [("0", "300", ""), ("0.05", "", "STABLE"), ("0.1", "301", "")])
-            self.assertEqual(json.loads((Path(tmp) / "run.json").read_text())["events"], [{"step_name": "collect"}])
-
-
-class CommandLineTests(unittest.TestCase):
-    def test_export_run_writes_the_record_and_the_timeline_as_two_files(self):
-        from contextlib import redirect_stdout
-        from io import StringIO
-
-        from admet.app import main
-
-        with tempfile.TemporaryDirectory() as tmp:
-            run = Path(tmp) / "runs" / "20261117_193050_oil"
-            run.mkdir(parents=True)
-            rundb.write_record(run / "run.db", {"run_id": run.name})
-            rundb.write_timeline(run / "run.db", [{"elapsed_s": "0", "flow_0_ul_min": "300"}], 0, 1)
-            out = Path(tmp) / "out"
-            with redirect_stdout(StringIO()):
-                self.assertEqual(main(["export-run", str(run), "--into", str(out)]), 0)
-                self.assertEqual(main(["export-run", str(Path(tmp) / "nowhere")]), 1)
-            self.assertEqual(json.loads((out / "run.json").read_text())["run_id"], run.name)
-            self.assertIn("300", (out / "run.csv").read_text())
 
 
 if __name__ == "__main__":

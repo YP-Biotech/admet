@@ -427,6 +427,25 @@ class ConsoleCommandTests(AgentCase):
         self.assertEqual(agent.jobs, {})
 
 
+    def test_set_changes_the_budget_between_jobs_and_whether_videos_are_kept(self):
+        agent = self.start()
+        lines, _reader = self.type_in(agent)
+        lines.put("set keep-videos on\n")
+        self.said("videos are kept after their full analysis")
+        self.assertTrue(agent.keep_videos)
+        lines.put("set keep-videos maybe\n")
+        self.said("set keep-videos: set keep-videos on|off")
+        lines.put("set budget oil=100,m2=5\n")
+        self.said("liquid budget oil 100 µL, m1 700 µL, m2 5 µL, counted from now")
+        self.assertEqual(agent.budget.limits, {"oil": 100.0, "m1": 700.0, "m2": 5.0})
+        lines.put("set budget colour=1\n")
+        self.said("set budget: a budget names oil, m1 and m2")
+        with mock.patch.object(agent, "current", mock.Mock()):
+            with self.assertRaisesRegex(RuntimeError, "a job runs: set the budget between jobs"):
+                agent.configure("budget", "oil=1")
+        self.assertEqual(agent.budget.limits["oil"], 100.0)
+
+
 class AgentLogTests(AgentCase):
     def test_requests_go_to_the_log_file_and_only_warnings_reach_the_job_and_the_console(self):
         logger = logging.getLogger("admet")

@@ -1,4 +1,4 @@
-"""A simulated Basler camera behind a stand-in pylon module, for `admet agent --simulated`.
+"""A simulated Basler camera behind a stand-in pylon module, for `admet serve --simulated`.
 
 The Camera class takes the pylon module it talks to. Given this one, everything above it runs as on
 the rig (connecting, the live view, recordings, the live QC); the frames show an empty straight

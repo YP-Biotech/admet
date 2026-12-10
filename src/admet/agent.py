@@ -1,4 +1,4 @@
-"""admet agent: the rig run from another computer on the local network, one script at a time.
+"""The kernel behind admet serve: the rig run from another computer on the local network, one script at a time.
 
 A job is a Python script sent over HTTP. It runs inside the agent with the rig's ADMET service in
 hand (``service``), a folder of its own for what it writes (``out``), ``check()`` to stop early when
@@ -57,7 +57,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 log = logging.getLogger(__name__)
 
-CHANNELS = {0: "oil", 1: "m1", 2: "m2"}          # sensor index -> its name in --budget
+CHANNELS = {0: "oil", 1: "m1", 2: "m2"}          # sensor index -> its name in the budget
 DEFAULT_BUDGET = {"oil": 4000.0, "m1": 700.0, "m2": 700.0}
 OUTPUT_LINES = 2000                               # lines of a job's output kept
 CONSOLE_LINES = 1000                              # lines waiting for the console before more are dropped
@@ -319,7 +319,7 @@ class _LogLines(logging.Handler):
 
 
 CONSOLE_COMMANDS = ("help", "status", "jobs", "sessions", "setup", "reference", "stepped", "wash", "view",
-                    "cancel", "estop")
+                    "cancel", "estop", "set")
 CONSOLE_HELP = """commands typed here, each run with Enter (a job waiting for you takes Enter or its answer first):
   status                          the liquid used, the session, the job under way, the analysis queue
   jobs                            the last jobs and their state
@@ -331,6 +331,8 @@ CONSOLE_HELP = """commands typed here, each run with Enter (a job waiting for yo
   view [--minutes N --method caps|outline]
   cancel                          cancel the job under way
   estop                           every channel to zero, the job stopped
+  set budget oil=4000,m1=700,m2=700   the liquid each channel may deliver from now on, µL (the default)
+  set keep-videos on|off          keep each video after its full analysis (off: the video is removed)
   COMMAND --help                  a command's options"""
 
 
@@ -359,6 +361,9 @@ def console_parser() -> argparse.ArgumentParser:
     for name in ("help", "status", "jobs", "cancel", "estop"):
         sub.add_parser(name)
     sub.add_parser("sessions").add_argument("--limit", type=int, default=10)
+    setting = sub.add_parser("set")
+    setting.add_argument("name", choices=("budget", "keep-videos"))
+    setting.add_argument("value")
     return parser
 
 
@@ -483,8 +488,8 @@ class Agent:
     # -- jobs ------------------------------------------------------------------------------------
     def submit(self, script: str, name: str = "") -> Job:
         if self.budget.tripped:
-            raise RuntimeError(f"the liquid budget is spent on {', '.join(self.budget.tripped)}; restart the agent "
-                               f"with a new --budget once the reservoirs are refilled")
+            raise RuntimeError(f"the liquid budget is spent on {', '.join(self.budget.tripped)}; type set budget "
+                               f"in the kernel's console once the reservoirs are refilled")
         job_id = f"{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:6]}"
         job = Job(job_id, name or job_id, script, self.jobs_dir / job_id)
         job.folder.mkdir(parents=True)
@@ -513,6 +518,19 @@ class Agent:
         job.answer = text
         job.proceed.set()
         return job
+
+    def configure(self, name: str, value: str) -> str:
+        """A setting of the running kernel: the liquid budget from now on, or whether videos are kept; what changed."""
+        if name == "budget":
+            if self.current is not None:
+                raise RuntimeError("a job runs: set the budget between jobs")
+            self.budget = Budget(parse_budget(value))
+            limits = ", ".join(f"{channel} {limit:g} µL" for channel, limit in self.budget.limits.items())
+            return f"liquid budget {limits}, counted from now"
+        if value.lower() not in ("on", "off"):
+            raise ValueError("set keep-videos on|off")
+        self.keep_videos = value.lower() == "on"
+        return f"videos are {'kept' if self.keep_videos else 'removed'} after their full analysis"
 
     def read_console(self, readline: Any) -> None:
         """Each line READLINE gives (Enter in the agent's console): the answer of the job waiting for
@@ -579,6 +597,11 @@ class Agent:
             if job is not None:
                 job.cancel.set()
             say(f"emergency stop: {_plain(self.estop('emergency stop typed in the agent console'))}")
+        elif name == "set":
+            try:
+                say(self.configure(args.name, args.value))
+            except (ValueError, RuntimeError) as exc:
+                say(f"set {args.name}: {exc}")
         else:
             from admet.rig_commands import command_script
 
@@ -884,7 +907,7 @@ class Agent:
         shutil.rmtree(item.kept, ignore_errors=True)
         with contextlib.suppress(OSError):
             item.kept.parent.rmdir()                  # when no other video's chunks are kept there
-        if not item.keep_video:
+        if not (item.keep_video or self.keep_videos):          # set keep-videos on applies to the queue too
             item.video.unlink(missing_ok=True)
         entry.update(state="done", progress=100.0, paused=False, droplets=info["total_droplets"],
                      seconds=info["analysis_s"])
@@ -1237,6 +1260,6 @@ def parse_budget(text: str) -> dict[str, float]:
     for part in filter(None, (p.strip() for p in str(text or "").split(","))):
         name, _, value = part.partition("=")
         if name.strip() not in limits:
-            raise ValueError(f"--budget names oil, m1 and m2, not {name.strip()!r}")
+            raise ValueError(f"a budget names oil, m1 and m2, not {name.strip()!r}")
         limits[name.strip()] = float(value)
     return limits

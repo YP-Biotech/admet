@@ -1,4 +1,4 @@
-.PHONY: setup dev describe build test test-all test-core test-analyze test-control test-integration lint fmt clean docs-dev docs-build systemd
+.PHONY: setup dev build test test-all test-core test-analyze test-control test-integration lint fmt clean docs-dev docs-build systemd
 .DEFAULT_GOAL := setup
 
 ANALYZE_TESTS := $(wildcard tests/test_analyze_*.py tests/test_cellpose_helpers.py tests/test_opencv_engine.py)
@@ -12,9 +12,6 @@ setup:
 
 dev:
 	uv run --extra control admet control
-
-describe:
-	uv run admet describe acquisition
 
 build:
 	uv build

@@ -4,7 +4,7 @@ The record is the run as one document (the plan and the protocol as they ran, th
 times, the events, the measurements, the videos, the results calculated later), kept whole in
 one row. The timeline is two tables on one clock, elapsed_s from the moment polling began:
 fluidics, ten readings a second, and qc, one row a second per burst of a recording; their
-columns are the ones run.csv had, so the CSV the export writes reads as it always did.
+columns are the ones run.csv had.
 
 Control keeps every run in one database, control.db, beside the runs' folders: a run there is
 named by its locator, "<control.db>#<run id>", and its rows carry its id. A run that has finished
@@ -20,7 +20,6 @@ reader on a network share where WAL cannot work, sees everything.
 
 from __future__ import annotations
 
-import csv
 import hashlib
 import json
 import os
@@ -434,22 +433,6 @@ def seal(target: Target, run_db: str | Path) -> Path:
     fold(part)
     os.replace(part, run_db)
     return run_db
-
-
-def export_csv(target: Target, out: str | Path) -> int:
-    """The timeline as run.csv was: one header, every row in time order; how many rows."""
-    rows = timeline_rows(target)
-    columns = timeline_columns(target)
-    with Path(out).open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=columns)
-        writer.writeheader()
-        writer.writerows(rows)
-    return len(rows)
-
-
-def export_json(target: Target, out: str | Path) -> None:
-    """The record as run.json was."""
-    Path(out).write_text(json.dumps(read_record(target), indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
 
 def channel_counts(columns: Iterable[str]) -> tuple[int, int]:

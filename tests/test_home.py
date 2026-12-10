@@ -123,22 +123,3 @@ class WindowTests(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 
-
-class RigCommandTests(unittest.TestCase):
-    def test_admet_rig_shows_where_the_rig_is_kept_and_what_it_holds(self):
-        from contextlib import redirect_stdout
-        from io import StringIO
-
-        from admet.app import main
-
-        with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp) / "home"
-            with redirect_stdout(StringIO()) as empty:
-                self.assertEqual(main(["rig", "--home", str(home)]), 0)
-            self.assertIn("nothing kept yet", empty.getvalue())
-            AdmetHome(home).update_rig(calibration={"oil_l": {"scale": 1.07}}, acquisition_mode="fluidics_only")
-            with redirect_stdout(StringIO()) as shown:
-                self.assertEqual(main(["rig", "--home", str(home)]), 0)
-            self.assertIn(str(home / "control" / "rig.json"), shown.getvalue())
-            self.assertIn("calibration: 1 entries", shown.getvalue())
-            self.assertIn("acquisition_mode: fluidics_only", shown.getvalue())
