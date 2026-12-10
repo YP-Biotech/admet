@@ -13,7 +13,7 @@ example.
 admet serve [--gui control|analyze] [--home H] [--host] [--port] [--token] [--simulated] [--temp]
 admet control   = admet serve --gui control
 admet analyze   = admet serve --gui analyze
-admet <command> [args] [--rig URL]     one shot on a kernel, prints the result
+admet exec <command> [args] [--rig URL]     one shot on a kernel, prints the result
 admet install-sdk
 ```
 
@@ -21,8 +21,8 @@ admet install-sdk
 at start exactly what it serves: `rig` (a camera and fluidics opened, or
 `--simulated`) or `analysis only` (no instruments), the home, the address and
 whether the home is temporary. `--gui` attaches a window in the same process.
-A one-shot `admet <command>` talks to a running kernel (local, or `--rig`),
-else starts one in process for that command. No aliases: `agent`, `describe`,
+A one-shot `admet exec <command>` talks to a running kernel (`--rig`), else
+starts one in process for that command. No aliases: `agent`, `describe`,
 `rig`, `export` and `export-run` are gone.
 
 Nothing about a run is a `serve` option. The liquid budget is set in `setup`
@@ -82,6 +82,20 @@ From this one definition come the console and CLI parsers, the HTTP request
 schema, the one-shot client and the GUI form. `needs` says what the kernel must
 have (rig, camera, nothing); `help` lists what this kernel can run. Every
 command runs as a job: queued, cancellable, with output, files and a result.
+
+Implemented (`admet.kernel.commands`): the `@command` decorator and the
+registry; parsers, `GET /commands` and `POST /jobs {"command", "args"}` derived
+from the signature (`int`, `float`, `str`, `bool` as `--flag/--no-flag`,
+`Literal` choices, `Triple`, `Steps`, `Numbers`, `Source`, `X | None`;
+parameters before `*` positional, `Annotated[..., "help"]` for the help); the
+rig's commands `stepped`, `reference`, `wash`, `setup`, `view` and `run` as
+jobs (the one-line script `RESULT = command("stepped", ...)`, kept as the job's
+`script.py`), the service commands `status`, `jobs`, `sessions`, `cancel`,
+`estop` and `continue` run at once (`POST /commands/<name>`); the console's
+`help` and the one-shot client (`admet.kernel.client`, which replaced
+`tools/rig.py`) come from the registry; a command that `needs` the rig is
+refused on an analysis-only kernel. Still to come: the analysis commands as
+jobs, the GUI form, jobs that survive a restart.
 
 ## Jobs
 

@@ -25,15 +25,39 @@ def _free_port() -> int:
 
 
 class SurfaceTests(unittest.TestCase):
-    def test_the_command_line_is_serve_control_analyze_and_install_sdk_and_nothing_else(self):
-        self.assertEqual(set(_commands()), {"serve", "control", "analyze", "install-sdk"})
+    def test_the_command_line_is_serve_its_fronts_install_sdk_and_exec_with_the_registry_s_commands(self):
+        from admet.kernel import commands
+
+        self.assertEqual(set(_commands()), {"serve", "control", "analyze", "install-sdk", "exec"})
         shown = build_parser().format_help()
-        for command in ("serve", "control", "analyze", "install-sdk"):
+        for command in ("serve", "control", "analyze", "install-sdk", "exec"):
             self.assertIn(f"  {command} ", shown)
-        for gone in ("agent", "describe", "rig", "export", "export-run"):
+        one_shots = _commands()["exec"]._subparsers._group_actions[0].choices
+        self.assertEqual(set(one_shots), {"fetch", "session", *commands.COMMANDS})
+        shown = _commands()["exec"].format_help()
+        self.assertIn("    stepped    steps of three pressures or flows, one recording, back to rest", shown)
+        flat = " ".join(shown.split())                                          # argparse wraps the lines
+        self.assertEqual(flat.count("(needs the rig)"), 5)                      # stepped, reference, wash, setup, view
+        self.assertNotIn("(needs the rig)", flat.split(" run ", 1)[1])
+        self.assertIn("    status     the liquid used, the session, the job under way, the analysis", shown)
+        self.assertIn("    fetch      download a job's files", shown)
+        for gone in ("agent", "describe", "rig", "export", "export-run", "run-reference", "get", "stepped", "status"):
             with self.subTest(gone=gone), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
                 build_parser().parse_args([gone])
             self.assertEqual(caught.exception.code, 2)
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            build_parser().parse_args(["exec", "get", "runs/x"])
+        args = build_parser().parse_args(["exec", "stepped", "--flows", "300,40,40", "--rig", "http://rig:8765",
+                                          "--token", "t", "--name", "dose", "--out", "jobs"])
+        self.assertEqual((args.command, args.exec_command, args.flows, args.rig, args.token, args.name, str(args.out),
+                          args.simulated),
+                         ("exec", "stepped", [(300.0, 40.0, 40.0)], "http://rig:8765", "t", "dose", "jobs", False))
+        args = build_parser().parse_args(["exec", "setup", "--session", "etrack", "--budget", "5000,1000,1000"])
+        self.assertEqual((args.session, args.budget, args.rig, str(args.out)), ("etrack", (5000.0, 1000.0, 1000.0), None, "rig_jobs"))
+        args = build_parser().parse_args(["exec", "fetch", "20260612_081456_3e41d6", "--wait-analysis"])
+        self.assertEqual((args.job, args.wait_analysis, str(args.out)), ("20260612_081456_3e41d6", True, "rig_jobs"))
+        self.assertEqual(build_parser().parse_args(["exec", "continue", "abc", "31,21,36"]).text, "31,21,36")
+        self.assertEqual(build_parser().parse_args(["exec", "session", "etrack"]).name, "etrack")
 
     def test_serve_parses_its_options_and_nothing_about_a_run(self):
         args = build_parser().parse_args(["serve"])
@@ -66,7 +90,8 @@ class SurfaceTests(unittest.TestCase):
                 self.assertEqual({key: getattr(args, key) for key in expected}, expected)
 
     def test_help_starts_nothing(self):
-        for argv in (["serve", "--help"], ["control", "--help"], ["analyze", "--help"]):
+        for argv in (["serve", "--help"], ["control", "--help"], ["analyze", "--help"], ["exec", "--help"],
+                     ["exec", "wash", "--help"]):
             with self.subTest(argv=argv), patch("admet.app.run_serve", side_effect=AssertionError("served")):
                 with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as caught:
                     main(argv)
@@ -122,17 +147,24 @@ class ServeTests(unittest.TestCase):
         self.assertIn(f"  http     http://127.0.0.1:{port}\n", out)
         self.assertIn("  gui      none (--gui control or --gui analyze attaches one)", out)
         self.assertIn(f"  log      {homes[0]}/agent/agent.log", out)
-        self.assertIn("  budget   oil 4000 µL, m1 700 µL, m2 700 µL\n", out)
+        self.assertIn("  budget   oil 4000 µL, m1 700 µL, m2 700 µL (from default; setup sets it)\n", out)
         self.assertIn("deleted", out)
 
     def test_without_instruments_or_simulation_serve_is_an_analysis_service_and_says_so(self):
+        seen = []
+
+        def front(args, agent, home):
+            seen.append(agent.rig)
+            return 0
+
         with patch("admet.app.instruments", return_value=[]):
-            code, _port, out = self.serve()
+            code, _port, out = self.serve(front=front)
         self.assertEqual(code, 0)
-        self.assertIn("  serves   analysis only (no instruments): jobs that need the rig fail", out)
+        self.assertIn("  serves   analysis only (no instruments): the rig's commands are refused", out)
         with patch("admet.app.instruments", return_value=["1 Basler camera(s)", "3 Fluigent instrument(s)"]):
-            _code, _port, out = self.serve()
+            _code, _port, out = self.serve(front=front)
         self.assertIn("  serves   rig: 1 Basler camera(s), 3 Fluigent instrument(s)", out)
+        self.assertEqual(seen, [False, True])
 
     def test_a_token_is_made_and_shown_when_none_is_given(self):
         port = _free_port()

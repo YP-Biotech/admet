@@ -1,10 +1,12 @@
-"""Built-in rig commands: stepped runs that always end at rest, IPA corrections, the Mac client's one-line jobs."""
+"""Built-in rig commands: stepped runs that always end at rest, the collection vessel, IPA corrections, the
+session setup with its rest pressures and liquid budget."""
 
-import importlib.util
+import io
 import json
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,12 +26,9 @@ def quick_rest_check():
     return mock.patch.object(guards, "CHECKS", checks)
 
 
-def load_client():
-    path = Path(__file__).resolve().parent.parent / "tools" / "rig.py"
-    spec = importlib.util.spec_from_file_location("rig_client", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+def vessel_lines(text):
+    """The vessel announcements among the printed lines."""
+    return [line for line in text.splitlines() if line.startswith("#####")]
 
 
 def pressures_set(run):
@@ -106,6 +105,87 @@ class SteppedTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "three values"):
             rig_commands.stepped(Context(self.service, self.out), [(1, 2)], record=False, simulated=True)
 
+    def test_collect_says_the_vessel_at_each_phase_from_the_step_s_number_and_marks_the_steps(self):
+        steps = [(790, 410, 520), (790, 360, 470), (700, 300, 400), (600, 200, 300)]
+        with redirect_stdout(io.StringIO()) as shown:
+            result = rig_commands.stepped(Context(self.service, self.out), steps, hold_s=0.05, record=False,
+                                          guards=False, simulated=True, collect=[3, 2])
+        self.assertEqual(vessel_lines(shown.getvalue()), [
+            "##### WASTE vessel under the outlet #####",
+            "##### step 1: WASTE vessel #####",
+            "##### NOW switch to the CLEAN vessel #####",
+            "##### step 2: CLEAN vessel (collect) #####",
+            "##### step 3: CLEAN vessel (collect) #####",
+            "##### NOW switch to the WASTE vessel #####",
+            "##### step 4: WASTE vessel #####",
+            "##### done: remove the vessel #####"])
+        self.assertIn("steps 2, 3 collected into the CLEAN vessel", shown.getvalue())
+        self.assertEqual(result["collected_steps"], [2, 3])
+        self.assertAlmostEqual(result["collected_s"], 0.1, delta=0.08)
+        document = json.loads((self.out / "steps.json").read_text())
+        self.assertEqual([(s["name"], s["collected"]) for s in document["steps"]],
+                         [("step 1", False), ("step 2", True), ("step 3", True), ("step 4", False)])
+
+        (self.out / "steps.json").unlink()
+        with redirect_stdout(io.StringIO()) as shown:
+            result = rig_commands.stepped(Context(self.service, self.out), steps[:2], hold_s=0.05, record=False,
+                                          guards=False, simulated=True)
+        self.assertEqual(vessel_lines(shown.getvalue()), [])
+        self.assertNotIn("collected", shown.getvalue())
+        self.assertNotIn("collected_steps", result)
+        self.assertNotIn("collected", json.loads((self.out / "steps.json").read_text())["steps"][0])
+        with self.assertRaisesRegex(ValueError, r"collect names steps 1 to 2, not \[5\]"):
+            rig_commands.stepped(Context(self.service, self.out), steps[:2], record=False, simulated=True, collect=[5])
+
+    def test_the_vessel_lines_are_the_same_after_a_guard_pause_and_a_repeated_step(self):
+        tripped = []
+
+        class Worker:
+            """A guard worker that trips step 2 once with a pause and a repeat."""
+
+            def __init__(self, context, checks, **given):
+                self.events, self.phase = [], None
+
+            def begin(self, kind, values=None, step=None, mode=None):
+                self.phase = (kind, step)
+
+            def check(self):
+                if self.phase == ("step", 2) and not tripped:
+                    tripped.append(1)
+                    raise guards.GuardTrip({"check": "pressure", "action": ["pause_and_ask", "repeat_step"],
+                                            "why": "pressure off its set point", "step": 2})
+
+            def __getattr__(self, name):
+                return lambda *a, **k: {"settled": True, "hold": 0.0}.get(name)
+
+        steps = [(790, 410, 520), (790, 360, 470), (700, 300, 400), (600, 200, 300)]
+        asked = []
+        with mock.patch.object(rig_commands, "WARMUP_S", 0.05), mock.patch.object(rig_commands, "Guard", Worker), \
+                mock.patch.object(rig_commands, "_drift_check", lambda context, steps, *a: (steps, None)), \
+                redirect_stdout(io.StringIO()) as shown:
+            result = rig_commands.stepped(Context(self.service, self.out, wait_for_user=lambda *a, **k: asked.append(a) or True),
+                                          steps, hold_s=0.05, record=False, simulated=True, collect=[2, 3])
+        self.assertEqual(len(asked), 1)
+        self.assertEqual(vessel_lines(shown.getvalue()), [
+            "##### WASTE vessel under the outlet #####",
+            "##### step 1: WASTE vessel #####",
+            "##### NOW switch to the CLEAN vessel #####",
+            "##### step 2: CLEAN vessel (collect) #####",
+            "##### NOW switch to the WASTE vessel #####",
+            "##### warm-up: WASTE vessel #####",
+            "##### NOW switch to the CLEAN vessel #####",
+            "##### step 2: CLEAN vessel (collect) #####",
+            "##### step 3: CLEAN vessel (collect) #####",
+            "##### NOW switch to the WASTE vessel #####",
+            "##### step 4: WASTE vessel #####",
+            "##### done: remove the vessel #####"])
+        self.assertEqual([step["step"] for step in result["steps"]], [1, 2, 3, 4])
+        self.assertEqual(result["collected_steps"], [2, 3])
+        document = json.loads((self.out / "steps.json").read_text())
+        self.assertEqual([(s["name"], s["collected"]) for s in document["steps"]],
+                         [("step 1", False), ("step 2 (interrupted)", True), ("step 2", True), ("step 3", True),
+                          ("step 4", False)])
+
     def test_a_stop_at_rest_action_ends_the_run_at_rest_with_the_reason(self):
         strict = {"pressure": {"hold_s": 0.0, "settle_s": 0.0, "action": "stop_at_rest"}}     # the simulated pressures lag
         with mock.patch.object(self.service, "run", wraps=self.service.run) as run:
@@ -178,92 +258,6 @@ class PieceTests(unittest.TestCase):
     def test_the_rate_is_the_train_speed_over_its_spacing(self):
         self.assertAlmostEqual(rate_hz([10.0, 60.0, 110.0], [20.0, 70.0, 120.0], 1000.0), 200.0)
         self.assertIsNone(rate_hz([10.0], [20.0], 0.0))
-
-    def test_the_client_turns_each_command_into_a_one_line_job(self):
-        client = load_client()
-
-        def script(*argv):
-            args = client.parser().parse_args(list(argv))
-            return client.command_script(args.command, args)
-
-        self.assertEqual(script("stepped", "--pressures", "790,410,520;790,360,470"),
-                         "RESULT = rig.stepped(steps=[(790.0, 410.0, 520.0), (790.0, 360.0, 470.0)], mode='pressure', "
-                         "hold_s=10.0, qc_method='caps', label='stepped')\n")
-        self.assertEqual(script("stepped", "--flows", "300,40,40", "--hold", "30", "--method", "outline", "--no-record"),
-                         "RESULT = rig.stepped(steps=[(300.0, 40.0, 40.0)], mode='flow', hold_s=30.0, "
-                         "qc_method='outline', label='stepped', record=False)\n")
-        self.assertEqual(script("wash"), "RESULT = rig.wash(ipa_flows=(300.0, 80.0, 80.0), ipa_s=60.0, "
-                                         "dry_pressures=(2000.0, 2000.0, 2000.0), dry_s=120.0)\n")
-        self.assertEqual(script("view", "--minutes", "2"), "RESULT = rig.view(minutes=2.0, qc_method='caps')\n")
-        self.assertEqual(script("setup", "--prime", "80,40,40", "--no-camera"),
-                         "RESULT = rig.session_setup(prime_flows=(80.0, 40.0, 40.0), reference_flows=(300.0, 40.0, 40.0), "
-                         "reference_s=15.0, position_min=10.0, roi_min=10.0, prime_timeout_s=600.0, camera=False)\n")
-        self.assertTrue(script("setup", "--no-camera-check").endswith("prime_timeout_s=600.0, camera_check=False)\n"))
-        self.assertEqual(script("run-reference", "--hold", "20"),
-                         "RESULT = rig.reference(hold_s=20.0, qc_method='caps', label='reference')\n")
-        self.assertTrue(script("stepped", "--pressures", "790,410,520", "--no-guards").endswith(", guards=False)\n"))
-        self.assertEqual(script("stepped", "--pressures", "790,410,520", "--guards"),
-                         script("stepped", "--pressures", "790,410,520"))
-        self.assertEqual(script("run-reference", "--no-guards", "--no-record"),
-                         "RESULT = rig.reference(hold_s=30.0, qc_method='caps', label='reference', record=False, "
-                         "guards=False)\n")
-        with self.assertRaisesRegex(ValueError, "three values"):
-            script("stepped", "--pressures", "790,410")
-
-    def test_the_client_keeps_each_job_in_its_session_s_folder(self):
-        from datetime import datetime
-
-        client = load_client()
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        out = Path(tmp.name).resolve() / "rig_jobs"
-        first = client.current_session(out, datetime(2026, 6, 12, 8, 0, 0))           # no session yet
-        self.assertEqual(first, out / "session_20260612_080000")
-        self.assertEqual(client.job_folder(out, "20260612_080100_aaaaaa", "view"),
-                         first / "view_20260612_080100_aaaaaa")
-        session = client.new_session(out, "etrack", datetime(2026, 6, 12, 8, 13, 45))   # what setup does
-        self.assertEqual(session, out / "etrack_20260612_081345")
-        self.assertEqual(Path((out / ".current_session").read_text()), session)
-        self.assertEqual(client.job_folder(out, "20260612_081456_3e41d6", "setup"),
-                         session / "setup_20260612_081456_3e41d6")
-        self.assertEqual(client.job_folder(out, "20260612_082000_bbbbbb", "a run/1"),
-                         session / "a_run_1_20260612_082000_bbbbbb")
-        self.assertEqual(client.new_session(out, "after lunch", datetime(2026, 6, 12, 13, 0)).name,
-                         "after_lunch_20260612_130000")
-
-        (out / "20260601_100000_cccccc").mkdir()                                       # the old flat layout
-        (first / "view_20260612_080100_aaaaaa").mkdir()
-        self.assertEqual(client.find_job(out, "20260601_100000_cccccc"), out / "20260601_100000_cccccc")
-        self.assertEqual(client.job_folder(out, "20260612_080100_aaaaaa", "other"), first / "view_20260612_080100_aaaaaa")
-        self.assertIsNone(client.find_job(out, "20260612_090000_dddddd"))
-
-        def name(*argv):
-            return client.job_name(client.parser().parse_args(list(argv)))
-
-        self.assertEqual([name("wash"), name("run-reference"), name("run", "tools/newtest.py"),
-                          name("stepped", "--flows", "1,1,1", "--name", "dose")],
-                         ["wash", "reference", "newtest", "dose"])
-        self.assertEqual(client.parser().parse_args(["setup", "--session", "etrack"]).session, "etrack")
-        self.assertEqual(client.parser().parse_args(["session", "etrack"]).session_name, "etrack")
-
-    def test_the_agent_console_builds_the_same_job_as_the_client(self):
-        from admet.agent import console_parser
-
-        client, console = load_client(), console_parser()
-        for argv in (["stepped", "--pressures", "790,410,520;790,360,470", "--hold", "5", "--label", "s"],
-                     ["stepped", "--flows", "300,40,40", "--method", "outline", "--no-record"],
-                     ["wash", "--ipa", "200,60,60", "--dry-s", "90"], ["view", "--minutes", "2", "--method", "outline"],
-                     ["setup", "--prime", "80,40,40", "--no-camera-check"], ["setup", "--no-camera"],
-                     ["run-reference", "--hold", "20", "--no-record"], ["run-reference", "--no-guards"],
-                     ["stepped", "--pressures", "790,410,520", "--no-guards"],
-                     ["stepped", "--flows", "300,40,40", "--guards"]):
-            given = client.parser().parse_args(argv)
-            typed = console.parse_args(["reference" if argv[0] == "run-reference" else argv[0], *argv[1:]])
-            self.assertEqual(rig_commands.command_script(typed.command, typed),
-                             client.command_script(given.command, given), argv)
-
-
-
 
 
 def settings_sent(run):
@@ -404,14 +398,60 @@ class SessionTests(unittest.TestCase):
                              (camera["offset_x"], camera["offset_y"], 59))
         self.assertEqual((camera["offset_x"], camera["offset_y"]), (192, 128))
 
-    def test_the_rest_typed_in_the_console_or_kept_as_measured(self):
-        typed = iter(["37, 25", "31,21,36"])
-        context = Context(self.service, self.out, wait_for_user=lambda message, timeout_s=None, answer=False: next(typed))
+    def test_the_rest_and_the_liquid_typed_in_the_console_or_kept_as_measured_and_prefilled(self):
+        typed = iter(["37, 25", "31,21,36", "5000,1000", "5000,1000,1000"])
+        asked = []
+
+        def wait_for_user(message, timeout_s=None, answer=False):
+            asked.append(message)
+            return next(typed)
+
+        context = Context(self.service, self.out, wait_for_user=wait_for_user)
+        liquid = [4000.0, 700.0, 700.0]
         with mock.patch.object(rig_commands, "REST_WINDOW", "raise SystemExit('no display')"):
-            self.assertEqual(rig_commands._correct_rest(context, [1.0, 2.0, 3.0], [9.0, 9.0, 9.0], None, 5),
-                             [31.0, 21.0, 36.0])
-        self.assertEqual(rig_commands._correct_rest(context, [1.0, 2.0, 3.0], [9.0, 9.0, 9.0],
-                                                    lambda measured, reference: None, 5), [1.0, 2.0, 3.0])
+            self.assertEqual(rig_commands._correct_rest(context, [1.0, 2.0, 3.0], [9.0, 9.0, 9.0], liquid, None, 5),
+                             ([31.0, 21.0, 36.0], [5000.0, 1000.0, 1000.0]))
+        self.assertEqual([m.split(":")[0] for m in asked], ["rest pressures"] * 2 + ["liquid in the reservoirs"] * 2)
+        self.assertIn("just Enter to keep 4000.0   700.0   700.0", asked[2])
+        self.assertEqual(rig_commands._correct_rest(context, [1.0, 2.0, 3.0], [9.0, 9.0, 9.0], liquid,
+                                                    lambda measured, reference: None, 5), ([1.0, 2.0, 3.0], liquid))
+        self.assertEqual(rig_commands._correct_rest(context, [1.0, 2.0, 3.0], [9.0, 9.0, 9.0], liquid,
+                                                    lambda measured, reference: {"rest": [2.0, 2.0, 2.0], "budget": [1, 2, 3]}, 5),
+                         ([2.0, 2.0, 2.0], [1.0, 2.0, 3.0]))
+        with self.assertRaisesRegex(ValueError, "none below 0"):
+            rig_commands._correct_rest(context, [1.0, 2.0, 3.0], [9.0, 9.0, 9.0], liquid,
+                                       lambda measured, reference: {"rest": None, "budget": [-1, 2, 3]}, 5)
+
+    def test_the_liquid_in_the_reservoirs_goes_to_the_session_and_resets_the_kernel_s_budget(self):
+        budget = Budget({"oil": 4000.0, "m1": 700.0, "m2": 700.0})
+        source = object()
+        budget.update(source, {0: 0.0, 1: 0.0, 2: 0.0})
+        budget.update(source, {0: 12.0, 1: 3.0, 2: 0.0})
+        context = Context(self.service, self.out, budget=budget, wait_for_user=self.wait_for_user)
+
+        def correct(measured, reference):
+            return {"rest": [30.0, 20.0, 35.0], "budget": [5000.0, 1000.0, 900.0]}
+
+        result = rig_commands.session_setup(context, camera=False, reference_s=1.0, mean_s=0.5, settle_s=1.0,
+                                            simulated=True, correct=correct)
+        self.assertEqual(result["budget"], [5000.0, 1000.0, 900.0])
+        saved = SessionStore.of(self.service).latest()
+        self.assertEqual((saved["details"]["budget"], saved["rest_final"]), ([5000.0, 1000.0, 900.0], [30.0, 20.0, 35.0]))
+        self.assertEqual((budget.limits, budget.used, budget.source),
+                         ({"oil": 5000.0, "m1": 1000.0, "m2": 900.0}, {"oil": 0.0, "m1": 0.0, "m2": 0.0}, f"session {saved['id']}"))
+        self.assertEqual(json.loads((self.out / "setup.json").read_text())["budget"], [5000.0, 1000.0, 900.0])
+
+        window = ('import json, sys; names, measured, reference, liquid = json.loads(sys.argv[1]); '
+                  'print(json.dumps({"values": measured, "budget": [v * 2 for v in liquid]}))')
+        with mock.patch.object(rig_commands, "REST_WINDOW", window):                 # the window, prefilled with --budget
+            result = rig_commands.session_setup(context, camera=False, reference_s=1.0, mean_s=0.5, settle_s=1.0,
+                                                simulated=True, budget=(600.0, 100.0, 100.0))
+        self.assertEqual((result["budget"], budget.limits), ([1200.0, 200.0, 200.0], {"oil": 1200.0, "m1": 200.0, "m2": 200.0}))
+        self.assertEqual(budget.source, f"session {result['id']}")
+        self.assertEqual(rig_commands._prefilled_budget(context, None), [1200.0, 200.0, 200.0])   # the kernel's limits
+        self.assertEqual(rig_commands._prefilled_budget(Context(self.service, self.out), None), [4000.0, 700.0, 700.0])
+        with self.assertRaisesRegex(ValueError, "three values"):
+            rig_commands._prefilled_budget(context, (1.0, 2.0))
 
     def test_an_error_mid_setup_ends_at_zero_flow_then_rest_or_0_mbar_and_releases(self):
         def broken(measured, reference):
@@ -615,13 +655,20 @@ class RestWindowTests(unittest.TestCase):
     def window(self, script):
         return mock.patch.object(rig_commands, "REST_WINDOW", script)
 
+    LIQUID = [4000.0, 700.0, 700.0]
+
     def test_the_values_come_back_from_the_windows_own_process_and_tk_never_loads_here(self):
         import sys
 
-        with self.window('import json, sys; print(json.dumps({"values": [36.5, 21, 24]}))'):
-            values = rig_commands._rest_window([35.0, 20.0, 25.0], [550.0, 276.0, 296.0], 10, lambda: None)
-        self.assertEqual(values, [36.5, 21.0, 24.0])
+        with self.window('import json, sys; print(json.dumps({"values": [36.5, 21, 24], "budget": [5000, 1000, 1000]}))'):
+            answer = rig_commands._rest_window([35.0, 20.0, 25.0], [550.0, 276.0, 296.0], self.LIQUID, 10, lambda: None)
+        self.assertEqual(answer, {"rest": [36.5, 21.0, 24.0], "budget": [5000.0, 1000.0, 1000.0]})
         self.assertNotIn("tkinter", sys.modules)
+        echo = 'import json, sys; print(json.dumps({"values": json.loads(sys.argv[1])[3], "budget": None}))'
+        with self.window(echo):                                                       # the liquid reaches the window
+            answer = rig_commands._rest_window([35.0, 20.0, 25.0], [550.0, 276.0, 296.0], self.LIQUID, 10, lambda: None)
+        self.assertEqual(answer, {"rest": self.LIQUID, "budget": None})
+        self.assertIn("liquid in the reservoirs", rig_commands.REST_WINDOW)
 
     def test_cancel_kills_the_window_and_a_broken_window_falls_back_to_typing(self):
         from admet.agent import Cancelled
@@ -634,11 +681,12 @@ class RestWindowTests(unittest.TestCase):
                 raise Cancelled("cancelled")
 
         with self.window("import time; time.sleep(30)"), self.assertRaises(Cancelled):
-            rig_commands._rest_window([35.0, 20.0, 25.0], [550.0, 276.0, 296.0], 60, check)
+            rig_commands._rest_window([35.0, 20.0, 25.0], [550.0, 276.0, 296.0], self.LIQUID, 60, check)
         with self.window("raise SystemExit('no display')"), self.assertRaises(rig_commands._NoWindow):
-            rig_commands._rest_window([35.0, 20.0, 25.0], [550.0, 276.0, 296.0], 10, lambda: None)
-        with self.window('import json; print(json.dumps({"values": None}))'):
-            self.assertIsNone(rig_commands._rest_window([35.0, 20.0, 25.0], [550.0, 276.0, 296.0], 10, lambda: None))
+            rig_commands._rest_window([35.0, 20.0, 25.0], [550.0, 276.0, 296.0], self.LIQUID, 10, lambda: None)
+        with self.window('import json; print(json.dumps({"values": None, "budget": None}))'):
+            self.assertIsNone(rig_commands._rest_window([35.0, 20.0, 25.0], [550.0, 276.0, 296.0], self.LIQUID, 10,
+                                                        lambda: None))
 
 
 if __name__ == "__main__":
