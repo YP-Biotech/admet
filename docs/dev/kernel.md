@@ -148,18 +148,69 @@ reports what each gate excluded, by count and by volume. Defaults come from the
 scene; corrections by example refine them and can become the defaults for the
 next sample of the same setup.
 
+## Data
+
+The run folder is the record, and a run's id is a word.
+
+**Ids.** A run gets one unused word from a fixed list shipped with ADMET (the EFF
+short word list: 1296 words of 4-5 letters chosen to be typed, heard and told
+apart: `acorn`, `cider`, `otter`); a session a word from a second list, so the
+two never look alike. Ids are case-insensitive and unique in the home; once a
+list is used up a digit follows (`otter2`). The label, the time, the session,
+the job and everything descriptive live inside the record, never in the name.
+Old runs keep their long folder names as ids.
+
+**The home.** One database and the records:
+
+```
+<home>/
+  admet.db        runs index, sessions, jobs, rig settings, sources and roots
+  runs/<word>/    run.db (record + timeline), the video and its tag, steps.json,
+                  data.csv, grid and reports, analysis/<source>/ for every source
+  jobs/<id>/      optional: job.json (runs: [...]) and script.py, for agents and
+                  side clients; files are fetched from the run folders
+  logs/
+```
+
+`control/`, `data/`, `analyze/` and `agent/` are gone; `admet migrate <home>`
+converts an existing home once. Copying `runs/` carries everything; a missing
+index is rebuilt by scanning the folders.
+
+**Sources.** A source is any folder of data about a run: the rig video inside
+the run folder, or an external folder such as an EVOS export. Sources are never
+copied; the database links them. A folder whose name starts with a run id is
+assigned to that run when a root is scanned (`otter_ns.2026-12-08-18-45-33/` is
+source `ns` of run `otter`); its layout and scale come from the images' own
+metadata. A folder without a run id in its name is listed as unassigned until it
+is assigned, once, in analyze or with `admet assign <folder> <run>`. A source
+carries a free-text note and nothing else.
+
+**Results** live under the run, `runs/<word>/analysis/<source>/`: every object
+detected once, the gates, and summaries per step; on-chip and off-chip numbers
+of one run sit together because they share the key.
+
+**Sessions and runs.** A session is a row (chip, A, rest, camera scale, budget,
+time); a run carries its session's id and nothing else is stored twice. The
+analyze runs page lists runs with their session and their sources, filters by
+session, label and date, and compares runs side by side on the measured values
+(flows, phi, rate, L/w, CV), which is what makes runs of different sessions and
+chips comparable.
+
 ## Phases
 
 0. Guards as one worker with the check list; `--no-guards` kept.
 1. The command line above; the registry; `serve` with `--gui`; analysis
    commands as jobs; the one-shot client replaces tools/rig.py; jobs survive a
    restart.
-2. The analysis package: source, scene, segmenters, measure, gate, summarize,
+2. Ids and one index (words, admet.db, the flat home, `admet migrate`); then
+   sources (the registry as runs + sources + unassigned, `admet assign`,
+   `analyse <run> [--source]` as a job, the analyze runs page).
+3. The analysis package: source, scene, segmenters, measure, gate, summarize,
    store; Cellpose joins as a segmenter; the per-row settings removed; analyze
    reads objects and gates.
-3. Gating by example in analyze; excluded fractions in every report; learned
+4. Gating by example in analyze; excluded fractions in every report; learned
    defaults.
-4. The GUI as a client of the kernel; one process model.
+5. The GUI as a client of the kernel; one process model.
 
 Each phase keeps what works today working; the simulated kernel runs the rig
 side end to end in tests.
