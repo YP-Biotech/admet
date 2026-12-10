@@ -90,7 +90,7 @@ run collects is a sample, **K7Q-03-r2**. Name what you collect by it: a folder
 of microscopy images called `K7Q-03-r2` (or `k7q_03_rep2 cells`) is matched to
 that sample by `admet analyze`, see
 [Samples of an experiment](../analyze/overview#samples-of-an-experiment).
-Experiments are kept in the data folder's `control.db`, beside the runs.
+Experiments are kept in the home's `admet.db`, beside the runs.
 
 ## During a run
 
@@ -121,12 +121,13 @@ A new run starts with an empty table. To review or correct an earlier run, use
 
 ## Recording
 
-Control keeps every run in one database, the home's `data/control.db`:
+Control keeps every run in one database, the home's `admet.db`:
 
 - each run's record: the protocol and the plan as they ran, the run's name and
-  condition, the state and times, the rig mapping and corrections in force, the
-  step events, the measurements typed during the run, the videos made and the
-  results calculated from it afterwards;
+  condition, the session, camera and optics in force, the state and times, the
+  rig mapping and corrections in force, the step events, the measurements typed
+  during the run, the recordings made and the results calculated from it
+  afterwards;
 - each run's timeline, recorded while its protocol runs: pressure and flow of each
   channel ten times a second and the live QC rows once a second, on one clock.
 
@@ -134,10 +135,12 @@ Every change to a record is one transaction, and the timeline is committed once 
 second while the run records, so a crash loses at most the last second. Review and
 Calculations read the runs from it.
 
-Each run also has a folder under the home's `data/runs/`, named by date, time and
-the run's name: `20261118_183000_oil_3/`. It holds the step videos, one file per step
-marked `"record": true` (see [Video](../protocols/format#video)), named after the run
-and the step. Once the run has finished, it also holds `run.db`: the run **sealed**,
+Each run also has a folder under the home's `runs/`, named by a word of its own:
+`runs/otter/` (the name, the time and the rest are in the record; a run of 0.2 keeps
+its long folder name). It holds the step videos, one file per step marked
+`"record": true` (see [Video](../protocols/format#video)), named after the run's
+name and the step, or the recording made by hand, `otter-1.avi`. Once the run has
+finished, it also holds `run.db`: the run **sealed**,
 its record and its timeline on their own, written again whenever the record changes
 (a result calculated, an export noted). That folder is what goes to the server and
 what analyze reads: nothing in it points outside it, so a folder copied elsewhere is

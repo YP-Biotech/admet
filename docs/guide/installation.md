@@ -96,9 +96,9 @@ journalctl -u admet-analyze -f
 
 `admet control` keeps its things in the admet home, `~/.admet` unless
 `ADMET_HOME` or `--home` says otherwise; see [the home](../control/overview#the-home).
-Every run it records is a folder under the home's `data/runs/`.
+Every run it records is a folder under the home's `runs/`, named by a word.
 
-`admet analyze` watches the home's data folder from the start, so the runs are
+`admet analyze` watches the home's `runs/` folder from the start, so the runs are
 listed without a step of your own; a folder added on its Files page is watched
 beside it. Its registry and results live in the home's
 `analyze/`.
