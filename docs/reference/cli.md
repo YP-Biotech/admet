@@ -1,30 +1,33 @@
 # Command line
 
-Everything starts from one command, `admet`. It runs one program, the kernel, and
-puts a window on it when asked.
+Everything starts from one command, `admet`. It runs one program, the kernel, puts a
+window on it when asked, and sends the kernel's commands to it as one shots.
 
 ```text
 admet serve [--gui control|analyze] [--home PATH] [--host HOST] [--port 8765] [--token TOKEN]
             [--simulated] [--temp] [--analyze-port 8080]
 admet control  [--home PATH]                                  = admet serve --gui control
 admet analyze  [--host HOST] [--port 8080] [--home PATH]      = admet serve --gui analyze
+admet <command> [options] [--rig URL] [--token TOKEN]         one shot on a kernel: see below
 admet install-sdk [--version TAG] [--force]
 ```
 
 The commands of 0.2 that are gone: `agent` (it is `serve`), `describe`, `rig`,
-`export` and `export-run`.
+`export` and `export-run`; `tools/rig.py` is gone too, its commands are `admet <command>`
+(`run-reference` is `reference`).
 
 ## admet serve
 
 Runs the kernel: a console on its own terminal, HTTP for other computers on the local
 network, one queue of jobs, and the full analysis of what the jobs record while no job
 runs. With a camera or Fluigent instruments it can open, or with `--simulated`, the
-rig's commands are available; without them the jobs that need the rig fail and the
-analysis works. Nothing is probed in a way that holds a device. The start banner says
+rig's commands are available; without them the commands that need the rig are refused
+and the analysis works. Nothing is probed in a way that holds a device. The start banner says
 plainly what this kernel is, one line each: `serves` (`rig: 1 Basler camera(s), 3
 Fluigent instrument(s)`, `rig, SIMULATED`, or `analysis only (no instruments)`), `home`
 (the folder, and `temporary` with `--temp`), `http` (the address, and the token when one
-was made for this start), `gui` (the window attached, or none), `log` and `budget`.
+was made for this start), `gui` (the window attached, or none), `log` and `budget` (the
+limits and where they came from: `from session 4` or `from default`).
 
 ```bash
 uv run admet serve --token <secret>                       # every request must carry the token
@@ -51,9 +54,10 @@ the kernel. `--gui analyze` serves the analyze page on its own port beside the
 kernel's HTTP and prints both addresses; Ctrl+C stops both. Each needs its extra,
 `control` or `analyze`.
 
-Nothing about a run is a `serve` option. The liquid budget is the kernel's default
-(oil 4000, M1 700, M2 700 µL) and every video is removed after its full analysis;
-both become options of the run commands and of `setup` in a later step.
+Nothing about a run is a `serve` option. The liquid budget is set in `setup` and kept
+with the session (the kernel starts on the latest session's, else oil 4000, M1 700,
+M2 700 µL); whether a video is kept after its full analysis is `--keep-video` of the
+run commands.
 
 `--simulated` runs every job on a simulated camera and simulated Fluigent instruments, without
 touching any hardware: the built-in commands need no `simulated=True`. The camera gives Mono8 frames
@@ -67,48 +71,182 @@ possible): runs, videos, `agent.db`, the jobs and `agent.log` go with it. It doe
 and the optics of a 125 µm channel at 2.5 µm/px, so the camera steps work at once. The start
 banner says SIMULATED and names the temporary home.
 
-### Jobs
+## admet COMMAND: one shots on a kernel
 
-Each job is a Python script, run one at a time with the rig's ADMET service as `service`,
-a folder of its own as `out`, `check()` to stop when the job is cancelled, and `RESULT` for
-what it hands back; its printed lines and the warnings of its log come back with it, and the
-script is kept with the job under `agent/jobs/`. `tools/rig.py` sends one and follows it:
+Every command of the kernel is a subcommand of `admet`. With `--rig URL` (or
+`ADMET_RIG_URL` and `ADMET_RIG_TOKEN` in the environment) it goes to that kernel over
+HTTP: a job is submitted, its output streamed as it comes, and its files fetched when it
+ends; a service command prints its answer. Without `--rig`, a kernel is started in this
+process for the call, on `--home`: the service commands print the local state, the rig's
+commands need instruments or `--simulated`.
 
 ```bash
 export ADMET_RIG_URL=http://<rig ip>:8765 ADMET_RIG_TOKEN=<secret>
-uv run python tools/rig.py session etrack            # a new session folder for the jobs after it
-uv run python tools/rig.py run tools/newtest.py      # output as it comes, files into the session's folder
-uv run python tools/rig.py fetch <job> --wait-analysis   # its files once its videos are measured in full
-uv run python tools/rig.py status                    # what runs, the liquid left, the analysis queue
-uv run python tools/rig.py estop                     # zero every channel, stop the job
+uv run admet session etrack                    # a new session folder for the jobs after it
+uv run admet setup --session etrack --budget 5000,1000,1000   # the session: camera, priming, reference, rest, liquid
+uv run admet stepped --pressures "790,410,520;790,360,470" --hold 10
+uv run admet stepped --flows "300,40,40;300,60,60" --hold 30 --method outline --collect 2
+uv run admet stepped --pressures "790,410,520" --no-guards --keep-video
+uv run admet reference --hold 30               # the session's reference pressures, recorded
+uv run admet wash                              # --ipa 300,80,80 --ipa-s 60 --dry 2000,2000,2000 --dry-s 120
+uv run admet view --minutes 3 --method caps
+uv run admet run tools/newtest.py              # a script: output as it comes, files into the session's folder
+uv run admet fetch <job> --wait-analysis       # its files once its videos are measured in full
+uv run admet status                            # the liquid left, the session, what runs, the analysis queue
+uv run admet sessions --limit 5                # the session setups kept on the rig, newest first
+uv run admet continue <job>                    # the person at the rig has done what the job waits for
+uv run admet continue <job> "31,21,36"         # ... with what they would type at the rig
+uv run admet cancel <job>                      # or admet estop: every channel to zero, the job stopped
+uv run admet get runs/<run>/run.db run.db      # a file of the kernel's data folder
+uv run admet status --home ~/.admet            # no --rig: a kernel in this process, the local state
+uv run admet stepped --flows "300,40,40" --hold 5 --simulated   # a simulated kernel in this process
 ```
 
-Each job's files go to `rig_jobs/<session>_<YYYYmmdd_HHMMSS>/<name>_<job id>/` on the Mac, for
-example `rig_jobs/etrack_20260612_081345/setup_20260612_081456_3e41d6/`. Every `setup` starts a
+Every one shot takes `--rig URL` and `--token TOKEN` (defaults from the environment), and
+`--home PATH` for a kernel in this process. A job command also takes `--name NAME` (the job's
+name and its folder's; the command's, or the script's stem for `run`), `--out DIR` (the root
+of the session folders, `rig_jobs`) and `--simulated` (for a kernel in this process);
+`setup` takes `--session NAME`, the new session folder's name. `COMMAND --help` lists a
+command's options.
+
+Each job's files go to `rig_jobs/<session>_<YYYYmmdd_HHMMSS>/<name>_<job id>/` on this computer,
+for example `rig_jobs/etrack_20260612_081345/setup_20260612_081456_3e41d6/`: `job.json` (the
+job's state, output and result), `script.py` and what the job wrote. Every `setup` starts a
 new session folder, named by `--session NAME` (`session` by default), and so does
-`tools/rig.py session NAME`; `rig_jobs/.current_session` holds the path of the current one, and
-every later job (run, stepped, wash, view, run-reference, fetch) goes into it. The first job with
-no session yet starts `session_<time>`. A job's name is `--name`, else the command's (the script's
-name for `run`). `fetch` writes into the job's folder wherever it already is under `rig_jobs`
-(older jobs in `rig_jobs/<id>/` too), else into the current session's. `--out` sets another root
-than `rig_jobs`; folders already there are never moved.
+`admet session NAME`; `rig_jobs/.current_session` holds the path of the current one, and
+every later job (`run`, `stepped`, `wash`, `view`, `reference`, `fetch`) goes into it. The first
+job with no session yet starts `session_<time>`. `fetch` writes into the job's folder wherever
+it already is under `rig_jobs` (older jobs in `rig_jobs/<id>/` too), else into the current
+session's. `--out` sets another root than `rig_jobs`; folders already there are never moved.
 
-The rig's usual jobs are built in: a job script sees them as `rig`, so a job is one line
-(`RESULT = rig.stepped(steps=[(790, 410, 520), (790, 360, 470)], hold_s=10)`), and `tools/rig.py`
-has a command for each:
+### The commands
 
-```bash
-uv run python tools/rig.py stepped --pressures "790,410,520;790,360,470" --hold 10
-uv run python tools/rig.py stepped --flows "300,40,40;300,60,60" --hold 30 --method outline
-uv run python tools/rig.py stepped --pressures "790,410,520" --no-guards   # no run guards
-uv run python tools/rig.py wash                      # --ipa 300,80,80 --ipa-s 60 --dry 2000,2000,2000 --dry-s 120
-uv run python tools/rig.py setup --session etrack    # the session: camera, priming, reference, rest
-uv run python tools/rig.py run-reference --hold 30   # the session's reference pressures, recorded
-uv run python tools/rig.py view --minutes 3 --method caps
-uv run python tools/rig.py sessions --limit 5        # the session setups kept on the rig, newest first
-uv run python tools/rig.py continue <job>            # the person at the rig has done what the job waits for
-uv run python tools/rig.py continue <job> "31,21,36" # ... with what they would type at the rig
+The commands are one registry (`admet.kernel.commands`): one typed function each, and from
+its signature the console's and the command line's parsers, `GET /commands` and the job come.
+A command that needs the rig is refused on an analysis-only kernel, with the reason. Three
+values are written `oil,m1,m2` (`300,80,80`), steps `"o,m1,m2;o,m1,m2"`, a list of steps
+`2,3` or `2-3`; a `--flag` with a `--no-flag` is on or off.
+
+#### stepped
+
+Steps of three pressures or flows, one recording, back to rest. Needs the rig. One of
+`--pressures`, `--flows` is required.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--pressures` | none | mbar per step, oil,m1,m2: `"790,410,520;790,360,470"` |
+| `--flows` | none | µL/min per step, oil,m1,m2: `"300,40,40;300,60,60"` |
+| `--hold` | `10` | s each step is held |
+| `--method` | `caps` | live QC method: `caps` or `outline` |
+| `--label` | `stepped` | the recording's label |
+| `--record` / `--no-record` | on | the camera and a recording |
+| `--guards` / `--no-guards` | on | the run guards: the drift check (by pressure), the camera, frame rate, QC and fluidics checks |
+| `--collect` | none | the steps whose droplets go to the CLEAN vessel, 1-based (`2,3` or `2-3`); the rest is WASTE |
+| `--keep-video` / `--no-keep-video` | off | keep the video after its full analysis |
+
+#### reference
+
+The session's reference pressures held and recorded, back to rest (a stepped run of one
+step, `"A"`). Needs the rig.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--hold` | `30` | s the reference is held |
+| `--method` | `caps` | live QC method: `caps` or `outline` |
+| `--label` | `reference` | the recording's label |
+| `--record` / `--no-record` | on | the camera and a recording |
+| `--guards` / `--no-guards` | on | the run guards |
+| `--keep-video` / `--no-keep-video` | off | keep the video after its full analysis |
+
+#### wash
+
+IPA, wait for empty tubes, air to dry, then every channel at 0. Needs the rig.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--ipa` | `300,80,80` | IPA flows, µL/min, oil,m1,m2 |
+| `--ipa-s` | `60` | s of IPA |
+| `--dry` | `2000,2000,2000` | drying pressures, mbar |
+| `--dry-s` | `120` | s of drying |
+
+#### setup
+
+The session: camera, priming, reference and rest pressures, the liquid budget. Needs the rig.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--prime` | `100,50,50` | priming flows, µL/min, oil,m1,m2 |
+| `--reference` | `300,40,40` | reference flows, µL/min |
+| `--reference-s` | `15` | s the reference flows are held |
+| `--position-min` | `10` | min the full-sensor window stays |
+| `--roi-min` | `10` | min the region window stays |
+| `--prime-timeout-min` | `10` | min each priming wait lasts |
+| `--camera` / `--no-camera` | on | the camera position and its check |
+| `--camera-check` / `--no-camera-check` | on | the camera check after the reference |
+| `--budget` | the kernel's limits | the liquid in the reservoirs, µL, oil,m1,m2; prefilled in the setup's window, edited there |
+
+#### view
+
+The chip at rest and a live window on the rig's screen. Needs the rig.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--minutes` | `3` | min the window stays |
+| `--method` | `caps` | live QC method: `caps` or `outline` |
+
+#### run SCRIPT
+
+A Python script run as a job, with `service`, `out`, `check`, `wait_for_user`, `rig` and
+`command` in hand (see [Jobs](#jobs)). `SCRIPT` is the file's path; its text is the job.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--keep-video` / `--no-keep-video` | off | keep the videos it records after their full analysis |
+
+#### status, jobs, sessions, cancel, estop, continue
+
+The service commands run at once on the kernel, not as jobs, and print their lines:
+
+| Command | Meaning |
+|---|---|
+| `status` | the liquid used and where the budget came from, the session, the job under way, the analysis queue |
+| `jobs [--limit 10]` | the last jobs and their state |
+| `sessions [--limit 10]` | the session setups kept, newest first, each with its budget |
+| `cancel [JOB]` | cancel a job: the one given, else the one under way |
+| `estop` | every channel to zero, the job stopped |
+| `continue JOB [TEXT]` | the person at the rig has done what the job waits for, with what they would type |
+
+#### fetch, session, get
+
+Three one shots of the client alone: `fetch JOB [--wait-analysis]` downloads a job's files
+into its folder (with `--wait-analysis` once the full analysis of its videos is over),
+`session NAME` starts a new session folder, `get PATH [OUT]` prints or saves a file of the
+kernel's data folder (`runs/<run>/run.db`).
+
+### Jobs
+
+Each job is a Python script, run one at a time with the rig's ADMET service as `service`,
+a folder of its own as `out`, `check()` to stop when the job is cancelled, `budget`,
+`wait_for_user(message)`, the built-in rig commands as `rig` and the registry as
+`command(name, **args)`; `RESULT` is what it hands back. Its printed lines and the warnings of
+its log come back with it, and the script is kept with the job under `agent/jobs/`. A command
+sent by name is the one-line script `RESULT = command("stepped", pressures=[(790.0, 410.0,
+520.0)], hold=10.0)`; a script of your own, sent with `run`, may call the same
+(`command("wash")`) or the rig commands directly:
+
+```python
+RESULT = rig.stepped(steps=[(790, 410, 520), (790, 360, 470)], hold_s=10)
 ```
+
+Over HTTP (every request with `Authorization: Bearer <token>`): `GET /commands` lists the
+commands with their parameters, help, `needs` and whether this kernel can run them;
+`POST /jobs` with `{"command": "stepped", "args": {"pressures": [[790, 410, 520]], "hold": 10},
+"name": "dose"}` submits a command as a job (its arguments validated, `400` says what is wrong)
+and with `{"script": "...", "name": "...", "keep_video": false}` a script; `GET /jobs/<id>`
+(`?since=N` for the output after line N), `GET /jobs/<id>/files/<name>`, `POST /jobs/<id>/cancel`,
+`POST /jobs/<id>/continue` (`{"text": "..."}`), `POST /commands/<name>` (`{"args": {...}}`) runs
+a service command at once, `GET /status`, `GET /sessions?limit=N`, `POST /estop`,
+`GET /data/<path>`.
 
 - **stepped** connects the camera (the rig's saved settings and offsets at 320×80, live QC by
   `caps` or `outline`) and the fluidics on the rig's calibration, records one video from a second
@@ -120,6 +258,16 @@ uv run python tools/rig.py continue <job> "31,21,36" # ... with what they would 
   values, start and end go to the job's `steps.json`: `started_at`/`ended_at` on the rig
   computer's wall clock, the clock the run's timeline and the video's first frame are stamped on,
   and `start_s`/`end_s` in seconds from the recording's start.
+- **collecting** (`--collect 2,3`, `collect=[2, 3]` in a job): the droplets of the steps named
+  go to the CLEAN vessel, everything else (the lead-in, the drift check, warm-ups, the other
+  steps, the rest) to WASTE. The console says the vessel at every phase change, from the step's
+  number alone, so a pause or a repeated step never shifts it: `##### WASTE vessel under the
+  outlet #####` first, then `##### step 2: CLEAN vessel (collect) #####` or `##### step 4: WASTE
+  vessel #####` at each step, a loud `##### NOW switch to the CLEAN vessel #####` only when the
+  vessel changes, `##### warm-up: WASTE vessel #####` after a guard pause (the repeated step says
+  its vessel again), and `##### done: remove the vessel #####` at rest. Each step in
+  `steps.json` gets `collected`, and the result `collected_steps` and `collected_s`, the time
+  collected. Without `--collect` nothing is said.
 - **wash** pauses the liquid budget, runs IPA (every channel on the IPA table) at 300/80/80 µL/min
   for 60 s, zeroes the flows and waits for the person at the rig to put each channel on an empty
   tube, dries at 2000 mbar for 120 s, then sets every channel to 0 and releases the fluidics.
@@ -127,12 +275,14 @@ uv run python tools/rig.py continue <job> "31,21,36" # ... with what they would 
   on the rig's screen for `--minutes`: the frame, the walls, what the QC method finds, droplets per
   frame and a rough rate. Esc or closing the window ends it; the last frame and 64 consecutive
   frames (`view_burst.npy`) come back with the job.
-- **run-reference** (`rig.reference(hold_s=30)` in a job) is a stepped run of one step, the
+- **reference** (`rig.reference(hold_s=30)` in a job) is a stepped run of one step, the
   latest session's reference pressures, held for `--hold` s and recorded, then back to its rest.
+- **keep-video** (`--keep-video` of `stepped`, `reference` and `run`): the job's recordings keep
+  their video after the full analysis, where it is otherwise removed.
 
 ### Run guards
 
-`stepped` and `run-reference` run the guards by default; `--no-guards`
+`stepped` and `reference` run the guards by default; `--no-guards`
 (`guards=False` in a job, the same in the kernel's console) turns them off. One worker watches the
 streams a run produces (the live frames, the camera's frame count, the live QC, the fluidics'
 readings, the liquid budget) and evaluates a list of checks five times a second. A check is off
@@ -200,7 +350,7 @@ the reason (`cancelled`).
 
 **setup** (`rig.session_setup(...)`) is the session setup, done with the person at the rig. Each
 phase is announced on the kernel's console; each wait is Enter there (or
-`tools/rig.py continue <job>`), and each window ends with Esc or by closing it:
+`admet continue <job>`), and each window ends with Esc or by closing it:
 
 1. The fluidics connect on the rig's calibration.
 2. Camera position. A live window of the full sensor (640×480) shows the 320×80 region runs
@@ -225,50 +375,57 @@ phase is announced on the kernel's console; each wait is Enter there (or
    offsets saved in phase 2, with its walls, µm/px and arrows as before; Enter or Esc accepts and
    the offsets and optics are saved again. When the region shows no walls the full-sensor window
    comes first. `--no-camera-check` skips only this check.
-8. A small window on the rig shows the measured rest pressures to edit (oil, M1, M2, mbar) and
-   the reference pressures; OK keeps the edited ones, Cancel the measured ones. Without a window
-   they are typed in the kernel's console as `oil,M1,M2` (or sent with
-   `tools/rig.py continue <job> "31,21,36"`); a bare Enter keeps the measured ones. The chip goes to those rest pressures and
-   they are checked.
+8. A small window on the rig shows the measured rest pressures to edit (oil, M1, M2, mbar), the
+   reference pressures, and three fields "liquid in the reservoirs, µL" prefilled with `--budget`
+   when given, else the kernel's current limits; OK keeps the edited ones, Cancel the measured
+   rest and the liquid as shown. Without a window they are typed in the kernel's console, the rest
+   as `oil,M1,M2` in mbar, then the liquid in µL (or sent with `admet continue <job> "31,21,36"`);
+   a bare Enter keeps the measured ones, or the prefilled liquid. The chip goes to those rest
+   pressures and they are checked.
 9. The session is kept as a row of `agent.db` in the home's control folder (its own database,
    next to `control.db`): start and end, job, state, reference flows and pressures, rest pressures
    measured and final, both primes, the camera's region and the optics after the check (those of
-   phase 2 are kept in its details as `camera_first` and `optics_first`). It is also the job's
-   `setup.json` and result. `tools/rig.py sessions` lists them and `status` shows the latest.
+   phase 2 are kept in its details as `camera_first` and `optics_first`), and the liquid as
+   `budget` in its details. It is also the job's `setup.json` and result. The kernel's liquid
+   budget is then reset to the liquid, its counters started over. `admet sessions` lists the
+   sessions and `status` shows the latest.
 
 On any error or cancel the chip ends at zero flow and then at the rest pressures when they are
 known, else at 0 mbar; the camera and fluidics are released, and the session is still kept, as
 `failed` or `cancelled`. Only a `done` session is used by later runs: by pressure, at its
-reference (`"A"`, `run-reference`) and back to its rest pressures; the flows are only read.
+reference (`"A"`, `reference`) and back to its rest pressures; the flows are only read.
 
 A job waits for the person at the rig with `wait_for_user(message)`: the message shows on the
 kernel's console and as `waiting` in `status`, and the job goes on when Enter is pressed in the
-console or `tools/rig.py continue <job>` is sent; cancelling the job ends the wait. With
+console or `admet continue <job>` is sent; cancelling the job ends the wait. With
 `answer=True` it returns the line typed before Enter (or the text sent with `continue`).
 
 ### The console
 
 The kernel's own console takes **commands** too, so the person at the rig can work without the
 Mac or the network: a line typed while no job waits is a command, run with Enter (`help` lists
-them; `COMMAND --help` gives a command's options, the same as `tools/rig.py`'s). The commands that
-run liquid or hardware are sent as ordinary jobs, named `console-<command>`: the same queue,
-liquid budget and files as a job sent from the Mac, built into the same one-line script.
+them from the registry, with the ones this kernel cannot run marked; `COMMAND --help` gives a
+command's options, the same as `admet COMMAND --help`). The commands that run liquid or hardware
+are sent as ordinary jobs, named `console-<command>`: the same queue, liquid budget and files as
+a job sent from another computer, the same one-line script. The service commands run at once.
 
 ```text
 status                     the liquid used, the session, the job under way, the analysis queue
-jobs                       the last jobs and their state
+jobs [--limit N]           the last jobs and their state
 sessions [--limit N]       the session setups kept, newest first
-setup [...]                as tools/rig.py setup
-reference [--hold S ...]   as tools/rig.py run-reference (--no-guards too)
-stepped --pressures "o,m1,m2;..." | --flows "o,m1,m2;..." [--hold S --method caps|outline --label L --no-guards]
-wash [...]                 as tools/rig.py wash
+setup [...]                as admet setup
+reference [--hold S ...]   as admet reference (--no-guards, --keep-video too)
+stepped --pressures "o,m1,m2;..." | --flows "o,m1,m2;..." [--hold S --method caps|outline --label L --collect 2,3 --no-guards]
+wash [...]                 as admet wash
 view [--minutes N --method caps|outline]
-cancel                     cancel the job under way
+run SCRIPT                 a script on the rig computer, as a job
+cancel [JOB]               cancel the job under way, or JOB
 estop                      every channel to zero, the job stopped
+continue JOB [TEXT]        answer a waiting job
 ```
 
 While a job waits for the person at the rig, Enter (or the typed answer) answers it; only `help`,
-`status`, `cancel` and `estop` run then, any other command is refused with a note. A line the
+`status`, `cancel`, `estop` and `continue` run then, any other command is refused with a note. A line the
 console cannot run says why in one line. The commands are there only when the kernel runs in a
 terminal (its standard input a console); with `--gui control` they are typed in that terminal
 while the window is open.
@@ -282,8 +439,11 @@ console, and only they reach a job's output, beside what its script prints.
 
 The **liquid budget** is the kernel's own: it counts what each flow sensor delivers and, once a
 channel has given its share, zeroes every channel, stops the job and refuses any job after it
-until the kernel is restarted (the budget is oil 4000, M1 700, M2 700 µL). After each job every
-video the job recorded
+until `setup` sets the new liquid (or the kernel is restarted). The limits are set in `setup`:
+the liquid in the reservoirs goes to the session (`details.budget`) and the kernel's counters
+start over from it; a kernel starts on the latest finished session's budget, else on the default
+(oil 4000, M1 700, M2 700 µL), and `status` and the start banner say which (`budget from
+session 4`, `from default`). After each job every video the job recorded
 becomes a grid of 128 of its frames (`<video>.grid.png`, 16 × 8), spaced more densely towards the
 video's start and end (cosine spacing), each labelled with its frame and second and tinted green
 where the live QC row nearest it (within 1 s) measured droplets (a rate above 0 from at least 30
@@ -310,8 +470,8 @@ when the job left a `steps.json`, `steps.csv`: each step from 3 s after its star
 L/w, CV of L, rate, phi, pressures, flows and sensor volume, the drift of its per-second L/w (%
 per 10 s) and `steady` when that drift is under 1 % and the CV of L under 5 %; report2.png then
 marks the steps and adds their table. These go to the run's folder and the job's, and the video
-is then removed (a video whose analysis fails stays). `status` shows the
-queue; `tools/rig.py fetch <job> --wait-analysis` downloads the job's files once it is done. A
+is then removed unless the job asked to keep it (a video whose analysis fails stays). `status`
+shows the queue; `admet fetch <job> --wait-analysis` downloads the job's files once it is done. A
 video left unmeasured when the kernel stopped is measured after it starts again. The run's record,
 timeline and the rest stay. A script runs as Python on the rig's computer: keep the token private
 and stop the kernel when it is not in use.
@@ -361,4 +521,6 @@ uv run admet install-sdk --force            # replace an SDK already there
 |---|---|
 | `ADMET_HOME` | The admet home, instead of `~/.admet` |
 | `ADMET_AGENT_TOKEN` | The token `admet serve` asks of every HTTP request, when `--token` is not given |
+| `ADMET_RIG_URL` | The kernel a one shot (`admet <command>`) goes to, when `--rig` is not given |
+| `ADMET_RIG_TOKEN` | Its token, when `--token` is not given |
 | `ADMET_FLUIGENT_SDK_PATH` | The Python folder of a Fluigent SDK to use (the one containing `Fluigent/SDK`); it takes precedence over the vendored copy |
