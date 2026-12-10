@@ -13,8 +13,6 @@ ANALYZE_PORT = 8080
 GUI_EXTRAS = {"control": ("PySide6", "control"), "analyze": ("nicegui", "analyze")}   # --gui: its module, its extra
 HOME_HELP = "the folder the kernel works in: data/runs, control/agent.db, agent/jobs (default: ADMET_HOME or ~/.admet)"
 HOST_HELP = "the network interface HTTP listens on: 127.0.0.1 for this machine only, 0.0.0.0 for the network (default)"
-DATA_HELP = "another folder of runs the analyze page watches beside the home's data folder, for example the export " \
-            "folder on the server"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -25,11 +23,10 @@ def build_parser() -> argparse.ArgumentParser:
         "serve", help="run the kernel: its console, HTTP for other computers, the jobs and the analysis",
         description="Runs the kernel. With a camera and fluidics, or --simulated, the rig's commands are available; "
                     "without, it is an analysis service. A job sent over HTTP is a Python script run with the rig's "
-                    "ADMET service; every request needs the token. Nothing about a run is an option here: the liquid "
-                    "budget and whether videos are kept are set on the running kernel (its console's set command). "
-                    "--gui opens the control window or the analyze page beside it, in this process.")
+                    "ADMET service; every request needs the token. Nothing about a run is an option here. --gui opens the "
+                    "control window or the analyze page beside it, in this process.")
     serve.add_argument("--gui", choices=("control", "analyze"),
-                       help="a window on the kernel: the control window (Qt), or the analyze page on --gui-port")
+                       help="a window on the kernel: the control window (Qt), or the analyze page on --analyze-port")
     serve.add_argument("--home", help=HOME_HELP)
     serve.add_argument("--host", default="0.0.0.0", help=HOST_HELP)
     serve.add_argument("--port", type=int, default=SERVE_PORT, help="the kernel's HTTP port (default: 8765)")
@@ -39,9 +36,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help="a simulated camera and simulated Fluigent instruments: no hardware is touched")
     serve.add_argument("--temp", action="store_true",
                        help="a fresh temporary home, deleted when the kernel stops: nothing is kept (not with --home)")
-    serve.add_argument("--gui-port", type=int, default=ANALYZE_PORT,
+    serve.add_argument("--analyze-port", type=int, default=ANALYZE_PORT,
                        help="the analyze page's port with --gui analyze (default: 8080)")
-    serve.add_argument("--data", help=DATA_HELP)
 
     control = sub.add_parser("control", help="admet serve --gui control: the control window, which drives the rig")
     control.add_argument("--home", help=HOME_HELP)
@@ -51,7 +47,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     analyze.add_argument("--host", default="0.0.0.0", help=HOST_HELP)
     analyze.add_argument("--port", type=int, default=ANALYZE_PORT, help="the page's port (default: 8080)")
-    analyze.add_argument("--data", help=DATA_HELP)
     analyze.add_argument("--home", help=HOME_HELP)
 
     sdk = sub.add_parser(
@@ -71,8 +66,8 @@ def main(argv: list[str] | None = None) -> int:
         return main(["serve", "--gui", "control", *_given("--home", args.home)])
 
     if args.command == "analyze":
-        return main(["serve", "--gui", "analyze", "--host", args.host, "--gui-port", str(args.port),
-                     *_given("--data", args.data), *_given("--home", args.home)])
+        return main(["serve", "--gui", "analyze", "--host", args.host, "--analyze-port", str(args.port),
+                     *_given("--home", args.home)])
 
     if args.command == "install-sdk":
         from admet.engines.acquisition.fluidics.sdk import FLUIGENT_SDK_VERSION, install_sdk
@@ -170,7 +165,7 @@ def _banner(args: argparse.Namespace, agent: Any, home: Any, log_file: Any, made
     else:
         serves = "analysis only (no instruments): jobs that need the rig fail, recorded videos are analysed"
     gui = {"control": "control window, on this kernel's service; closing it stops the kernel",
-           "analyze": f"analyze page on http://{args.host}:{args.gui_port}",
+           "analyze": f"analyze page on http://{args.host}:{args.analyze_port}",
            None: "none (--gui control or --gui analyze attaches one)"}[args.gui]
     limits = ", ".join(f"{name} {value:g} µL" for name, value in agent.budget.limits.items())
     print("admet serve")
@@ -180,7 +175,7 @@ def _banner(args: argparse.Namespace, agent: Any, home: Any, log_file: Any, made
           + (f" (token made for this start: {made_token}; --token or $ADMET_AGENT_TOKEN chooses it)" if made_token else ""))
     print(f"  gui      {gui}")
     print(f"  log      {log_file}")
-    print(f"  budget   {limits} (set budget in the console changes it)")
+    print(f"  budget   {limits}")
     print("Ctrl+C stops it")
 
 
@@ -204,7 +199,7 @@ def _front(args: argparse.Namespace, agent: Any, home: Any) -> int:
 
         return run_desktop(agent.service, simulated=args.simulated)
     if args.gui == "analyze":
-        return run_analyze_server(args.host, args.gui_port, data=args.data, home=str(home.root))
+        return run_analyze_server(args.host, args.analyze_port, home=str(home.root))
     import time
 
     while True:
@@ -227,8 +222,8 @@ def analyze_registry(home: str | None = None, data: str | None = None):
     return store
 
 
-def run_analyze_server(host: str, port: int, *, data: str | None = None, home: str | None = None) -> int:
-    """One server for every browser that connects; each visit gets its own view of one registry."""
+def run_analyze_server(host: str, port: int, *, home: str | None = None) -> int:
+    """One server for every browser that connects; each visit gets its own view of the home's registry."""
     from nicegui import ui
 
     from admet.engines import create_engine_registry
@@ -237,7 +232,7 @@ def run_analyze_server(host: str, port: int, *, data: str | None = None, home: s
     from admet.workflows import create_analyze_workflow
 
     quiet_aborted_requests()
-    store = analyze_registry(home, data)
+    store = analyze_registry(home)
     registry = create_engine_registry("analyze")
 
     def root() -> None:

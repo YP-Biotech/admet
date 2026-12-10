@@ -48,10 +48,9 @@ clean:
 	rm -rf .pytest_cache .ruff_cache build dist *.egg-info docs/.vitepress/dist docs/.vitepress/cache
 
 # admet analyze as a system-wide systemd service on a Linux server, running as the user who runs this:
-# `make systemd`, or with other values, `make systemd ADMET_DATA=/srv/nas/ADMET/data ANALYZE_PORT=9000`.
+# `make systemd`, or with other values, `make systemd ADMET_HOME=/srv/nas/ADMET ANALYZE_PORT=9000`.
 # The install steps use sudo.
 ADMET_HOME ?= $(HOME)/admet
-ADMET_DATA ?=
 ANALYZE_HOST ?= 0.0.0.0
 ANALYZE_PORT ?= 8080
 SERVICE_USER ?= $(shell id -un)
@@ -64,7 +63,6 @@ systemd:
 	mkdir -p "$(ADMET_HOME)"
 	sed -e 's|@USER@|$(SERVICE_USER)|g' -e 's|@GROUP@|$(SERVICE_GROUP)|g' -e 's|@ADMET_HOME@|$(ADMET_HOME)|g' \
 	    -e 's|@CHECKOUT@|$(CURDIR)|g' -e 's|@HOST@|$(ANALYZE_HOST)|g' -e 's|@PORT@|$(ANALYZE_PORT)|g' \
-	    -e 's|@DATA_ARG@|$(if $(ADMET_DATA), --data $(ADMET_DATA),)|g' \
 	    deploy/systemd/admet-analyze.service | sudo tee "$(UNIT)" >/dev/null
 	sudo systemctl daemon-reload
 	sudo systemctl enable admet-analyze

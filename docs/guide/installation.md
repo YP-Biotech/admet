@@ -75,7 +75,7 @@ boot, does not depend on anyone being logged in, and is restarted if it stops:
 
 ```bash
 make systemd                                          # home ~/admet, port 8080
-make systemd ADMET_DATA=/srv/nas/ADMET/data ANALYZE_PORT=9000
+make systemd ADMET_HOME=/srv/nas/ADMET ANALYZE_PORT=9000
 ```
 
 It installs the analyze extra, writes `/etc/systemd/system/admet-analyze.service`
@@ -83,8 +83,8 @@ from `deploy/systemd/admet-analyze.service` with this checkout and the values
 given, then enables and (re)starts it; the install steps ask for `sudo`. The
 service runs as the user who ran `make systemd` (`SERVICE_USER` and
 `SERVICE_GROUP` change it), so the checkout, the home and the data must be
-readable by that user and the home writable. `ADMET_DATA` adds another folder of
-runs beside the home's data folder, for example a NAS share. After a `git pull`,
+readable by that user and the home writable; a NAS share can be the home itself. After
+a `git pull`,
 run `make systemd` again to sync and restart; to watch it:
 
 ```bash
@@ -99,6 +99,6 @@ journalctl -u admet-analyze -f
 Every run it records is a folder under the home's `data/runs/`.
 
 `admet analyze` watches the home's data folder from the start, so the runs are
-listed without a step of your own; a folder added on its Files page, or given
-with `--data`, is watched beside it. Its registry and results live in the home's
+listed without a step of your own; a folder added on its Files page is watched
+beside it. Its registry and results live in the home's
 `analyze/`.

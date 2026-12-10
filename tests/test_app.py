@@ -37,16 +37,16 @@ class SurfaceTests(unittest.TestCase):
 
     def test_serve_parses_its_options_and_nothing_about_a_run(self):
         args = build_parser().parse_args(["serve"])
-        self.assertEqual((args.gui, args.home, args.host, args.port, args.token, args.gui_port, args.data),
-                         (None, None, "0.0.0.0", 8765, None, 8080, None))
+        self.assertEqual((args.gui, args.home, args.host, args.port, args.token, args.analyze_port),
+                         (None, None, "0.0.0.0", 8765, None, 8080))
         self.assertEqual((args.simulated, args.temp), (False, False))
         args = build_parser().parse_args(["serve", "--gui", "analyze", "--home", "/h", "--host", "127.0.0.1",
                                           "--port", "8000", "--token", TOKEN, "--simulated", "--temp",
-                                          "--gui-port", "9000", "--data", "/srv/runs"])
-        self.assertEqual((args.gui, args.home, args.host, args.port, args.token, args.gui_port, args.data),
-                         ("analyze", "/h", "127.0.0.1", 8000, TOKEN, 9000, "/srv/runs"))
+                                          "--analyze-port", "9000"])
+        self.assertEqual((args.gui, args.home, args.host, args.port, args.token, args.analyze_port),
+                         ("analyze", "/h", "127.0.0.1", 8000, TOKEN, 9000))
         self.assertEqual((args.simulated, args.temp), (True, True))
-        for refused in (["--gui", "web"], ["--budget", "oil=1"], ["--keep-videos"]):
+        for refused in (["--gui", "web"], ["--budget", "oil=1"], ["--keep-videos"], ["--data", "/srv/runs"]):
             with self.subTest(refused=refused), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
                 build_parser().parse_args(["serve", *refused])
             self.assertEqual(caught.exception.code, 2)
@@ -55,11 +55,9 @@ class SurfaceTests(unittest.TestCase):
         for argv, expected in (
             (["control"], {"gui": "control", "home": None, "port": 8765}),
             (["control", "--home", "D:/admet"], {"gui": "control", "home": "D:/admet"}),
-            (["analyze"], {"gui": "analyze", "host": "0.0.0.0", "gui_port": 8080, "data": None, "home": None,
-                           "port": 8765}),
-            (["analyze", "--host", "127.0.0.1", "--port", "9000", "--data", "/srv/runs", "--home", "/h"],
-             {"gui": "analyze", "host": "127.0.0.1", "gui_port": 9000, "data": "/srv/runs", "home": "/h",
-              "port": 8765}),
+            (["analyze"], {"gui": "analyze", "host": "0.0.0.0", "analyze_port": 8080, "home": None, "port": 8765}),
+            (["analyze", "--host", "127.0.0.1", "--port", "9000", "--home", "/h"],
+             {"gui": "analyze", "host": "127.0.0.1", "analyze_port": 9000, "home": "/h", "port": 8765}),
         ):
             with self.subTest(argv=argv), patch("admet.app.run_serve", return_value=0) as served:
                 self.assertEqual(main(argv), 0)
@@ -124,7 +122,7 @@ class ServeTests(unittest.TestCase):
         self.assertIn(f"  http     http://127.0.0.1:{port}\n", out)
         self.assertIn("  gui      none (--gui control or --gui analyze attaches one)", out)
         self.assertIn(f"  log      {homes[0]}/agent/agent.log", out)
-        self.assertIn("  budget   oil 4000 µL, m1 700 µL, m2 700 µL (set budget in the console changes it)", out)
+        self.assertIn("  budget   oil 4000 µL, m1 700 µL, m2 700 µL\n", out)
         self.assertIn("deleted", out)
 
     def test_without_instruments_or_simulation_serve_is_an_analysis_service_and_says_so(self):
@@ -185,11 +183,11 @@ class GuiTests(unittest.TestCase):
     @unittest.skipUnless(find_spec("nicegui"), "needs the analyze extra")
     def test_gui_analyze_serves_the_analyze_page_on_its_own_port_and_prints_both(self):
         with patch("admet.app.run_analyze_server", return_value=0) as page:
-            code, port, out = self.serve("--gui", "analyze", "--gui-port", "18080", "--data", "/srv/runs")
+            code, port, out = self.serve("--gui", "analyze", "--analyze-port", "18080")
 
         self.assertEqual(code, 0)
-        host, gui_port = page.call_args.args
-        self.assertEqual((host, gui_port, page.call_args.kwargs["data"]), ("127.0.0.1", 18080, "/srv/runs"))
+        self.assertEqual(page.call_args.args, ("127.0.0.1", 18080))
+        self.assertEqual(list(page.call_args.kwargs), ["home"])
         self.assertTrue(page.call_args.kwargs["home"].split("/")[-1].startswith("admet-temp-"))
         self.assertIn(f"  http     http://127.0.0.1:{port}\n", out)
         self.assertIn("  gui      analyze page on http://127.0.0.1:18080", out)

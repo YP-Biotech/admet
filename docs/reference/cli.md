@@ -5,9 +5,9 @@ puts a window on it when asked.
 
 ```text
 admet serve [--gui control|analyze] [--home PATH] [--host HOST] [--port 8765] [--token TOKEN]
-            [--simulated] [--temp] [--gui-port 8080] [--data DIR]
+            [--simulated] [--temp] [--analyze-port 8080]
 admet control  [--home PATH]                                  = admet serve --gui control
-admet analyze  [--host HOST] [--port 8080] [--data DIR] [--home PATH] = admet serve --gui analyze
+admet analyze  [--host HOST] [--port 8080] [--home PATH]      = admet serve --gui analyze
 admet install-sdk [--version TAG] [--force]
 ```
 
@@ -42,8 +42,7 @@ uv run --extra analyze admet serve --gui analyze          # the analyze page bes
 | `--token` | `$ADMET_AGENT_TOKEN` | The token every HTTP request must carry; when neither is given one is made for this start and printed |
 | `--simulated` | off | A simulated camera and simulated Fluigent instruments; no hardware is touched |
 | `--temp` | off | A fresh temporary home, deleted when the kernel stops (not with `--home`) |
-| `--gui-port` | `8080` | The analyze page's port, with `--gui analyze` |
-| `--data` | none | Another folder the analyze page watches beside the home's data folder: runs, archives of runs (`.tar`), folders of images named with a sample's id |
+| `--analyze-port` | `8080` | The analyze page's port, with `--gui analyze` |
 
 `--gui control` opens the control window in the same process, on the kernel's own
 service, so the window and the jobs share one camera and one Fluigent; the console
@@ -52,10 +51,9 @@ the kernel. `--gui analyze` serves the analyze page on its own port beside the
 kernel's HTTP and prints both addresses; Ctrl+C stops both. Each needs its extra,
 `control` or `analyze`.
 
-Nothing about a run is a `serve` option. The liquid budget starts at its default
-(oil 4000, M1 700, M2 700 µL) and is set on the running kernel with `set budget` in
-its console; whether a video is kept after its full analysis is `set keep-videos`
-there, off by default.
+Nothing about a run is a `serve` option. The liquid budget is the kernel's default
+(oil 4000, M1 700, M2 700 µL) and every video is removed after its full analysis;
+both become options of the run commands and of `setup` in a later step.
 
 `--simulated` runs every job on a simulated camera and simulated Fluigent instruments, without
 touching any hardware: the built-in commands need no `simulated=True`. The camera gives Mono8 frames
@@ -229,8 +227,6 @@ wash [...]                 as tools/rig.py wash
 view [--minutes N --method caps|outline]
 cancel                     cancel the job under way
 estop                      every channel to zero, the job stopped
-set budget oil=4000,m1=700,m2=700   the liquid each channel may deliver from now on, µL (between jobs)
-set keep-videos on|off     keep each video after its full analysis (off: the video is removed)
 ```
 
 While a job waits for the person at the rig, Enter (or the typed answer) answers it; only `help`,
@@ -248,8 +244,8 @@ console, and only they reach a job's output, beside what its script prints.
 
 The **liquid budget** is the kernel's own: it counts what each flow sensor delivers and, once a
 channel has given its share, zeroes every channel, stops the job and refuses any job after it
-until `set budget` in the console gives new limits (the default is oil 4000, M1 700, M2 700 µL;
-it is counted from the moment it is set). After each job every video the job recorded
+until the kernel is restarted (the budget is oil 4000, M1 700, M2 700 µL). After each job every
+video the job recorded
 becomes a grid of 128 of its frames (`<video>.grid.png`, 16 × 8), spaced more densely towards the
 video's start and end (cosine spacing), each labelled with its frame and second and tinted green
 where the live QC row nearest it (within 1 s) measured droplets (a rate above 0 from at least 30
@@ -276,8 +272,7 @@ when the job left a `steps.json`, `steps.csv`: each step from 3 s after its star
 L/w, CV of L, rate, phi, pressures, flows and sensor volume, the drift of its per-second L/w (%
 per 10 s) and `steady` when that drift is under 1 % and the CV of L under 5 %; report2.png then
 marks the steps and adds their table. These go to the run's folder and the job's, and the video
-is then removed, unless `set keep-videos on` was typed in the console (a video whose analysis
-fails stays). `status` shows the
+is then removed (a video whose analysis fails stays). `status` shows the
 queue; `tools/rig.py fetch <job> --wait-analysis` downloads the job's files once it is done. A
 video left unmeasured when the kernel stopped is measured after it starts again. The run's record,
 timeline and the rest stay. A script runs as Python on the rig's computer: keep the token private
@@ -298,14 +293,13 @@ uv run --extra control admet control --home D:\admet
 ## admet analyze
 
 `admet serve --gui analyze`: the kernel with the analyze page served over the network. It watches
-the home's data folder from the start, so every run the rig recorded is listed; `--data` adds
-another folder of runs, for example the export folder on the server. Requires the `analyze` extra.
+the home's data folder from the start, so every run the rig recorded is listed; other folders
+are added on its Files page. Requires the `analyze` extra.
 
 | Option | Default | Meaning |
 |---|---|---|
 | `--host` | `0.0.0.0` | Address to listen on (every interface), for the page and the kernel's HTTP alike |
 | `--port` | `8080` | The page's port (the kernel's HTTP stays on 8765) |
-| `--data` | none | Another folder to watch beside the home's data folder: runs, archives of runs (`.tar`), folders of images named with a sample's id |
 | `--home` | `ADMET_HOME` or `~/.admet` | The home whose data folder is watched and whose `analyze/` room keeps the registry and the results |
 
 ```bash
