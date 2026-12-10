@@ -1,6 +1,8 @@
 import json
+import struct
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,9 +13,93 @@ from admet.engines.cellpose.cache import Cache
 from admet.engines.cellpose.config import load_config
 from admet.engines.cellpose.correction import update_results_with_inclusions
 from admet.engines.cellpose.detection import CellposeDetection, CellposeUnavailableError, _coordinate_values
-from admet.engines.cellpose.engine import create_engine
+from admet.engines.cellpose.engine import create_engine, image_positions
+from admet.engines.cellpose.metadata import folder_metadata, pixel_size_um, png_text, read_ome
 from admet.engines.cellpose.scanprotocol import build_layout, field_cells
 from admet.engines.cellpose.settings import CELLPOSE_SETTINGS
+
+OME_XML = """<?xml version='1.0' encoding='UTF-8'?><OME xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <Plate ID="p" Name="Slide - Facing Up"><Well ID="Well:A01" Row="1" Column="1">
+    <WellSample ID="field" Index="{field}" /><ImageRef ID="Image:" /></Well></Plate>
+  <Image ID="Image:" Name="Trans"><CreationDate>2026-12-08T18:34:26Z</CreationDate>
+    <Pixels ID="Pixels:" SizeX="1328" SizeY="1048" SizeZ="1" SizeC="1" SizeT="1" PhysicalSizeX="{size}"
+            PhysicalSizeY="{size}" Type="uint16">
+      <Plane TheZ="0" TheC="4" TheT="0" ExposureTime="0.0035" PositionX="{x}" PositionY="{y}" PositionZ="-415.5" />
+    </Pixels></Image></OME>"""
+
+
+def _chunk(kind: bytes, body: bytes) -> bytes:
+    return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body) & 0xFFFFFFFF)
+
+
+def ome_png(path: Path, *, pixel_size: float = 0.88, position=(0.0, 0.0), field: int = 0, text: str | None = None,
+            kind: bytes = b"tEXt") -> Path:
+    """A one-pixel grey PNG with an OME-XML text chunk, as an EVOS or Gen5 export carries it."""
+    xml = OME_XML.format(size=pixel_size, x=position[0], y=position[1], field=field) if text is None else text
+    body = b"OME\0" + (xml.encode("latin-1") if kind == b"tEXt" else
+                       b"\0" + zlib.compress(xml.encode("latin-1")) if kind == b"zTXt" else
+                       b"\0\0\0\0" + xml.encode("utf-8"))
+    data = (b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 0, 0, 0, 0))
+            + _chunk(kind, body) + _chunk(b"IDAT", zlib.compress(b"\0\0")) + _chunk(b"IEND", b""))
+    Path(path).write_bytes(data)
+    return Path(path)
+
+
+class OmeMetadataTests(unittest.TestCase):
+    """The pixel size, stage position and field an export's images carry in their OME-XML chunk."""
+
+    def test_the_ome_chunk_is_read_from_a_png_in_any_of_its_text_forms(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for kind in (b"tEXt", b"zTXt", b"iTXt"):
+                path = ome_png(Path(tmp) / f"{kind.decode()}.png", pixel_size=0.8800603, position=(-24954.2, -1268.03),
+                               field=3, kind=kind)
+                found = read_ome(path)
+                self.assertAlmostEqual(found["pixel_size_um"], 0.8800603, msg=kind)
+                self.assertEqual(found["size"], [1328, 1048])
+                self.assertEqual(found["position_um"], [-24954.2, -1268.03, -415.5])
+                self.assertEqual((found["field"], found["well"], found["taken_at"]), (3, "A01", "2026-12-08T18:34:26Z"))
+                self.assertAlmostEqual(found["exposure_s"], 0.0035)
+            self.assertIn("PhysicalSizeX", png_text(path))
+            (Path(tmp) / "plain.png").write_bytes(b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", bytes(13)) + _chunk(b"IEND", b""))
+            self.assertIsNone(read_ome(Path(tmp) / "plain.png"))                          # a PNG without the chunk
+            (Path(tmp) / "not.png").write_bytes(b"II*\x00")
+            self.assertIsNone(read_ome(Path(tmp) / "not.png"))                            # not a PNG at all
+            self.assertIsNone(read_ome(ome_png(Path(tmp) / "broken.png", text="<OME><Pixels")))   # unreadable XML
+
+    def test_a_folders_pixel_size_is_the_one_its_images_agree_on_and_the_positions_are_kept_per_frame(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "set1_ns.2026-12-08-18-33-43"
+            folder.mkdir()
+            ome_png(folder / "set1_ns_Bottom Slide_R_p00_0_A01f00d4.PNG", pixel_size=0.88, position=(100.0, 200.0), field=0)
+            ome_png(folder / "set1_ns_Bottom Slide_R_p00_0_A01f01d4.PNG", pixel_size=0.88, position=(1400.0, 200.0), field=1)
+            (folder / "notes.txt").write_text("x")
+
+            metadata = folder_metadata(folder)
+            positions = image_positions(metadata)
+
+            self.assertEqual(metadata["pixel_size_um"], 0.88)
+            self.assertEqual(pixel_size_um(folder), 0.88)
+            self.assertEqual(sorted(metadata["images"]), ["set1_ns_Bottom Slide_R_p00_0_A01f00d4.PNG",
+                                                          "set1_ns_Bottom Slide_R_p00_0_A01f01d4.PNG"])
+            self.assertEqual(positions["pixel_size_um"], 0.88)
+            self.assertEqual(positions["positions"]["1"], {"position_um": [1400.0, 200.0, -415.5], "field": 1})
+            self.assertIsNone(pixel_size_um(Path(tmp)))                                    # no image with metadata
+            self.assertEqual(folder_metadata(Path(tmp) / "gone"), {})
+
+    def test_the_engines_scale_comes_from_the_metadata_unless_set(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "imgs"
+            folder.mkdir()
+            ome_png(folder / "a01f00d4.png", pixel_size=0.88, position=(1.0, 2.0))
+            engine = create_engine(CELLPOSE_SETTINGS)
+
+            from_metadata = engine._config_from_settings({"px_to_um": None}, folder)
+            typed = engine._config_from_settings({"px_to_um": 1.5}, folder)
+            default = engine._config_from_settings({"px_to_um": None}, Path(tmp))
+
+            self.assertEqual((from_metadata["px_to_um"], typed["px_to_um"], default["px_to_um"]), (0.88, 1.5, 1.14))
+            self.assertEqual(from_metadata["metadata"]["positions"]["0"]["position_um"], [1.0, 2.0, -415.5])
+            self.assertIsNone(CELLPOSE_SETTINGS.defaults()["px_to_um"])                   # unset: the metadata decides
 
 
 class CellposeHelperTests(unittest.TestCase):
