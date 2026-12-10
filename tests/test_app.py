@@ -25,15 +25,28 @@ def _free_port() -> int:
 
 
 class SurfaceTests(unittest.TestCase):
-    def test_the_command_line_is_serve_control_analyze_and_install_sdk_and_nothing_else(self):
-        self.assertEqual(set(_commands()), {"serve", "control", "analyze", "install-sdk"})
+    def test_the_command_line_is_serve_its_fronts_install_sdk_and_the_registry_s_commands_as_one_shots(self):
+        from admet.kernel import commands
+
+        self.assertEqual(set(_commands()), {"serve", "control", "analyze", "install-sdk", "fetch", "session", "get",
+                                            *commands.COMMANDS})
         shown = build_parser().format_help()
-        for command in ("serve", "control", "analyze", "install-sdk"):
+        for command in ("serve", "control", "analyze", "install-sdk", "stepped", "setup", "status", "continue", "fetch"):
             self.assertIn(f"  {command} ", shown)
-        for gone in ("agent", "describe", "rig", "export", "export-run"):
+        for gone in ("agent", "describe", "rig", "export", "export-run", "run-reference"):
             with self.subTest(gone=gone), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
                 build_parser().parse_args([gone])
             self.assertEqual(caught.exception.code, 2)
+        args = build_parser().parse_args(["stepped", "--flows", "300,40,40", "--rig", "http://rig:8765", "--token", "t",
+                                          "--name", "dose", "--out", "jobs"])
+        self.assertEqual((args.command, args.flows, args.rig, args.token, args.name, str(args.out), args.simulated),
+                         ("stepped", [(300.0, 40.0, 40.0)], "http://rig:8765", "t", "dose", "jobs", False))
+        args = build_parser().parse_args(["setup", "--session", "etrack", "--budget", "5000,1000,1000"])
+        self.assertEqual((args.session, args.budget, args.rig, str(args.out)), ("etrack", (5000.0, 1000.0, 1000.0), None, "rig_jobs"))
+        args = build_parser().parse_args(["fetch", "20260612_081456_3e41d6", "--wait-analysis"])
+        self.assertEqual((args.job, args.wait_analysis, str(args.out)), ("20260612_081456_3e41d6", True, "rig_jobs"))
+        self.assertEqual(build_parser().parse_args(["continue", "abc", "31,21,36"]).text, "31,21,36")
+        self.assertEqual(build_parser().parse_args(["session", "etrack"]).name, "etrack")
 
     def test_serve_parses_its_options_and_nothing_about_a_run(self):
         args = build_parser().parse_args(["serve"])
@@ -122,17 +135,24 @@ class ServeTests(unittest.TestCase):
         self.assertIn(f"  http     http://127.0.0.1:{port}\n", out)
         self.assertIn("  gui      none (--gui control or --gui analyze attaches one)", out)
         self.assertIn(f"  log      {homes[0]}/agent/agent.log", out)
-        self.assertIn("  budget   oil 4000 µL, m1 700 µL, m2 700 µL\n", out)
+        self.assertIn("  budget   oil 4000 µL, m1 700 µL, m2 700 µL (from default; setup sets it)\n", out)
         self.assertIn("deleted", out)
 
     def test_without_instruments_or_simulation_serve_is_an_analysis_service_and_says_so(self):
+        seen = []
+
+        def front(args, agent, home):
+            seen.append(agent.rig)
+            return 0
+
         with patch("admet.app.instruments", return_value=[]):
-            code, _port, out = self.serve()
+            code, _port, out = self.serve(front=front)
         self.assertEqual(code, 0)
-        self.assertIn("  serves   analysis only (no instruments): jobs that need the rig fail", out)
+        self.assertIn("  serves   analysis only (no instruments): the rig's commands are refused", out)
         with patch("admet.app.instruments", return_value=["1 Basler camera(s)", "3 Fluigent instrument(s)"]):
-            _code, _port, out = self.serve()
+            _code, _port, out = self.serve(front=front)
         self.assertIn("  serves   rig: 1 Basler camera(s), 3 Fluigent instrument(s)", out)
+        self.assertEqual(seen, [False, True])
 
     def test_a_token_is_made_and_shown_when_none_is_given(self):
         port = _free_port()

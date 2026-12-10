@@ -1,11 +1,16 @@
-"""The admet command: serve the kernel, with the control window or the analyze page on it; install the SDK."""
+"""The admet command: serve the kernel, with the control window or the analyze page on it; every
+registered command as a one shot, on a kernel over HTTP (--rig) or on one started in this process;
+install the SDK."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
 import contextlib
+import json
+import os
 import sys
+from pathlib import Path
 from typing import Any
 
 SERVE_PORT = 8765
@@ -13,18 +18,25 @@ ANALYZE_PORT = 8080
 GUI_EXTRAS = {"control": ("PySide6", "control"), "analyze": ("nicegui", "analyze")}   # --gui: its module, its extra
 HOME_HELP = "the folder the kernel works in: data/runs, control/agent.db, agent/jobs (default: ADMET_HOME or ~/.admet)"
 HOST_HELP = "the network interface HTTP listens on: 127.0.0.1 for this machine only, 0.0.0.0 for the network (default)"
+JOBS_ROOT = "rig_jobs"                            # where a one shot keeps the jobs' files, by session
+CLIENT_COMMANDS = ("fetch", "session", "get")     # one shots of the client alone, beside the registered commands
+KERNEL_COMMANDS = ("serve", "control", "analyze", "install-sdk")
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="admet", description="ADMET: the kernel that drives the rig and analyses its runs")
+    parser = argparse.ArgumentParser(
+        prog="admet", description="ADMET: the kernel that drives the rig and analyses its runs. admet serve runs it; "
+                                  "every other command is a one shot on a kernel: the one at --rig (or $ADMET_RIG_URL), "
+                                  "else one started in this process for the call.")
     sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
     serve = sub.add_parser(
         "serve", help="run the kernel: its console, HTTP for other computers, the jobs and the analysis",
         description="Runs the kernel. With a camera and fluidics, or --simulated, the rig's commands are available; "
-                    "without, it is an analysis service. A job sent over HTTP is a Python script run with the rig's "
-                    "ADMET service; every request needs the token. Nothing about a run is an option here. --gui opens the "
-                    "control window or the analyze page beside it, in this process.")
+                    "without, it is an analysis service. A job sent over HTTP is a registered command with its "
+                    "arguments, or a Python script run with the rig's ADMET service; every request needs the token. "
+                    "Nothing about a run is an option here. --gui opens the control window or the analyze page "
+                    "beside it, in this process.")
     serve.add_argument("--gui", choices=("control", "analyze"),
                        help="a window on the kernel: the control window (Qt), or the analyze page on --analyze-port")
     serve.add_argument("--home", help=HOME_HELP)
@@ -55,7 +67,48 @@ def build_parser() -> argparse.ArgumentParser:
     sdk.add_argument("--version", help="an fgt-SDK release tag (default: the one ADMET is tested with)")
     sdk.add_argument("--force", action="store_true", help="replace an SDK already there")
 
+    add_command_parsers(sub)
     return parser
+
+
+def add_command_parsers(sub: Any) -> None:
+    """Every registered command as a subcommand with the client's options, and fetch, session and get."""
+    from admet.kernel import commands
+
+    for found in commands.commands():
+        parser = found.add_parser(sub)
+        if found.name == "setup":
+            parser.add_argument("--session", default="session", metavar="NAME",
+                                help="the new session folder's name under --out (default session)")
+        _client_options(parser, job=found.job)
+    fetch = sub.add_parser("fetch", help="download a job's files (report2.png, tracks.csv, analysis.json, ...)")
+    fetch.add_argument("job", metavar="JOB", help="the job's id")
+    fetch.add_argument("--wait-analysis", action="store_true",
+                       help="first wait until the full analysis of its videos is over")
+    _client_options(fetch, out=True)
+    session = sub.add_parser("session", help="start a new session folder the jobs after it go into")
+    session.add_argument("name", metavar="NAME")
+    _client_options(session, out=True)
+    get = sub.add_parser("get", help="a file of the kernel's data folder (runs/<run>/run.db), printed or saved")
+    get.add_argument("path", metavar="PATH", help="the file, relative to the data folder")
+    get.add_argument("out", nargs="?", metavar="OUT", help="save it here instead of printing it")
+    _client_options(get)
+
+
+def _client_options(parser: argparse.ArgumentParser, *, job: bool = False, out: bool = False) -> None:
+    group = parser.add_argument_group("the kernel it runs on")
+    group.add_argument("--rig", metavar="URL",
+                       help="the kernel's address, http://<rig ip>:8765 (default: $ADMET_RIG_URL; without either, "
+                            "a kernel in this process runs the command)")
+    group.add_argument("--token", help="the kernel's token (default: $ADMET_RIG_TOKEN)")
+    group.add_argument("--home", help=f"for a kernel in this process: {HOME_HELP}")
+    if job:
+        group.add_argument("--simulated", action="store_true",
+                           help="for a kernel in this process: a simulated camera and fluidics, no hardware")
+        group.add_argument("--name", default="", help="the job's name and its folder's (default: the command)")
+    if job or out:
+        group.add_argument("--out", type=Path, default=Path(JOBS_ROOT),
+                           help=f"the root of the session folders the files go to (default {JOBS_ROOT})")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -81,6 +134,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Fluigent SDK {version} installed in {path}")
         return 0
 
+    if args.command != "serve":
+        return run_command(args)
+
     if args.temp and args.home:
         parser.error("--temp makes its own home: leave out --home")
     return run_serve(args)
@@ -90,9 +146,102 @@ def _given(flag: str, value: str | None) -> list[str]:
     return [flag, value] if value else []
 
 
+# -- one shots -------------------------------------------------------------------------------------
+def run_command(args: argparse.Namespace) -> int:
+    """A one shot: on the kernel at --rig ($ADMET_RIG_URL), else on a kernel started here for the call."""
+    from admet.kernel import client
+
+    if args.command == "session":
+        print(f"session folder {client.new_session(args.out, args.name)}")
+        return 0
+    url = args.rig or os.environ.get(client.ENV_URL, "")
+    try:
+        if url:
+            return _on(args, client.Rig.from_env(url, args.token))
+        return _local(args)
+    except client.RigError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+
+
+def _on(args: argparse.Namespace, rig: Any, *, local: bool = False) -> int:
+    """ARGS's command sent to RIG: a job followed and its files fetched, a service command's lines, a file."""
+    from admet.kernel import client, commands
+
+    if args.command == "fetch":
+        client.fetch(rig, args.job, args.out, args.wait_analysis)
+        return 0
+    if args.command == "get":
+        data = rig.call("GET", f"/data/{args.path}", raw=True)
+        if args.out:
+            Path(args.out).write_bytes(data)
+        else:
+            sys.stdout.write(data.decode(errors="replace"))
+        return 0
+    found = commands.get(args.command)
+    given = found.given(args)
+    if not found.job:
+        result = rig.call("POST", f"/commands/{found.name}", {"args": given})
+        for line in found.show(result) if found.show is not None else [json.dumps(result, indent=1)]:
+            print(line)
+        return 0
+    if found.name == "setup":
+        print(f"session folder {client.new_session(args.out, args.session)}")
+    name = args.name or _job_name(found, given)
+    if found.name == "run":
+        body = {"script": str(given["script"]), "name": name, "keep_video": bool(given.get("keep_video"))}
+    else:
+        body = {"command": found.name, "args": given, "name": name}
+    job = rig.call("POST", "/jobs", body)["id"]
+    state = client.follow(rig, job, args.out, name, local=local)
+    return 0 if state["state"] == "done" else 1
+
+
+def _job_name(found: Any, given: dict[str, Any]) -> str:
+    """The command's name, or the script's stem for run."""
+    path = getattr(given.get("script"), "path", "") if found.name == "run" else ""
+    return Path(path).stem if path else found.name
+
+
+def _local(args: argparse.Namespace) -> int:
+    """ARGS's command on a kernel started in this process on the home, served on a loopback port for the
+    call, its console quiet (the job's output is shown by the client) but for Enter to a waiting job."""
+    import secrets
+    import threading
+
+    from admet.agent import Agent, Console, console_to, log_to_file, serve
+    from admet.core.home import AdmetHome
+    from admet.kernel import client
+
+    home = AdmetHome.resolve(args.home).ensure()
+    log_to_file(home.root)
+    simulated = bool(getattr(args, "simulated", False))
+    token = secrets.token_urlsafe(12)
+    agent = Agent(home, token, simulated=simulated)
+    if not simulated:
+        agent.rig = bool(instruments(agent.service))
+    quiet = open(os.devnull, "w")
+    before = console_to(Console(quiet))
+    server = serve(agent, "127.0.0.1", 0)
+    print(f"kernel in this process: {'rig, SIMULATED' if simulated else 'rig' if agent.rig else 'analysis only'}, "
+          f"home {home.root}")
+    if sys.stdin is not None and sys.stdin.isatty():
+        threading.Thread(target=agent.read_console, args=(sys.stdin.readline,), name="AgentStdin", daemon=True).start()
+    try:
+        return _on(args, client.Rig(f"http://127.0.0.1:{server.server_address[1]}", token), local=True)
+    except KeyboardInterrupt:
+        agent.estop("admet stopped")
+        return 1
+    finally:
+        agent.stop()
+        server.shutdown()
+        console_to(before)
+        quiet.close()
+
+
+# -- admet serve -----------------------------------------------------------------------------------
 def run_serve(args: argparse.Namespace) -> int:
     import importlib.util
-    import os
     import signal
 
     from admet.agent import remove_temp_home, seed_simulated_rig, temp_home
@@ -120,7 +269,6 @@ def run_serve(args: argparse.Namespace) -> int:
 
 def _serve(args: argparse.Namespace, home: Any) -> int:
     """The kernel on HOME: its threads and HTTP started, the front of --gui run in this thread until it ends."""
-    import os
     import secrets
     import threading
 
@@ -134,6 +282,8 @@ def _serve(args: argparse.Namespace, home: Any) -> int:
     except ValueError as exc:
         print(f"Could not start admet serve: {exc}", file=sys.stderr)
         return 2
+    found = [] if args.simulated else instruments(agent.service)
+    agent.rig = args.simulated or bool(found)
     if quick_edit_off():
         print("QuickEdit is off in this console: a click in it no longer pauses the kernel")
     try:
@@ -142,7 +292,7 @@ def _serve(args: argparse.Namespace, home: Any) -> int:
         print(f"Could not listen on {args.host}:{args.port} ({exc.strerror or exc}): another admet serve here? "
               "--port picks another port", file=sys.stderr)
         return 2
-    _banner(args, agent, home, log_file, made)
+    _banner(args, agent, home, log_file, made, found)
     if sys.stdin is not None and sys.stdin.isatty():
         threading.Thread(target=agent.read_console, args=(sys.stdin.readline,), name="AgentStdin", daemon=True).start()
         print("type help here for the kernel's commands")
@@ -156,14 +306,14 @@ def _serve(args: argparse.Namespace, home: Any) -> int:
         server.shutdown()
 
 
-def _banner(args: argparse.Namespace, agent: Any, home: Any, log_file: Any, made_token: str) -> None:
+def _banner(args: argparse.Namespace, agent: Any, home: Any, log_file: Any, made_token: str, found: list[str]) -> None:
     """What this kernel serves, where it works, where it listens and what is attached: nothing left to guess."""
     if args.simulated:
         serves = "rig, SIMULATED: a simulated camera and simulated Fluigent instruments, no hardware is used"
-    elif found := instruments(agent.service):
+    elif found:
         serves = "rig: " + ", ".join(found)
     else:
-        serves = "analysis only (no instruments): jobs that need the rig fail, recorded videos are analysed"
+        serves = "analysis only (no instruments): the rig's commands are refused, recorded videos are analysed"
     gui = {"control": "control window, on this kernel's service; closing it stops the kernel",
            "analyze": f"analyze page on http://{args.host}:{args.analyze_port}",
            None: "none (--gui control or --gui analyze attaches one)"}[args.gui]
@@ -175,7 +325,7 @@ def _banner(args: argparse.Namespace, agent: Any, home: Any, log_file: Any, made
           + (f" (token made for this start: {made_token}; --token or $ADMET_AGENT_TOKEN chooses it)" if made_token else ""))
     print(f"  gui      {gui}")
     print(f"  log      {log_file}")
-    print(f"  budget   {limits}")
+    print(f"  budget   {limits} (from {agent.budget.source}; setup sets it)")
     print("Ctrl+C stops it")
 
 
