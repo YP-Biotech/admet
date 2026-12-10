@@ -59,9 +59,9 @@ you resume it.
 |---|---|---|
 | `time` | The duration has passed | `duration_s` |
 | `volume` | A channel has delivered the volume | `sensor_index`, `target_volume_ul`, `mode` (`adaptive` or `integral`) |
-| `stability` | A reading has settled | see `admet describe run_steps` |
-| `threshold` | A reading crosses a value | see `admet describe run_steps` |
-| `condition` | A condition on readings holds | see `admet describe run_steps` |
+| `stability` | A reading has settled | see `Admet().describe("run_steps")` |
+| `threshold` | A reading crosses a value | see `Admet().describe("run_steps")` |
+| `condition` | A condition on readings holds | see `Admet().describe("run_steps")` |
 | `total_volume` | The channels together have delivered the volume | `sensors` (a list), `target_volume_ul` |
 | `any` | The first of its stops is met | `stops`: a list of triggers, each `{"trigger_type", "trigger_params"}` |
 

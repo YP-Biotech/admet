@@ -4,7 +4,7 @@
 
 ```bash
 make setup     # uv sync --all-extras
-make dev       # run admet control
+make dev       # run admet control (admet serve --gui control)
 ```
 
 ## Make targets
@@ -31,7 +31,8 @@ drivers — check those on the instrument PC.
 
 ```text
 src/admet/
-  app.py          # the admet command
+  app.py          # the admet command: serve, control, analyze, install-sdk
+  agent.py        # the kernel behind admet serve: jobs, console, HTTP, the analysis
   core/           # service, projects, discovery, plans
   engines/        # acquisition (Fluigent, camera), OpenCV, Cellpose
   workflows/      # protocol format, calculations, analysis runner

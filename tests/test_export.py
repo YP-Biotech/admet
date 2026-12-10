@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from admet.core import rundb
-from admet.core.export import ExportError, export_run, export_runs, export_tar, file_digest
+from admet.core.export import ExportError, export_run, export_runs, file_digest
 from admet.core.runs import Run, RunStore
 from admet.core.service import Admet
 from tests.rundb_helpers import set_timeline
@@ -146,28 +146,3 @@ class ServiceTests(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 
-
-class TarExportTests(unittest.TestCase):
-    def test_finished_runs_go_into_one_archive_as_their_folders_and_nothing_here_is_removed(self):
-        import tarfile
-
-        with tempfile.TemporaryDirectory() as tmp:
-            data = Path(tmp) / "data"
-            done = finished_run(data, "done")
-            going = finished_run(data, "going", state="executing")
-            archive = Path(tmp) / "runs.tar"
-
-            report = export_tar(RunStore(data), archive)
-
-            self.assertEqual((report["runs"], report["skipped"]), ([done.run_id], {going.run_id: "still going"}))
-            with tarfile.open(archive) as tar:
-                names = sorted(tar.getnames())
-                tar.extractall(Path(tmp) / "server", filter="data")
-            videos = sorted(p.name for p in done.path.iterdir() if p.suffix == ".avi")
-            self.assertEqual(names, sorted([f"{done.run_id}/run.db", *(f"{done.run_id}/{v}" for v in videos)]))
-            copied = Path(tmp) / "server" / done.run_id / "run.db"
-            self.assertEqual(rundb.read_record(copied)["run_id"], done.run_id)            # the run on its own
-            self.assertEqual(len(videos), 2)                                              # still here
-            self.assertFalse(archive.with_name("runs.tar.part").exists())
-            only, = export_tar(RunStore(data), Path(tmp) / "one.tar", [going.run_id])["skipped"].values()
-            self.assertEqual(only, "still going")

@@ -427,6 +427,7 @@ class ConsoleCommandTests(AgentCase):
         self.assertEqual(agent.jobs, {})
 
 
+
 class AgentLogTests(AgentCase):
     def test_requests_go_to_the_log_file_and_only_warnings_reach_the_job_and_the_console(self):
         logger = logging.getLogger("admet")

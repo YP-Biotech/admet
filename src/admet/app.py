@@ -1,76 +1,59 @@
-"""Launch the control desktop, serve project analysis, or describe the Python API."""
+"""The admet command: serve the kernel, with the control window or the analyze page on it; install the SDK."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
-import json
+import contextlib
 import sys
-from pathlib import Path
 from typing import Any
+
+SERVE_PORT = 8765
+ANALYZE_PORT = 8080
+GUI_EXTRAS = {"control": ("PySide6", "control"), "analyze": ("nicegui", "analyze")}   # --gui: its module, its extra
+HOME_HELP = "the folder the kernel works in: data/runs, control/agent.db, agent/jobs (default: ADMET_HOME or ~/.admet)"
+HOST_HELP = "the network interface HTTP listens on: 127.0.0.1 for this machine only, 0.0.0.0 for the network (default)"
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="admet", description="ADMET desktop and instrument control")
-    sub = parser.add_subparsers(dest="command", required=True)
+    parser = argparse.ArgumentParser(prog="admet", description="ADMET: the kernel that drives the rig and analyses its runs")
+    sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
-    control = sub.add_parser("control", help="open the control desktop, which drives the rig")
-    control.add_argument("--home", help="the admet home to use instead of ADMET_HOME or ~/.admet")
+    serve = sub.add_parser(
+        "serve", help="run the kernel: its console, HTTP for other computers, the jobs and the analysis",
+        description="Runs the kernel. With a camera and fluidics, or --simulated, the rig's commands are available; "
+                    "without, it is an analysis service. A job sent over HTTP is a Python script run with the rig's "
+                    "ADMET service; every request needs the token. Nothing about a run is an option here. --gui opens the "
+                    "control window or the analyze page beside it, in this process.")
+    serve.add_argument("--gui", choices=("control", "analyze"),
+                       help="a window on the kernel: the control window (Qt), or the analyze page on --analyze-port")
+    serve.add_argument("--home", help=HOME_HELP)
+    serve.add_argument("--host", default="0.0.0.0", help=HOST_HELP)
+    serve.add_argument("--port", type=int, default=SERVE_PORT, help="the kernel's HTTP port (default: 8765)")
+    serve.add_argument("--token", help="the token every HTTP request must carry (default: $ADMET_AGENT_TOKEN, "
+                                       "else one made for this start)")
+    serve.add_argument("--simulated", action="store_true",
+                       help="a simulated camera and simulated Fluigent instruments: no hardware is touched")
+    serve.add_argument("--temp", action="store_true",
+                       help="a fresh temporary home, deleted when the kernel stops: nothing is kept (not with --home)")
+    serve.add_argument("--analyze-port", type=int, default=ANALYZE_PORT,
+                       help="the analyze page's port with --gui analyze (default: 8080)")
+
+    control = sub.add_parser("control", help="admet serve --gui control: the control window, which drives the rig")
+    control.add_argument("--home", help=HOME_HELP)
 
     analyze = sub.add_parser(
-        "analyze", help="serve the analysis over the network; it reads recorded data and never drives the rig"
+        "analyze", help="admet serve --gui analyze: the analyze page over the network; it reads recorded data"
     )
-    analyze.add_argument("--host", default="0.0.0.0", help="address to listen on (default: every interface)")
-    analyze.add_argument("--port", type=int, default=8080)
-    analyze.add_argument("--data", help="another folder of runs to watch beside the home's data folder, "
-                                        "for example the export folder on the server")
-    analyze.add_argument("--home", help="the admet home to use instead of ADMET_HOME or ~/.admet")
-
-    describe = sub.add_parser(
-        "describe", help="what exists: every operation, or one operation or engine"
-    )
-    describe.add_argument(
-        "target",
-        nargs="?",
-        default="",
-        help="an operation or engine id; omit for everything",
-    )
-
-    rig = sub.add_parser("rig", help="show the home's rig settings: where rig.json is and what it holds")
-    rig.add_argument("--home", help="the admet home to use instead of ADMET_HOME or ~/.admet")
-
-    export = sub.add_parser("export", help="put finished runs into one tar archive, each run's folder as the server "
-                                           "takes it: its videos and its run.db")
-    export.add_argument("--tar", required=True, metavar="FILE", help="the archive to write")
-    export.add_argument("--run", action="append", metavar="RUN_ID", help="only this run; repeat for several")
-    export.add_argument("--home", help="the admet home to use instead of ADMET_HOME or ~/.admet")
-
-    export_run = sub.add_parser("export-run", help="write a run's record and timeline as run.json and run.csv")
-    export_run.add_argument("run", help="the run folder, holding its run.db")
-    export_run.add_argument("--into", help="the folder to write the two files in (default: the run folder)")
+    analyze.add_argument("--host", default="0.0.0.0", help=HOST_HELP)
+    analyze.add_argument("--port", type=int, default=ANALYZE_PORT, help="the page's port (default: 8080)")
+    analyze.add_argument("--home", help=HOME_HELP)
 
     sdk = sub.add_parser(
         "install-sdk", help="download Fluigent's SDK from its official GitHub into ADMET's vendor folder"
     )
     sdk.add_argument("--version", help="an fgt-SDK release tag (default: the one ADMET is tested with)")
     sdk.add_argument("--force", action="store_true", help="replace an SDK already there")
-
-    agent = sub.add_parser(
-        "agent", help="run the rig from another computer on the local network: scripts sent over HTTP run here",
-        description="Serves the rig on the local network. Each job is a Python script run with the rig's ADMET "
-                    "service; every request needs the token. The agent counts the liquid each channel delivers and "
-                    "stops everything once a channel's budget is spent; each video a job records becomes a grid "
-                    "of 64 frames and is removed.")
-    agent.add_argument("--token", help="the token every request must carry (default: $ADMET_AGENT_TOKEN)")
-    agent.add_argument("--host", default="0.0.0.0", help="the interface to listen on (default: every one)")
-    agent.add_argument("--port", type=int, default=8765)
-    agent.add_argument("--home", help="the home the agent runs on (default: ~/.admet)")
-    agent.add_argument("--budget", default="", help="µL each channel may deliver, e.g. oil=4000,m1=700,m2=700 (the default)")
-    agent.add_argument("--keep-videos", action="store_true", help="keep each video after its frame grid and full analysis")
-    agent.add_argument("--simulated", action="store_true",
-                       help="a simulated camera and simulated Fluigent instruments: no hardware is touched")
-    agent.add_argument("--temp", action="store_true",
-                       help="a fresh temporary home, deleted when the agent stops: nothing is kept (not with --home)")
 
     return parser
 
@@ -80,50 +63,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "control":
-        from admet.ui.app import main as desktop_main
-
-        return desktop_main(["--home", args.home] if args.home else [])
+        return main(["serve", "--gui", "control", *_given("--home", args.home)])
 
     if args.command == "analyze":
-        return run_analyze_server(args.host, args.port, data=args.data, home=args.home)
-
-    if args.command == "describe":
-        from admet.core.service import Admet
-
-        return _attempt(lambda: Admet().describe(args.target))
-
-    if args.command == "rig":
-        return run_rig(home=args.home)
-
-    if args.command == "export":
-        from admet.core.export import ExportError, export_tar
-        from admet.core.home import AdmetHome
-        from admet.core.runs import RunStore
-
-        home = AdmetHome.resolve(args.home).ensure()
-        try:
-            report = export_tar(RunStore(home.data_dir), args.tar, args.run)
-        except ExportError as exc:
-            print(f"Could not export: {exc}", file=sys.stderr)
-            return 1
-        print(f"{report['archive']}: {len(report['runs'])} run(s), {report['bytes'] / 2**20:.1f} MB")
-        for run_id, why in sorted(report["skipped"].items()):
-            print(f"  left out {run_id}: {why}")
-        return 0
-
-    if args.command == "export-run":
-        from admet.core import rundb
-
-        source = Path(args.run) / rundb.DB_NAME
-        if not source.is_file():
-            print(f"{args.run} has no {rundb.DB_NAME}", file=sys.stderr)
-            return 1
-        into = Path(args.into or args.run)
-        into.mkdir(parents=True, exist_ok=True)
-        rundb.export_json(source, into / "run.json")
-        rows = rundb.export_csv(source, into / "run.csv")
-        print(f"{into / 'run.json'} and {into / 'run.csv'} ({rows} timeline rows)")
-        return 0
+        return main(["serve", "--gui", "analyze", "--host", args.host, "--analyze-port", str(args.port),
+                     *_given("--home", args.home)])
 
     if args.command == "install-sdk":
         from admet.engines.acquisition.fluidics.sdk import FLUIGENT_SDK_VERSION, install_sdk
@@ -137,30 +81,36 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Fluigent SDK {version} installed in {path}")
         return 0
 
-    if args.command == "agent":
-        if args.temp and args.home:
-            parser.error("--temp makes its own home: leave out --home")
-        return run_agent(args)
-
-    parser.error(f"unknown command {args.command!r}")
-    return 2
+    if args.temp and args.home:
+        parser.error("--temp makes its own home: leave out --home")
+    return run_serve(args)
 
 
-def run_agent(args: argparse.Namespace) -> int:
+def _given(flag: str, value: str | None) -> list[str]:
+    return [flag, value] if value else []
+
+
+def run_serve(args: argparse.Namespace) -> int:
+    import importlib.util
     import os
     import signal
 
     from admet.agent import remove_temp_home, seed_simulated_rig, temp_home
     from admet.core.home import AdmetHome
 
+    if args.gui:
+        module, extra = GUI_EXTRAS[args.gui]
+        if importlib.util.find_spec(module) is None:
+            print(f"--gui {args.gui} needs the {extra} extra: uv sync --extra {extra}", file=sys.stderr)
+            return 2
     if not args.temp:
-        return _serve_agent(args, AdmetHome.resolve(args.home).ensure())
+        return _serve(args, AdmetHome.resolve(args.home).ensure())
     home = AdmetHome(temp_home()).ensure()
     terminate = signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))     # a kill goes through the clean-up too
     try:
         if args.simulated:
             seed_simulated_rig(home)
-        return _serve_agent(args, home)
+        return _serve(args, home)
     finally:
         signal.signal(signal.SIGTERM, terminate)
         remove_temp_home(home.root)
@@ -168,60 +118,92 @@ def run_agent(args: argparse.Namespace) -> int:
               else f"temporary home {home.root} could not be deleted in full")
 
 
-def _serve_agent(args: argparse.Namespace, home: Any) -> int:
+def _serve(args: argparse.Namespace, home: Any) -> int:
+    """The kernel on HOME: its threads and HTTP started, the front of --gui run in this thread until it ends."""
     import os
-    import time
+    import secrets
+    import threading
 
-    from admet.agent import Agent, log_to_file, parse_budget, quick_edit_off, serve
+    from admet.agent import Agent, log_to_file, quick_edit_off, serve
 
     token = args.token or os.environ.get("ADMET_AGENT_TOKEN", "")
+    made = "" if token else secrets.token_urlsafe(12)
     log_file = log_to_file(home.root)
     try:
-        agent = Agent(home, token, parse_budget(args.budget), keep_videos=args.keep_videos, simulated=args.simulated)
+        agent = Agent(home, token or made, simulated=args.simulated)
     except ValueError as exc:
-        print(f"Could not start the agent: {exc}", file=sys.stderr)
+        print(f"Could not start admet serve: {exc}", file=sys.stderr)
         return 2
     if quick_edit_off():
-        print("QuickEdit is off in this console: a click in it no longer pauses the agent")
-    server = serve(agent, args.host, args.port)
-    limits = ", ".join(f"{name} {value:g} µL" for name, value in agent.budget.limits.items())
-    if args.simulated:
-        print("=" * 72 + "\nSIMULATED: a simulated camera and simulated Fluigent instruments; no hardware is used\n"
-              + "=" * 72)
-    if args.temp:
-        print(f"TEMPORARY home {home.root}: deleted when the agent stops, nothing is kept")
-    print(f"admet agent on {args.host}:{args.port}; liquid budget {limits}; log in {log_file}; Ctrl+C stops it")
-    if sys.stdin is not None and sys.stdin.isatty():
-        import threading
-
-        threading.Thread(target=agent.read_console, args=(sys.stdin.readline,), name="AgentStdin", daemon=True).start()
-        print("type help here for the agent's commands")
+        print("QuickEdit is off in this console: a click in it no longer pauses the kernel")
     try:
-        while True:
-            time.sleep(1)
+        server = serve(agent, args.host, args.port)
+    except OSError as exc:
+        print(f"Could not listen on {args.host}:{args.port} ({exc.strerror or exc}): another admet serve here? "
+              "--port picks another port", file=sys.stderr)
+        return 2
+    _banner(args, agent, home, log_file, made)
+    if sys.stdin is not None and sys.stdin.isatty():
+        threading.Thread(target=agent.read_console, args=(sys.stdin.readline,), name="AgentStdin", daemon=True).start()
+        print("type help here for the kernel's commands")
+    try:
+        return _front(args, agent, home)
     except KeyboardInterrupt:
-        pass
+        return 0
     finally:
-        agent.estop("the agent stopped")
+        agent.estop("admet serve stopped")
         agent.stop()
         server.shutdown()
-    return 0
 
 
-def run_rig(*, home: str | None = None) -> int:
-    """The home's rig settings: where rig.json is, and each setting it keeps."""
-    from admet.core.home import AdmetHome
+def _banner(args: argparse.Namespace, agent: Any, home: Any, log_file: Any, made_token: str) -> None:
+    """What this kernel serves, where it works, where it listens and what is attached: nothing left to guess."""
+    if args.simulated:
+        serves = "rig, SIMULATED: a simulated camera and simulated Fluigent instruments, no hardware is used"
+    elif found := instruments(agent.service):
+        serves = "rig: " + ", ".join(found)
+    else:
+        serves = "analysis only (no instruments): jobs that need the rig fail, recorded videos are analysed"
+    gui = {"control": "control window, on this kernel's service; closing it stops the kernel",
+           "analyze": f"analyze page on http://{args.host}:{args.analyze_port}",
+           None: "none (--gui control or --gui analyze attaches one)"}[args.gui]
+    limits = ", ".join(f"{name} {value:g} µL" for name, value in agent.budget.limits.items())
+    print("admet serve")
+    print(f"  serves   {serves}")
+    print(f"  home     {home.root}" + (" (temporary: deleted when the kernel stops, nothing is kept)" if args.temp else ""))
+    print(f"  http     http://{args.host}:{args.port}"
+          + (f" (token made for this start: {made_token}; --token or $ADMET_AGENT_TOKEN chooses it)" if made_token else ""))
+    print(f"  gui      {gui}")
+    print(f"  log      {log_file}")
+    print(f"  budget   {limits}")
+    print("Ctrl+C stops it")
 
-    resolved = AdmetHome.resolve(home).ensure()
-    rig = resolved.rig()
-    print(f"rig: {resolved.rig_path}")
-    for key in sorted(rig):
-        value = rig[key]
-        size = f"{len(value)} entries" if isinstance(value, (dict, list)) else str(value)
-        print(f"  {key}: {size}")
-    if not rig:
-        print("  nothing kept yet")
-    return 0
+
+def instruments(service: Any) -> list[str]:
+    """The instruments there to open, named: Basler cameras and Fluigent instruments; nothing is opened or held."""
+    engine = service.engine("acquisition")
+    found = []
+    with contextlib.suppress(Exception):
+        if cameras := engine.camera.preflight().camera_count:
+            found.append(f"{cameras} Basler camera(s)")
+    with contextlib.suppress(Exception):
+        if fluigent := len(engine.hardware.detect_instruments()):
+            found.append(f"{fluigent} Fluigent instrument(s)")
+    return found
+
+
+def _front(args: argparse.Namespace, agent: Any, home: Any) -> int:
+    """What the main thread runs while the kernel serves: the control window, the analyze page, or a wait for Ctrl+C."""
+    if args.gui == "control":
+        from admet.ui.app import run_desktop
+
+        return run_desktop(agent.service, simulated=args.simulated)
+    if args.gui == "analyze":
+        return run_analyze_server(args.host, args.analyze_port, home=str(home.root))
+    import time
+
+    while True:
+        time.sleep(1)
 
 
 def analyze_registry(home: str | None = None, data: str | None = None):
@@ -240,8 +222,8 @@ def analyze_registry(home: str | None = None, data: str | None = None):
     return store
 
 
-def run_analyze_server(host: str, port: int, *, data: str | None = None, home: str | None = None) -> int:
-    """One server for every browser that connects; each visit gets its own view of one registry."""
+def run_analyze_server(host: str, port: int, *, home: str | None = None) -> int:
+    """One server for every browser that connects; each visit gets its own view of the home's registry."""
     from nicegui import ui
 
     from admet.engines import create_engine_registry
@@ -250,7 +232,7 @@ def run_analyze_server(host: str, port: int, *, data: str | None = None, home: s
     from admet.workflows import create_analyze_workflow
 
     quiet_aborted_requests()
-    store = analyze_registry(home, data)
+    store = analyze_registry(home)
     registry = create_engine_registry("analyze")
 
     def root() -> None:
@@ -296,23 +278,6 @@ def _finish_running_analyses() -> None:
             SHUTDOWN.now.set()
             analyze_process.stop_all(now=True)
             print("stopping now; saving the files already finished")
-
-
-def _attempt(call: Any) -> int:
-    """Run something that can refuse, and report the refusal as the answer."""
-    try:
-        return _print(call())
-    except Exception as exc:
-        print(
-            json.dumps({"error": type(exc).__name__, "message": str(exc)}, indent=2),
-            file=sys.stderr,
-        )
-        return 1
-
-
-def _print(payload: Any) -> int:
-    print(json.dumps(payload, default=str, indent=2))
-    return 0
 
 
 if __name__ == "__main__":

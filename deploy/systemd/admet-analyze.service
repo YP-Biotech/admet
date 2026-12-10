@@ -11,7 +11,7 @@ User=@USER@
 Group=@GROUP@
 Environment=ADMET_HOME=@ADMET_HOME@
 WorkingDirectory=@CHECKOUT@
-ExecStart=@CHECKOUT@/.venv/bin/admet analyze --host @HOST@ --port @PORT@@DATA_ARG@
+ExecStart=@CHECKOUT@/.venv/bin/admet analyze --host @HOST@ --port @PORT@
 Restart=on-failure
 RestartSec=5
 # The server and the rig come first; an analysis runs lower still in its own process.

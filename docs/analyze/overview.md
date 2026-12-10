@@ -9,14 +9,13 @@ it in a browser. It reads recorded data only and never touches the rig.
 ```bash
 uv run --extra analyze admet analyze                      # every interface, port 8080
 uv run --extra analyze admet analyze --port 9000
-uv run --extra analyze admet analyze --host 127.0.0.1 --data /srv/admet/runs
+uv run --extra analyze admet analyze --host 127.0.0.1 --home /srv/admet
 ```
 
 | Option | Default | Meaning |
 |---|---|---|
 | `--host` | `0.0.0.0` | Address to listen on; the default is every interface |
 | `--port` | `8080` | Port to listen on |
-| `--data` | none | Another folder to watch beside the home's data folder: the export folder on the server, the microscope's folder; archives of runs dropped into it are taken in |
 | `--home` | `ADMET_HOME` or `~/.admet` | The admet home whose data folder is watched and whose `analyze/` room holds the registry and the results |
 
 Analyze watches the home's data folder from the start, so every run the rig
@@ -80,16 +79,16 @@ Label what you collected with the sample's id: rename the folder the microscope
 writes so that its name holds the id, anywhere in it, in any case, with the parts
 joined by `-`, `_`, `.`, a space or nothing, the replicate as `r2` or `rep2`:
 `K7Q-03-r2_set101.2026-11-26-14-03-11`, `k7q_03_rep2`. Watch the folder the
-microscope writes into (`--data`, or **Add folder…** on 1. Files) and every folder of
+microscope writes into (**Add folder…** on 1. Files) and every folder of
 images named with an id is listed by itself and put into the sample of that id,
 in the condition of its video, when the video is there. Put elsewhere or taken out
 by hand, it stays where you put it. A folder with an id no run has is a sample of
 its own until that run's video arrives.
 
 Runs reach the server through its export folder, or, when the rig cannot reach
-it, as an archive (`admet export --tar` on the rig): drop the `.tar` into a
-watched folder and the next scan unpacks it there, once, and lists its runs. The
-archive is left as it is.
+it, as a `.tar` archive of run folders (each `<run id>/` with its videos and its
+`run.db`): drop the `.tar` into a watched folder and the next scan unpacks it there,
+once, and lists its runs. The archive is left as it is.
 
 ## Generation conditions
 

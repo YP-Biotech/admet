@@ -1,4 +1,4 @@
-"""admet agent: the rig run from another computer on the local network, one script at a time.
+"""The kernel behind admet serve: the rig run from another computer on the local network, one script at a time.
 
 A job is a Python script sent over HTTP. It runs inside the agent with the rig's ADMET service in
 hand (``service``), a folder of its own for what it writes (``out``), ``check()`` to stop early when
@@ -57,7 +57,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 log = logging.getLogger(__name__)
 
-CHANNELS = {0: "oil", 1: "m1", 2: "m2"}          # sensor index -> its name in --budget
+CHANNELS = {0: "oil", 1: "m1", 2: "m2"}          # sensor index -> its name in the budget
 DEFAULT_BUDGET = {"oil": 4000.0, "m1": 700.0, "m2": 700.0}
 OUTPUT_LINES = 2000                               # lines of a job's output kept
 CONSOLE_LINES = 1000                              # lines waiting for the console before more are dropped
@@ -483,8 +483,8 @@ class Agent:
     # -- jobs ------------------------------------------------------------------------------------
     def submit(self, script: str, name: str = "") -> Job:
         if self.budget.tripped:
-            raise RuntimeError(f"the liquid budget is spent on {', '.join(self.budget.tripped)}; restart the agent "
-                               f"with a new --budget once the reservoirs are refilled")
+            raise RuntimeError(f"the liquid budget is spent on {', '.join(self.budget.tripped)}; restart admet serve "
+                               f"once the reservoirs are refilled")
         job_id = f"{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:6]}"
         job = Job(job_id, name or job_id, script, self.jobs_dir / job_id)
         job.folder.mkdir(parents=True)
@@ -1237,6 +1237,6 @@ def parse_budget(text: str) -> dict[str, float]:
     for part in filter(None, (p.strip() for p in str(text or "").split(","))):
         name, _, value = part.partition("=")
         if name.strip() not in limits:
-            raise ValueError(f"--budget names oil, m1 and m2, not {name.strip()!r}")
+            raise ValueError(f"a budget names oil, m1 and m2, not {name.strip()!r}")
         limits[name.strip()] = float(value)
     return limits

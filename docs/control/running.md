@@ -144,21 +144,9 @@ what analyze reads: nothing in it points outside it, so a folder copied elsewher
 whole, and the file is left whole on its own, so a copy of it, or analyze reading it
 from a network share, sees everything.
 
-For a server the rig cannot reach, put the finished runs into one archive, copy it
-over, and let analyze take it in:
-
-```bash
-admet export --tar runs.tar                       # every finished run
-admet export --tar k7q.tar --run 20261126_140000_k7q_03 --run 20261126_141500_k7q_04
-```
-
-To read a finished run in another program, write its sealed record and timeline out
-as a JSON and a CSV file:
-
-```bash
-admet export-run data/runs/20261118_183000_oil_3              # run.json and run.csv in the run folder
-admet export-run data/runs/20261118_183000_oil_3 --into out/  # or elsewhere
-```
+For a server the rig cannot reach, copy the finished runs' folders over as they are, or
+as one `.tar` archive of them, and let analyze take them in; see
+[Export](#export) for the page that sends them.
 
 A recording started by hand, outside a protocol, is a run folder too.
 The step videos are encoded once the run is over, one after another, so no encode

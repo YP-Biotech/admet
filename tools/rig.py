@@ -1,4 +1,4 @@
-"""Talk to `admet agent` on the rig: run a script there, follow it, fetch what it wrote.
+"""Talk to `admet serve` on the rig: run a script there, follow it, fetch what it wrote.
 
     export ADMET_RIG_URL=http://192.168.1.50:8765 ADMET_RIG_TOKEN=...
     uv run python tools/rig.py session etrack            # a new session folder: rig_jobs/etrack_<time>/

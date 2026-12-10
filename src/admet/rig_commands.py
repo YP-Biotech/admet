@@ -41,7 +41,7 @@ class Context:
     check: Callable[[], None] = lambda: None
     budget: Any = None
     wait_for_user: Callable[..., bool] = _ask
-    simulated: bool = False                   # simulated fluidics for every command (admet agent --simulated)
+    simulated: bool = False                   # simulated fluidics for every command (admet serve --simulated)
 
 
 def bind(context: Context) -> SimpleNamespace:

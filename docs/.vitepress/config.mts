@@ -67,6 +67,7 @@ export default defineConfig({
           { text: 'Command line', link: '/reference/cli' },
           { text: 'Python API', link: '/reference/python-api' },
           { text: 'Development', link: '/reference/development' },
+          { text: 'The 0.3 kernel', link: '/dev/kernel' },
         ],
       },
     ],
