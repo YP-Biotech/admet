@@ -6,32 +6,21 @@ from pathlib import Path
 from typing import Any
 
 from admet.core.engine import ParamKind
-from admet.ui.analyze_filters import FILTER_FIELDS, FILTER_KINDS
+from admet.ui.analyze_gating import GATING_COLUMN_LABELS, GATING_FIELDS, GATING_KINDS
 
-# The settings a file can carry, in the order their columns go: the field, its label, its kind, the
-# engines it applies to. Each is a column of the Analyse table when chosen, with a value in its header
-# that lands on every ticked file.
+# The settings that change what an engine detects and measures, in the order their columns go: the field,
+# its label, its kind, the engines it applies to. Each is a column of the Analyse table when chosen, with
+# a value in its header that lands on every ticked file. What is applied when the rows are read is gating
+# (see analyze_gating), on 3. Gating.
 SETTING_FIELDS: tuple[tuple[str, str, ParamKind, tuple[str, ...]], ...] = (
     ("microns_per_pixel", "µm/px", ParamKind.FLOAT, ("opencv", "cellpose")),
     ("fps", "FPS", ParamKind.FLOAT, ("opencv",)),
-    ("channel_width_um", "Channel width, µm", ParamKind.FLOAT, ("opencv",)),
     ("start_frame", "First frame", ParamKind.INTEGER, ("opencv",)),
     ("end_frame", "Last frame", ParamKind.INTEGER, ("opencv",)),
     ("k_sigma", "Threshold, × noise", ParamKind.FLOAT, ("opencv",)),
     ("satellite_px", "Satellite size, px", ParamKind.INTEGER, ("opencv",)),
     ("min_area", "Min droplet area, px²", ParamKind.FLOAT, ("opencv",)),
-    ("skip_left_pct", "Skip left, %", ParamKind.FLOAT, ("opencv",)),
-    ("skip_right_pct", "Skip right, %", ParamKind.FLOAT, ("opencv",)),
-    ("gate_pct", "Gate, %", ParamKind.FLOAT, ("opencv",)),
-    ("exposure_us", "Exposure, µs", ParamKind.FLOAT, ("opencv",)),
-    ("camera_fps", "Camera fps", ParamKind.FLOAT, ("opencv",)),
-    ("blur_share", "Blur share", ParamKind.FLOAT, ("opencv",)),
-    ("frame_limit", "Image limit", ParamKind.INTEGER, ("cellpose",)),
-    ("detect_inclusions", "Detect inclusions", ParamKind.BOOLEAN, ("cellpose",)),
-    ("slide_height_um", "Slide height, µm", ParamKind.FLOAT, ("cellpose",)),
 )
-# The Filter table's columns: the same filters for every engine (see analyze_filters).
-FILTER_COLUMN_LABELS: dict[str, str] = {name: label for name, label, _kind, _default in FILTER_FIELDS}
 MASS_EDIT_FIELDS = SETTING_FIELDS
 # The columns the Analyse table can show, in order: every setting, and two read-only summaries.
 ANALYSE_COLUMN_LABELS: dict[str, str] = {**{field: label for field, label, _kind, _applies in SETTING_FIELDS},
@@ -211,18 +200,18 @@ def wire_results_table(table: Any, on_change: Any, html_fields: tuple[str, ...],
 
 
 STATUS_TITLES = {"new": "not run", "running": "running", "done": "analysed", "stale": "settings changed since",
-                 "filter": "filters changed since the summary"}
-# A row's tint: analyse (red, on 2. Analyse), filter (yellow, on 3. Filter), done (green), running.
-RUN_STATES = ("analyse", "filter", "done", "running")
+                 "gating": "gating changed since the summary"}
+# A row's tint: analyse (red, on 2. Analyse), gating (yellow, on 3. Gating), done (green), running.
+RUN_STATES = ("analyse", "gating", "done", "running")
 RUN_TITLES = {"analyse": "Run analyses it: never run, or its detection changed since",
-              "filter": "Apply recomputes its summary from the stored detections: a filter changed since",
+              "gating": "Apply recomputes its summary from the stored rows: its gating changed since",
               "done": "up to date", "running": "running"}
 # Every cell of a file's row carries its state as a class, so the whole row is tinted; a condition's line is not.
 CELL_CLASS = "props.row.kind === 'condition' ? 'cond-cell' : (props.row.state ? 'run-' + props.row.state : '')"
 
 
 def status_html(status: str, when: str = "") -> str:
-    """A dot for a file's state on 2. Analyse: grey not run, blue running, green done, amber stale or filters to apply."""
+    """A dot for a file's state on 2. Analyse: grey not run, blue running, green done, amber stale or gating to apply."""
     title = STATUS_TITLES.get(status, status) + (f", {when}" if when else "")
     return f'<span class="dot dot-{status}" title="{title}"></span>'
 
@@ -300,35 +289,40 @@ def wire_analyse_table(table: Any, on_change: Any, fields) -> None:
     table.on("matrix-change", on_change)
 
 
-def filter_columns() -> list[dict[str, Any]]:
-    """The Filter table's columns: Use, the sample, the file, every filter, then its status."""
+def gating_columns() -> list[dict[str, Any]]:
+    """The Gating table's columns: Use, the sample, the file, every gating setting, then its status."""
     columns = [
         {"name": "active", "label": "Use", "field": "active", "align": "center"},
         {"name": "sample_id", "label": "Sample", "field": "sample_id", "align": "left"},
         {"name": "source", "label": "File", "field": "source", "align": "left"},
     ]
-    columns += [{"name": name, "label": label, "field": name, "align": "left"} for name, label in FILTER_COLUMN_LABELS.items()]
+    columns += [{"name": name, "label": label, "field": name, "align": "left"} for name, label in GATING_COLUMN_LABELS.items()]
     columns.append({"name": "status", "label": "Status", "field": "status", "align": "left"})
     return columns
 
 
-def filter_row(row: Any, filters: dict[str, Any], *, status: str, analyzed: str = "", state: str = "") -> dict[str, Any]:
-    """An analysed sample's row of the Filter table: its filters as cells, and STATE, what Apply will do."""
+def gating_row(row: Any, read: dict[str, Any], *, status: str, analyzed: str = "", state: str = "") -> dict[str, Any]:
+    """An analysed sample's row of the Gating table: its gating settings as cells, the values READ applies when
+    its rows are read (None and "<field>_applies" False where its engine has none), and STATE, what Apply
+    will do."""
     cells: dict[str, Any] = {
-        "uid": row.uid, "kind": "file", "state": state, "active": row.to_filter, "sample_id": row.rep, "auto": "",
+        "uid": row.uid, "kind": "file", "state": state, "active": row.to_gate, "sample_id": row.rep, "auto": "",
         "source": Path(row.source_path).name or row.source_path, "engine": row.engine,
         "status": status_html(status, analyzed),
     }
-    for name, kind in FILTER_KINDS.items():
-        value = filters.get(name)
-        cells[name] = bool(value) if kind is ParamKind.BOOLEAN else _number(value)
-        cells[f"{name}_applies"] = True
+    for name, _label, kind, applies in GATING_FIELDS:
+        takes = row.engine in applies
+        value = read.get(name) if takes else None
+        if value is None and takes:
+            value = row.settings.get(name)
+        cells[name] = (bool(value) if kind is ParamKind.BOOLEAN else _number(value)) if takes else None
+        cells[f"{name}_applies"] = takes
     return cells
 
 
-def wire_filter_table(table: Any, on_change: Any) -> None:
-    """Each filter column edits per row, a tick per row says whether Apply takes it; the headers' controls
-    are NiceGUI elements, added by the view into the header-cell slots."""
+def wire_gating_table(table: Any, on_change: Any) -> None:
+    """Each gating column edits per row, dimmed where the row's engine has no such setting; a tick per row says
+    whether Apply takes it. The headers' controls are NiceGUI elements, added by the view into the slots."""
     table.add_slot("body-cell-active", _bool_cell_slot("active", applies="props.row.kind !== 'condition'"))
     table.add_slot("body-cell-sample_id", f"""
     <q-td :props="props" :class="props.row.kind === 'condition' ? 'cond-cell' : 'sample-cell ' + ({CELL_CLASS})">
@@ -343,7 +337,7 @@ def wire_filter_table(table: Any, on_change: Any) -> None:
     table.add_slot("body-cell-status", f"""
     <q-td :props="props" :class="{CELL_CLASS}"><div v-html="props.row.status"></div></q-td>
     """)
-    for name, kind in FILTER_KINDS.items():
+    for name, kind in GATING_KINDS.items():
         if kind is ParamKind.BOOLEAN:
             table.add_slot(f"body-cell-{name}", _bool_cell_slot(name, applies=f"props.row.{name}_applies"))
         else:
@@ -352,31 +346,25 @@ def wire_filter_table(table: Any, on_change: Any) -> None:
     table.on("matrix-change", on_change)
 
 
-def filter_field_kind(field: str) -> ParamKind | None:
-    return FILTER_KINDS.get(field)
+def gating_field_kind(field: str) -> ParamKind | None:
+    return GATING_KINDS.get(field)
 
 
-def apply_filter_setting(rows: list[Any], field: str, value: Any) -> list[Any]:
-    """Set one filter on every row ticked on 3. Filter; the rows that changed."""
-    kind = FILTER_KINDS.get(field)
-    if kind is None:
+def apply_gating_setting(rows: list[Any], field: str, value: Any) -> list[Any]:
+    """Set one gating setting on every row ticked on 3. Gating whose engine takes it; the rows that changed."""
+    spec = next((item for item in GATING_FIELDS if item[0] == field), None)
+    if spec is None:
         return []
+    _field, _label, kind, applies = spec
     changed = []
     for row in rows:
-        if not (row.active and row.to_filter):
+        if not (row.active and row.to_gate) or row.engine not in applies:
             continue
-        new = cast_filter_value(kind, value)
-        if row.filters.get(field) != new:
-            row.filters[field] = new
+        new = cast_matrix_value(kind, value)
+        if row.settings.get(field) != new:
+            row.settings[field] = new
             changed.append(row)
     return changed
-
-
-def cast_filter_value(kind: ParamKind, value: Any) -> Any:
-    """A filter's value typed: a size bound left empty is None, no bound."""
-    if kind is ParamKind.BOOLEAN:
-        return bool(value)
-    return _number(value)
 
 
 def setting_key(field: str, engine: str) -> str:

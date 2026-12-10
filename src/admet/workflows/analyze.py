@@ -4,7 +4,7 @@ from .model import EditorSpec, SettingsSpec, Stage, StageAction, StageInstructio
 
 
 def create_analyze_workflow() -> Workflow:
-    """Four steps: pick the runs, set how each is analysed and run, filter what is worked with, view the results."""
+    """Four steps: pick the runs, set how each is analysed and run, gate what is counted, view the results."""
     return Workflow(
         workflow_id="analyze",
         label="Analysis",
@@ -38,8 +38,8 @@ def create_analyze_workflow() -> Workflow:
                     StageInstruction("Fill in µm/px and FPS for every ticked file: the red cells are missing.",
                                      guard="not targets_ready"),
                     StageInstruction("Run analyses every red ticked file: never run, or its detection changed since; "
-                                     "a green one is done. The engines detect and measure only; what is kept is "
-                                     "chosen on 3. Filter. Select a file to crop it or change its detection."),
+                                     "a green one is done. The engines detect and measure only; what is counted is "
+                                     "chosen on 3. Gating. Select a file to crop it or change its detection."),
                 ),
                 settings_panel=SettingsSpec("matrix", title="Ticked files"),
                 actions=(
@@ -49,31 +49,32 @@ def create_analyze_workflow() -> Workflow:
                 editor=EditorSpec("file_editor"),
             ),
             Stage(
-                "filter",
-                "3. Filter",
-                description="What is worked with, out of the raw detections.",
+                "gating",
+                "3. Gating",
+                description="What is counted, out of the stored rows.",
                 instruction_cards=(
                     StageInstruction("Nothing analysed yet. Run the ticked files on 2. Analyse.",
                                      guard="not has_analysed"),
-                    StageInstruction("Each analysed sample's filters are plain ranges on what was measured: whole "
-                                     "objects only, a size window, and circularity and brightness when ticked. A "
-                                     "yellow row's filters changed since its summary: Apply recomputes it from the "
-                                     "stored detections, with no new detection. Select a sample to see what is kept."),
+                    StageInstruction("Gating is applied when the stored rows are read, never by a new run: a video's "
+                                     "skipped ends, gate, blur and channel width; an image folder's image limit, "
+                                     "inclusions, slide height and the corrections made by hand. A yellow row's "
+                                     "gating changed since its summary: Apply recomputes it from the stored rows. "
+                                     "Select a sample to see what is counted."),
                 ),
                 settings_panel=SettingsSpec("matrix", title="Analysed samples"),
                 actions=(
-                    StageAction("Apply", "apply_filters", guard="has_analysed", completes=True),
+                    StageAction("Apply", "apply_gating", guard="has_analysed", completes=True),
                 ),
-                editor=EditorSpec("filter_editor"),
+                editor=EditorSpec("gating_editor"),
             ),
             Stage(
                 "results",
                 "4. Results",
-                description="What the analysis found, as filtered.",
+                description="What the analysis found, as gated.",
                 instruction_cards=(
                     StageInstruction("Nothing analysed yet. Run the ticked files on 2. Analyse.",
                                      guard="not has_results"),
-                    StageInstruction("View only: the kept objects' numbers, as filtered on 3. Filter. Export takes "
+                    StageInstruction("View only: the counted objects' numbers, as gated on 3. Gating. Export takes "
                                      "the ticked files' results."),
                 ),
                 settings_panel=SettingsSpec("results", title="Per file"),
