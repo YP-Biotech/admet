@@ -10,20 +10,30 @@ example.
 ## The command line
 
 ```
-admet serve [--gui control|analyze] [--home H] [--host] [--port] [--token]
-            [--simulated] [--temp] [--keep-videos] [--budget]
+admet serve [--gui control|analyze] [--home H] [--host] [--port] [--token] [--simulated] [--temp]
 admet control   = admet serve --gui control
 admet analyze   = admet serve --gui analyze
 admet <command> [args] [--rig URL]     one shot on a kernel, prints the result
 admet install-sdk
 ```
 
-`serve` starts the kernel with the console on stdin/stdout and HTTP; with
-hardware (or `--simulated`) the rig commands are available, without it the
-kernel is an analysis service. `--gui` attaches a window. A one-shot `admet
-<command>` talks to a running kernel (local, or `--rig`), else starts one in
-process for that command. Removed: `describe`, `rig`, `export`, `export-run`;
-`agent` is `serve`.
+`serve` starts the kernel with the console on stdin/stdout and HTTP, and says
+at start exactly what it serves: `rig` (a camera and fluidics opened, or
+`--simulated`) or `analysis only` (no instruments), the home, the address and
+whether the home is temporary. `--gui` attaches a window in the same process.
+A one-shot `admet <command>` talks to a running kernel (local, or `--rig`),
+else starts one in process for that command. No aliases: `agent`, `describe`,
+`rig`, `export` and `export-run` are gone.
+
+Nothing about a run is a `serve` option. The liquid budget is set in `setup`
+(and `set budget` on a running kernel) and kept with the session; whether a
+video is kept after its analysis is an option of `analyse` and of the analysis
+settings, not of the kernel.
+
+`--home` is the folder the kernel works in (data/runs, control/agent.db,
+agent/jobs; default `ADMET_HOME` or `~/.admet`); `--host` is the network
+interface HTTP listens on (`127.0.0.1` for this machine only, `0.0.0.0` for
+the network).
 
 ## Packages
 
