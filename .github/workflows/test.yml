@@ -2,9 +2,9 @@ name: Tests
 
 on:
   push:
-    branches: [master]
+    branches: [master, "v0.*"]
   pull_request:
-    branches: [master]
+    branches: [master, "v0.*"]
 
 # A newer push to the same branch supersedes the runs still queued for it.
 concurrency:
