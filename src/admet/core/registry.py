@@ -160,12 +160,12 @@ class Registry:
     def add_source(self, path: str | Path, *, engine: str = "", sample_id: str = "", run: str | Path | None = None,
                    settings: dict[str, Any] | None = None, protocol: str = "", run_time: str = "",
                    replicate: int | None = None, condition: str = "", note: str = "",
-                   sample_code: str = "", gates: dict[str, Any] | None = None) -> dict[str, Any] | None:
+                   sample_code: str = "") -> dict[str, Any] | None:
         """Know a file; None when it was known already. SAMPLE_ID empty means the name is built;
         CONDITION is the generation condition the file starts in, the one its run was planned with;
-        SAMPLE_CODE the id of the sample it is of (K7Q-03-r2), from its run or its folder's name; GATES
-        the rules its summary is made with. An image folder from no run, with no sample's id in its
-        name, is a sample of its own, named after the folder."""
+        SAMPLE_CODE the id of the sample it is of (K7Q-03-r2), from its run or its folder's name. An
+        image folder from no run, with no sample's id in its name, is a sample of its own, named after
+        the folder."""
         source = Path(path).expanduser().resolve()
         record = self.read()
         if any(_canonical(entry.get("path")) == str(source) for entry in record["sources"] if isinstance(entry, dict)):
@@ -177,7 +177,7 @@ class Registry:
                  "cache_policy": "use", "active": True, "settings": dict(settings or {}),
                  "run": str(Path(run).resolve()) if run else "", "protocol": protocol, "run_time": run_time,
                  "replicate": replicate, "condition": str(condition or "").strip(), "note": str(note or ""),
-                 "sample_code": str(sample_code or ""), "gates": dict(gates or {}), "added_at": _now()}
+                 "sample_code": str(sample_code or ""), "added_at": _now()}
         record["sources"].append(entry)
         self.write(record)
         return dict(entry)

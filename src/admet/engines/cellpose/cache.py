@@ -32,6 +32,10 @@ class Cache:
             return False
         return (self.cache_dir / f"{self._get_cache_key(source_filename)}.npz").exists()
 
+    def has_frame(self, source_filename: str) -> bool:
+        """Whether the frame was saved here, whatever config it was saved with."""
+        return (self.cache_dir / f"{self._get_cache_key(source_filename)}.npz").exists()
+
     def load_frame(self, source_filename: str) -> dict[str, Any]:
         cache_key = self._get_cache_key(source_filename)
         cache_file = self.cache_dir / f"{cache_key}.npz"

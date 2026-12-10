@@ -4,15 +4,15 @@ from .model import EditorSpec, SettingsSpec, Stage, StageAction, StageInstructio
 
 
 def create_analyze_workflow() -> Workflow:
-    """Three steps: pick the files, set each up and run, view what was found."""
+    """Four steps: pick the runs, set how each is analysed and run, filter what is worked with, view the results."""
     return Workflow(
         workflow_id="analyze",
         label="Analysis",
         stages=(
             Stage(
                 "files",
-                "1. Files",
-                description="The files to analyse.",
+                "1. Runs",
+                description="The runs to analyse.",
                 instruction_cards=(
                     StageInstruction("Add a folder of runs (a data or export folder), or single videos and image "
                                      "folders, to analyse.", guard="not has_matrix_rows"),
@@ -20,7 +20,7 @@ def create_analyze_workflow() -> Workflow:
                                      "images and live QC. Tick Use on the ones to take on; put an image folder "
                                      "into its sample from the picker. Then go to 2. Analyse."),
                 ),
-                settings_panel=SettingsSpec("matrix", title="Files"),
+                settings_panel=SettingsSpec("matrix", title="Runs"),
                 actions=(
                     StageAction("Add folder…", "browse_folder"),
                     StageAction("Add files…", "browse_source", variant="secondary"),
@@ -32,15 +32,14 @@ def create_analyze_workflow() -> Workflow:
                 "analyse",
                 "2. Analyse",
                 action="analyze",
-                description="Set each file up and run.",
+                description="How each file is analysed: its engine's detection and measurement.",
                 instruction_cards=(
-                    StageInstruction("No files ticked. Tick Use on 1. Files.", guard="not has_targets"),
+                    StageInstruction("No files ticked. Tick Use on 1. Runs.", guard="not has_targets"),
                     StageInstruction("Fill in µm/px and FPS for every ticked file: the red cells are missing.",
                                      guard="not targets_ready"),
-                    StageInstruction("Run does what each ticked row's colour says: red is analysed (never run, or "
-                                     "its detection changed since), yellow has its gates applied to the stored "
-                                     "objects (a gate changed since its last summary), green is left as it is. "
-                                     "Select a file to crop it, change its detection or its gates."),
+                    StageInstruction("Run analyses every red ticked file: never run, or its detection changed since; "
+                                     "a green one is done. The engines detect and measure only; what is kept is "
+                                     "chosen on 3. Filter. Select a file to crop it or change its detection."),
                 ),
                 settings_panel=SettingsSpec("matrix", title="Ticked files"),
                 actions=(
@@ -50,13 +49,32 @@ def create_analyze_workflow() -> Workflow:
                 editor=EditorSpec("file_editor"),
             ),
             Stage(
+                "filter",
+                "3. Filter",
+                description="What is worked with, out of the raw detections.",
+                instruction_cards=(
+                    StageInstruction("Nothing analysed yet. Run the ticked files on 2. Analyse.",
+                                     guard="not has_analysed"),
+                    StageInstruction("Each analysed sample's filters are plain ranges on what was measured: whole "
+                                     "objects only, a size window, and circularity and brightness when ticked. A "
+                                     "yellow row's filters changed since its summary: Apply recomputes it from the "
+                                     "stored detections, with no new detection. Select a sample to see what is kept."),
+                ),
+                settings_panel=SettingsSpec("matrix", title="Analysed samples"),
+                actions=(
+                    StageAction("Apply", "apply_filters", guard="has_analysed", completes=True),
+                ),
+                editor=EditorSpec("filter_editor"),
+            ),
+            Stage(
                 "results",
-                "3. Results",
-                description="What the analysis found.",
+                "4. Results",
+                description="What the analysis found, as filtered.",
                 instruction_cards=(
                     StageInstruction("Nothing analysed yet. Run the ticked files on 2. Analyse.",
                                      guard="not has_results"),
-                    StageInstruction("View only. Export takes the ticked files' results."),
+                    StageInstruction("View only: the kept objects' numbers, as filtered on 3. Filter. Export takes "
+                                     "the ticked files' results."),
                 ),
                 settings_panel=SettingsSpec("results", title="Per file"),
                 actions=(

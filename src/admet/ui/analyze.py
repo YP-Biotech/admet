@@ -30,30 +30,33 @@ from admet.engines.cellpose.metadata import pixel_size_um
 from admet.engines.opencv.blur import blur_px
 from admet.engines.opencv.settings import OPENCV_SETTINGS
 from admet.ui import theme
-from admet.ui.analyze_gates import (
-    CLASS_LABELS,
-    GATES,
-    classify_one,
-    exclude_like,
-    gates_key,
-    include_like,
-    normalize_gates,
+from admet.ui.analyze_filters import (
+    FILTER_FIELDS,
+    REASON_LABELS,
+    REASONS,
+    filter_settings,
+    filters_key,
+    judge,
     object_properties,
-    properties_text,
-    rule_matches,
-    rule_text,
+    size_window,
 )
 from admet.ui.analyze_matrix import (
     ANALYSE_COLUMN_LABELS,
     DEFAULT_ANALYSE_FIELDS,
+    FILTER_COLUMN_LABELS,
     analyse_columns,
     analyse_condition_row,
     analyse_fields,
     analyse_row,
+    apply_filter_setting,
     apply_setting,
+    cast_filter_value,
     cast_matrix_value,
     condition_row,
     files_columns,
+    filter_columns,
+    filter_field_kind,
+    filter_row,
     matrix_field_kind,
     results_columns,
     results_condition_row,
@@ -62,6 +65,7 @@ from admet.ui.analyze_matrix import (
     unassigned_row,
     wire_analyse_table,
     wire_files_list,
+    wire_filter_table,
     wire_results_table,
 )
 from admet.ui.analyze_results import (
@@ -89,6 +93,7 @@ from admet.ui.analyze_results import (
     run_label,
     stale_window,
     runs_charts,
+    size_histogram_chart,
     write_summary,
     zip_bytes,
 )
@@ -116,11 +121,13 @@ class MatrixRow:
     engine: str
     sample_id: str
     cache_policy: str = "use"
-    active: bool = True                # ticked on 1. Files: goes on to the stages after it
+    active: bool = True                # ticked on 1. Runs: goes on to the stages after it
     to_run: bool = True                # ticked on 2. Analyse: in the run
-    plotted: bool = True               # ticked on 3. Results: its analysis in the plots and the export
-    live_plotted: bool = True          # ticked on 3. Results: the live QC of this video in the plots and the export
+    to_filter: bool = True             # ticked on 3. Filter: Apply recomputes its summary
+    plotted: bool = True               # ticked on 4. Results: its analysis in the plots and the export
+    live_plotted: bool = True          # ticked on 4. Results: the live QC of this video in the plots and the export
     settings: dict[str, Any] = field(default_factory=dict)
+    filters: dict[str, Any] = field(default_factory=dict)   # the sample's filters (see analyze_filters), plain ranges
     run: str = ""                      # the run folder the file came from, when it did
     protocol: str = ""                 # the run's tag or protocol
     run_time: str = ""                 # when the run began, "2026-11-17 19:30"
@@ -132,7 +139,6 @@ class MatrixRow:
     last_result: str = ""              # the key of the last result made for it, to tell stale from never run
     sample_code: str = ""              # the id of the sample it is of (K7Q-03-r2): from its run, or its folder's name
     matched: bool = False              # an image folder already put into the sample its id names, once
-    gates: dict[str, Any] = field(default_factory=dict)   # the rules its summary is made with (see analyze_gates)
 
     @property
     def name(self) -> str:
@@ -214,9 +220,9 @@ class AnalyzeWorkflowView:
         self._redraw_task: Any = None                   # a plot redraw waiting for the ticks to settle
         self._exporting: Any = None                     # the export being written, if any
         self._stop: Any = None                          # the run in progress: told to stop through it
-        self._picked: dict[str, Any] | None = None      # the object clicked in the editor: its file, frame and values
         self.show_overlay = True
         self.show_stages = False
+        self.show_filter_tiles = False
         self.notice = "Add a folder of runs, or files, to start."
         self.notice_kind = "primary"
         self.action_log: list[str] = ["Analyze UI ready."]
@@ -255,7 +261,7 @@ class AnalyzeWorkflowView:
                 roots = self.store.roots()
                 text = "runs in " + ", ".join(_compact_path(root) for root in roots) if roots else "no folder of runs yet"
                 hint = ui.label(text).classes("muted text-xs root-hint")
-                hint.props["title"] = "\n".join(roots) if roots else "Add folder… on 1. Files"
+                hint.props["title"] = "\n".join(roots) if roots else "Add folder… on 1. Runs"
             with ui.row().classes("items-center gap-2"):
                 ui.button("Rescan", on_click=self._rescan).props("dense no-caps outline")
 
@@ -308,7 +314,8 @@ class AnalyzeWorkflowView:
         # writes to a deleted element. Stages that need them create them again below.
         for key in ("action_progress", "action_progress_text", "log", "frame_image", "frame_caption",
                     "stages", "crop_label", "editor_warnings", "image_preview", "image_image", "image_caption",
-                    "corrections_table", "files_hint", "use_all_boxes", "object_card", "gate_rules"):
+                    "corrections_table", "files_hint", "use_all_boxes", "image_stages", "filter_image",
+                    "filter_caption", "filter_tiles", "filter_counts", "filter_chart"):
             self._refs.pop(key, None)
         self._table_refs = {}
         self._button_refs = []
@@ -382,11 +389,18 @@ class AnalyzeWorkflowView:
                 return 0.0, "no files ticked"
             states = [self._run_state(row) for row in ticked]
             missing = sum(1 for row in ticked if not self._row_ready(row))
-            text = (f"{len(ticked)} ticked · {states.count('analyse')} to analyse · {states.count('gates')} gates to apply"
-                    f" · {states.count('done')} up to date")
+            text = f"{len(ticked)} ticked · {states.count('analyse')} to analyse · {states.count('done')} done"
             if missing:
                 text += f" · {missing} missing µm/px or FPS"
             return states.count("done") / len(ticked), text
+        if stage_id == "filter":
+            analysed = self._analysed()
+            if not analysed:
+                return 0.0, "nothing analysed yet"
+            states = [self._filter_state(row) for row in analysed]
+            return (states.count("done") / len(analysed),
+                    f"{_count(len(analysed), 'sample')} analysed · {states.count('filter')} filters to apply · "
+                    f"{states.count('done')} up to date")
         results, lives = self._results(), self._lives()
         if not results and not lives:
             return 0.0, "nothing analysed yet"
@@ -400,6 +414,8 @@ class AnalyzeWorkflowView:
                 self._render_results_table()
             elif self._stage_id() == "analyse":
                 self._render_analyse_table()
+            elif self._stage_id() == "filter":
+                self._render_filter_table()
             else:
                 self._render_files_table()
 
@@ -413,6 +429,8 @@ class AnalyzeWorkflowView:
             self._render_file_facts()
         elif kind == "file_editor":
             self._render_file_editor()
+        elif kind == "filter_editor":
+            self._render_filter_editor()
         else:
             self._render_results_plots()
 
@@ -468,7 +486,8 @@ class AnalyzeWorkflowView:
             self._refs["log"] = ui.html("").classes("log-text w-full")
 
     def _sync_tables(self) -> None:
-        row_sources = {"files": self._files_rows, "analyse": self._analyse_rows, "results": self._sample_rows}
+        row_sources = {"files": self._files_rows, "analyse": self._analyse_rows, "filter": self._filter_rows,
+                       "results": self._sample_rows}
         for key, tables in self._table_refs.items():
             tables[:] = [table for table in tables if not table.is_deleted]
             source = row_sources.get(key)
@@ -548,6 +567,11 @@ class AnalyzeWorkflowView:
             if table is not None:
                 table.rows = _corrections_rows(target)
                 table.update()
+            stages = self._refs.get("image_stages")
+            if stages is not None:
+                stages.content = self._image_stages_html(target)
+        if target is not None and self._refs.get("filter_image") is not None:
+            self._sync_filter_preview(target)
 
     def _sync_log(self) -> None:
         log = self._refs.get("log")
@@ -596,13 +620,16 @@ class AnalyzeWorkflowView:
             done = bool(self.matrix)
         elif stage_id == "analyse":
             done = bool(ticked) and all(self._run_state(row) == "done" for row in ticked)
+        elif stage_id == "filter":
+            analysed = self._analysed()
+            done = bool(analysed) and all(self._filter_state(row) == "done" for row in analysed)
         else:
             done = bool(self._results())
         if done:
             return StageStatus.COMPLETE
         return StageStatus.ACTIVE if stage_id == self._stage_id() else StageStatus.PENDING
 
-    # -- 1. Files -------------------------------------------------------------------------
+    # -- 1. Runs -------------------------------------------------------------------------
 
     def _render_files_table(self) -> None:
         from nicegui import ui
@@ -719,7 +746,7 @@ class AnalyzeWorkflowView:
         self._sync_action_box()
         self._notify(self._stage_summary(), "primary")
         self._mount_sidebar()
-        self._sync_tables()                              # past 1. Files the row greys out, or comes back
+        self._sync_tables()                              # past 1. Runs the row greys out, or comes back
         if self._stage_id() != "files":
             self._schedule_redraw()                         # the plots follow the ticks, once they settle
 
@@ -896,7 +923,7 @@ class AnalyzeWorkflowView:
         self.store.set_view_setting("current_condition", name)
 
     def _for_results(self) -> list[MatrixRow]:
-        """The files 3. Results lists: listed past 1. Files, grouped by condition in the conditions' order."""
+        """The files 4. Results lists: listed past 1. Runs, grouped by condition in the conditions' order."""
         rows = self._listed()
         order = list(dict.fromkeys(row.condition for row in rows))
         return sorted(rows, key=lambda row: order.index(row.condition))
@@ -1030,7 +1057,7 @@ class AnalyzeWorkflowView:
             self._render_analyse_headers(table)
             table.on("rowClick", self._select_row_event)
             if not self.matrix:
-                ui.label("No files. Add them on 1. Files.").classes("muted text-xs")
+                ui.label("No files. Add them on 1. Runs.").classes("muted text-xs")
 
     def _render_analyse_headers(self, table: Any) -> None:
         """The Use header ticks or clears every file; a setting column's header takes a value for every
@@ -1075,13 +1102,15 @@ class AnalyzeWorkflowView:
 
     def _use_state(self) -> bool | None:
         """What the Use header shows: True when every file is ticked, False when none, None for some.
-        On 1. Files the tick is whether a file goes on; on 2. Analyse whether it is run; on 3. Results
-        whether it is in the plots and the export."""
+        On 1. Runs the tick is whether a file goes on; on 2. Analyse whether it is run; on 3. Filter whether
+        Apply takes it; on 4. Results whether it is in the plots and the export."""
         stage = self._stage_id()
         if stage == "files":
             ticked = [row.active for row in self.matrix]
         elif stage == "analyse":
             ticked = [row.to_run for row in self._listed()]
+        elif stage == "filter":
+            ticked = [row.to_filter for row in self._analysed()]
         else:
             ticked = [row.plotted for row in self._listed()]
         if not ticked or all(ticked):
@@ -1090,7 +1119,7 @@ class AnalyzeWorkflowView:
 
     def _handle_use_all(self, value: bool) -> None:
         stage = self._stage_id()
-        for row in self.matrix if stage == "files" else self._listed():
+        for row in self.matrix if stage == "files" else self._analysed() if stage == "filter" else self._listed():
             self._tick(row, stage, bool(value))
         self._save_matrix()
         self._sync_tables()
@@ -1121,7 +1150,7 @@ class AnalyzeWorkflowView:
     def _analyse_rows(self) -> list[dict[str, Any]]:
         """One row per listed file, under its condition's line, in the samples' order."""
         rows: list[dict[str, Any]] = []
-        listed = {row.uid for row in self._listed()}             # only files ticked on 1. Files go on
+        listed = {row.uid for row in self._listed()}             # only files ticked on 1. Runs go on
         shown = 0
         for condition in self._conditions():
             samples = [s for s in self._samples() if s["condition"] == condition]
@@ -1154,29 +1183,40 @@ class AnalyzeWorkflowView:
                            analyzed=self._analyzed_at(row), state=self._run_state(row))
 
     def _file_status(self, row: MatrixRow) -> str:
-        """Where a file stands on 2. Analyse, for its dot: new, running, done as set up now, gates (its gates
-        changed since its summary), or stale, its detection settings changed since."""
+        """Where a file stands on 2. Analyse, for its dot: new, running, done as set up now, or stale, its
+        detection settings changed since."""
         if self._running and row.uid in self._running_uids:
             return "running"
-        stored = self._stored_result(row)
-        if stored is not None:
-            return "done" if self._gates_current(row, stored) else "gates"
+        if self._stored_result(row) is not None:
+            return "done"
         return "stale" if row.last_result else "new"
 
     def _run_state(self, row: MatrixRow) -> str:
-        """What Run does to a file, which tints its row: "analyse" (red) when it was never run or its detection
-        changed since; "gates" (yellow) when a gate changed since its last summary, so only the summary is made
-        again from the stored objects; "done" (green) when nothing is to do; "running" while it runs."""
+        """What Run does to a file, which tints its row on 2. Analyse: "analyse" (red) when it was never run or
+        its detection changed since; "done" (green) when its result is there; "running" while it runs."""
         status = self._file_status(row)
-        if status in ("new", "stale"):
-            return "analyse"
-        return status
+        return "analyse" if status in ("new", "stale") else status
 
-    @staticmethod
-    def _gates_current(row: MatrixRow, stored: StoredResult) -> bool:
-        """Whether the stored summary was made with the gates the file has now."""
-        applied = stored.applied_gates
-        return applied is not None and gates_key(applied) == gates_key(row.gates)
+    def _filter_state(self, row: MatrixRow) -> str:
+        """What Apply does to an analysed sample, which tints its row on 3. Filter: "filter" (yellow) when its
+        filters changed since its summary was made, or no summary was made yet; "done" (green) otherwise."""
+        stored = self._stored_result(row)
+        if stored is None:
+            return "analyse"
+        applied = stored.applied_filters
+        return "done" if applied is not None and filters_key(applied) == filters_key(self._row_filters(row)) else "filter"
+
+    def _row_filters(self, row: MatrixRow) -> dict[str, Any]:
+        """The sample's filters, every one present; a size window not set yet starts at the main mode ± 25 %
+        of the objects found, and is kept with the sample from then on."""
+        filters = filter_settings(row.filters)
+        if filters["size_min"] is None and filters["size_max"] is None and self._stored_result(row) is not None:
+            result = self._row_result(row, filters=None)
+            window = size_window(list(result.sizes_all)) if result is not None and result.sizes_all else None
+            if window is not None:
+                filters["size_min"], filters["size_max"] = window
+                row.filters = dict(filters)
+        return filters
 
     def _render_file_editor(self) -> None:
         from nicegui import ui
@@ -1234,13 +1274,11 @@ class AnalyzeWorkflowView:
                         ui.label(f"from {analysis['analyzed']}").classes("muted text-xs")
                     ui.checkbox("Show detection stages", value=self.show_stages,
                                 on_change=lambda event: self._toggle_stages(event.value))
-                    ui.label("click a droplet for its properties").classes("muted text-xs")
-                self._refs["object_card"] = ui.column().classes("w-full gap-0")
-                self._sync_object_card(target)
                 self._refs["stages"] = ui.html(self._stages_html(target)).classes("w-full")
                 self._refs["editor_warnings"] = ui.html("").classes("w-full")
                 self._render_timeline(target, frames)
             with ui.column().classes("gap-0 min-w-0 editor-settings"):
+                self._editor_facts(target)
                 ui.label("Detection").classes("muted text-xs font-semibold uppercase")
                 self._slider_editor(target, "skip_left_pct", "Skip left, % (droplets form here)", 0, 90)
                 self._slider_editor(target, "skip_right_pct", "Skip right, %", 0, 90)
@@ -1258,144 +1296,25 @@ class AnalyzeWorkflowView:
                 self._number_editor(target, "channel_width_um", "Channel width, µm")
                 ui.label("A droplet's size is L/w, its length along the channel over this width. Applied "
                          "when read: no new run.").classes("muted text-xs")
-                self._render_gates(target)
 
-    def _render_gates(self, target: MatrixRow) -> None:
-        """The file's gates, beside the stages: each built-in one on or off with its parameter, then the rules
-        made by example, each with a way out. A change tints the row yellow until Run makes the summary again."""
+    def _editor_facts(self, target: MatrixRow) -> None:
+        """What both editors say first: the file's one scale with its origin, and what it holds."""
         from nicegui import ui
 
-        gates = normalize_gates(target.gates)
-        ui.label("Gates").classes("muted text-xs font-semibold uppercase mt-2")
-        for name, label, param, unit in GATES:
-            with ui.row().classes("slider-label-row gate-row w-full items-center no-wrap"):
-                ui.checkbox(label, value=bool(gates[name]["on"]),
-                            on_change=lambda e, n=name: self._set_gate(target, n, "on", bool(e.value))).props(
-                    "dense").classes("gate-switch grow")
-                box = ui.number(value=gates[name][param], min=0, format="%g").props(
-                    "dense borderless input-class=text-right").classes("slider-number")
-                box.on("blur", lambda _e, n=name, p=param, b=box: self._set_gate(target, n, p, _numeric(b.value)))
-                box.on("keydown.enter", lambda _e, n=name, p=param, b=box: self._set_gate(target, n, p, _numeric(b.value)))
-                ui.label(unit).classes("muted text-xs gate-unit")
-        self._refs["gate_rules"] = ui.column().classes("w-full gap-0")
-        self._sync_gate_rules(target)
-        ui.label("Gates choose among the stored objects when Run makes the summary: no new detection. Click a "
-                 "droplet on the frame, then \"Exclude objects like this\", to write a rule from it.").classes(
-            "muted text-xs")
-
-    def _sync_gate_rules(self, target: MatrixRow) -> None:
-        from nicegui import ui
-
-        box = self._refs.get("gate_rules")
-        if box is None or box.is_deleted:
-            return
-        box.clear()
-        with box:
-            for index, rule in enumerate(normalize_gates(target.gates)["rules"]):
-                with ui.row().classes("rule-line w-full items-center no-wrap gap-1"):
-                    ui.label(rule_text(rule)).classes("text-xs grow")
-                    ui.button("×", on_click=lambda _e, k=index: self._drop_rule(target, k)).props(
-                        "dense flat no-caps size=sm")
-
-    def _set_gate(self, target: MatrixRow, name: str, key: str, value: Any) -> None:
-        if value is None:
-            return
-        gates = normalize_gates(target.gates)
-        if gates[name].get(key) == value:
-            return
-        gates[name][key] = value
-        target.gates = gates
-        self._log(f"gates: {target.name} {name} {key} = {value}")
-        self._gates_edited(target)
-
-    def _drop_rule(self, target: MatrixRow, index: int) -> None:
-        gates = normalize_gates(target.gates)
-        if 0 <= index < len(gates["rules"]):
-            del gates["rules"][index]
-        target.gates = gates
-        self._gates_edited(target)
-
-    def _gates_edited(self, target: MatrixRow) -> None:
-        """A gate changed: the row turns yellow, the gate view and the card follow; Run makes the summary."""
-        self._sync_gate_rules(target)
-        self._sync_object_card(target)
-        self._settings_edited(target)
-
-    # -- the object clicked: its properties, and rules by example ---------------------------------------
-
-    def _pick_object(self, target: MatrixRow, frame_id: int, values: dict[str, Any] | None) -> None:
-        self._picked = {"uid": target.uid, "frame": frame_id, "values": values} if values is not None else None
-        self._sync_object_card(target)
-
-    def _picked_object(self, target: MatrixRow) -> tuple[dict[str, Any], str] | None:
-        """The clicked object's properties and its class under the file's gates as they are now."""
-        if not self._picked or self._picked["uid"] != target.uid:
-            return None
-        values = self._picked["values"]
-        stored = self._stored_result(target)
-        if stored is None:
-            return None
-        scale, _fps = self._row_scale(target)
+        facts = _scale_facts(target)
         if target.engine == "opencv":
-            context = (stored.metadata or {})
-            frame = (int(_numeric(context.get("frame_width")) or 0), int(_numeric(context.get("frame_height")) or 0))
-            props = object_properties(values, scale=scale, engine="opencv", frame=frame if frame[0] else None,
-                                      channel_um=_channel_width(target), blur_px=self._blur(target)["smear_px"]
-                                      * self._blur(target)["share"], margin_px=self._gate_margin(target))
+            size = _known_video_size(Path(target.source_path))
+            if size is not None:
+                facts.append(("Frames", f"{size[0]} · {size[1]} × {size[2]} px"))
+            fps = _row_float(target, "fps", 0.0)
+            facts.append(("FPS", f"{fps:g}" if fps else "missing: type it in the table"))
         else:
-            size = (int(_numeric(values.get("image_width")) or 0), int(_numeric(values.get("image_height")) or 0))
-            props = object_properties(values, scale=scale, engine="cellpose", frame=size if size[0] else None,
-                                      margin_px=self._gate_margin(target))
-        result = self._row_result(target, gates=target.gates)
-        report = result.gate_report if result is not None else {}
-        klass = classify_one(props, target.gates, float(report.get("mode") or 0.0),
-                             float(report.get("main_brightness") or 0.0))
-        return props, klass
-
-    def _gate_margin(self, target: MatrixRow) -> float:
-        return float(normalize_gates(target.gates)["whole"]["margin_px"])
-
-    def _sync_object_card(self, target: MatrixRow) -> None:
-        """The card under the frame: the clicked object's properties, its class, and the two rule buttons."""
-        from nicegui import ui
-
-        card = self._refs.get("object_card")
-        if card is None or card.is_deleted:
-            return
-        card.clear()
-        picked = self._picked_object(target)
-        if picked is None:
-            return
-        props, klass = picked
-        with card, ui.column().classes("object-card w-full gap-1"):
-            with ui.row().classes("items-baseline gap-2 no-wrap w-full"):
-                ui.label(f"Droplet {_object_id(self._picked)} · frame {self._picked['frame']}").classes(
-                    "text-xs font-semibold grow")
-                ui.label(CLASS_LABELS.get(klass, klass)).classes(f"text-xs font-semibold object-class-{klass}")
-            for label, value in properties_text(props):
-                with ui.row().classes("facts-row no-wrap gap-2"):
-                    ui.label(label).classes("muted text-xs facts-key")
-                    ui.label(value).classes("text-xs")
-            matched = any(rule_matches(rule, props) for rule in normalize_gates(target.gates)["rules"])
-            with ui.row().classes("gap-2 items-center"):
-                ui.button("Exclude objects like this", on_click=lambda: self._exclude_like(target, props)).props(
-                    "dense no-caps outline size=sm")
-                include = ui.button("Include objects like this", on_click=lambda: self._include_like(target, props)).props(
-                    "dense no-caps outline size=sm")
-                include.set_enabled(matched)
-                ui.label("a rule on its size, brightness and shape, ± 15 %").classes("muted text-xs")
-
-    def _exclude_like(self, target: MatrixRow, props: dict[str, Any]) -> None:
-        target.gates = exclude_like(target.gates, props)
-        self._log(f"gates: {target.name} excludes objects like the one clicked")
-        self._notify("A rule excludes objects like it; Run applies it to the summary.", "primary")
-        self._gates_edited(target)
-
-    def _include_like(self, target: MatrixRow, props: dict[str, Any]) -> None:
-        target.gates = include_like(target.gates, props)
-        self._log(f"gates: {target.name} includes objects like the one clicked again")
-        self._notify("The rules on objects like it are gone; Run applies that to the summary.", "primary")
-        self._gates_edited(target)
+            facts.append(("Images", str(_image_count(Path(target.source_path)))))
+        ui.label("Facts").classes("muted text-xs font-semibold uppercase")
+        for label, value in facts:
+            with ui.row().classes("facts-row no-wrap gap-2"):
+                ui.label(label).classes("muted text-xs facts-key")
+                ui.label(value).classes("text-xs")
 
     def _render_timeline(self, target: MatrixRow, frames: int) -> None:
         """Start–end on one bar and the preview frame on another, to the same scale."""
@@ -1490,23 +1409,9 @@ class AnalyzeWorkflowView:
             if roi is not None:
                 self._set_roi(target, roi)
             else:
-                self._click_frame(target, x0, y0)
+                self._sync_previews()
 
         return handler
-
-    def _click_frame(self, target: MatrixRow, x: int, y: int) -> None:
-        """A click on the frame picks the stored droplet under it, for its properties card."""
-        frame_index = _preview_frame_index(target)
-        analysis = self._stored_analysis(target)
-        if analysis is None or not analysis["rows_path"].is_file():
-            self._pick_object(target, frame_index, None)
-            return
-        raw = analysis["rows_path"]
-        crop = analysis["settings"]
-        dx, dy = (int(crop.get("roi_x") or 0), int(crop.get("roi_y") or 0)) \
-            if crop.get("roi_width") or crop.get("roi_height") else (0, 0)
-        detections = _overlay_index(str(raw), raw.stat().st_mtime, analysis["file_id"])["frames"].get(frame_index, [])
-        self._pick_object(target, frame_index, _detection_at(detections, x - dx, y - dy))
 
     def _set_roi(self, target: MatrixRow, roi: tuple[int, int, int, int] | None) -> None:
         x, y, w, h = roi or (0, 0, 0, 0)
@@ -1590,42 +1495,355 @@ class AnalyzeWorkflowView:
             f'<figure class="stage-tile"><img src="{_png_src(stages["images"][name])}" alt="{html.escape(caption)}">'
             f"<figcaption>{html.escape(caption)}</figcaption></figure>"
             for name, caption in captions.items())
-        gated, caption = self._gate_tile(target, stages["images"]["original"], _preview_frame_index(target))
-        tiles += (f'<figure class="stage-tile"><img src="{_png_src(gated)}" alt="{html.escape(caption)}">'
-                  f"<figcaption>{html.escape(caption)}</figcaption></figure>")
         return f'<div class="stage-grid">{tiles}</div>'
 
-    def _gate_tile(self, target: MatrixRow, original: Any, frame_index: int) -> tuple[Any, str]:
-        """The stored droplets of the frame, each outlined in its class's colour under the file's gates as they
-        are now: main green, satellites orange, bubbles cyan, merged red, cut grey, off the mode yellow, by
-        rule magenta."""
-        import cv2
+    def _image_stages_html(self, target: MatrixRow) -> str:
+        """Each stage of the selected image, from the folder's stored run: the image, the segmentation masks and
+        the measured objects, in a grid like the video's."""
+        if not self.show_stages:
+            return ""
+        from admet.engines.cellpose.debug import image_stages
 
-        view = cv2.cvtColor(original, cv2.COLOR_GRAY2BGR) if original.ndim == 2 else original.copy()
+        source = Path(target.source_path)
+        frame_id = _frame_id_at(source, _row_int(target, "image_frame", 1))
+        analysis = self._stored_analysis(target)
+        try:
+            stages = image_stages(source, analysis["rows_path"].parent if analysis is not None else None, frame_id,
+                                  px_to_um=self._row_scale(target)[0])
+        except Exception as exc:
+            stages = {"error": f"Detection stages failed: {exc}"}
+        if stages["error"]:
+            return f'<div class="editor-note editor-warning">{html.escape(stages["error"])}</div>'
+        captions = {
+            "image": "1 · Image: the min-projection, its contrast equalised",
+            "masks": f"2 · Segmentation: {stages['count']} masks from Cellpose",
+            "objects": "3 · Measured objects: each outline with its equivalent diameter",
+        }
+        tiles = "".join(
+            f'<figure class="stage-tile"><img src="{_png_src(stages["images"][name])}" alt="{html.escape(caption)}">'
+            f"<figcaption>{html.escape(caption)}</figcaption></figure>"
+            for name, caption in captions.items())
+        return f'<div class="stage-grid">{tiles}</div>'
+
+    # -- 3. Filter -------------------------------------------------------------------------
+
+    def _analysed(self) -> list[MatrixRow]:
+        """The samples 3. Filter lists: listed past 1. Runs, with a stored analysis."""
+        return [row for row in self._listed() if self._stored_result(row) is not None]
+
+    def _filter_targets(self) -> list[MatrixRow]:
+        """The samples Apply takes: analysed and ticked on 3. Filter."""
+        return [row for row in self._analysed() if row.to_filter]
+
+    def _render_filter_table(self) -> None:
+        from nicegui import ui
+
+        with ui.column().classes("panel w-full gap-2 p-3"):
+            table = ui.table(columns=filter_columns(), rows=self._filter_rows(), row_key="uid").classes(
+                "slim-table matrix-table filter-table w-full").props("dense flat hide-bottom")
+            self._register_table("filter", table)
+            wire_filter_table(table, self._handle_filter_change)
+            self._render_filter_headers(table)
+            table.on("rowClick", self._select_row_event)
+            if not self._analysed():
+                ui.label("No sample analysed yet. Run the ticked files on 2. Analyse.").classes("muted text-xs")
+
+    def _render_filter_headers(self, table: Any) -> None:
+        """The Use header ticks or clears every sample; a filter column's header sets it on every ticked one."""
+        from nicegui import ui
+
+        self._render_use_all_header(table)
+        for name, label, kind, _default in FILTER_FIELDS:
+            with table.add_slot(f"header-cell-{name}"), ui.element("th").classes("text-left"), \
+                    ui.element("div").classes("col-head"):
+                ui.label(label).classes("col-label")
+                if kind is ParamKind.BOOLEAN:
+                    with ui.element("div").classes("col-actions"):
+                        ui.button("on", on_click=lambda _e, f=name: self._handle_filter_header_set(f, True)).props(
+                            "dense flat no-caps size=sm")
+                        ui.button("off", on_click=lambda _e, f=name: self._handle_filter_header_set(f, False)).props(
+                            "dense flat no-caps size=sm")
+                else:
+                    entry = ui.number().props("dense outlined step=any input-class=matrix-num")
+                    entry.on("keydown.enter", lambda _e, f=name, box=entry: self._filter_header_entered(f, box))
+                    entry.on("blur", lambda _e, f=name, box=entry: self._filter_header_entered(f, box))
+
+    def _filter_header_entered(self, field: str, entry: Any) -> None:
+        value = entry.value
+        if value is None or value == "":
+            return
+        entry.value = None
+        self._handle_filter_header_set(field, value)
+
+    def _handle_filter_header_set(self, field: str, value: Any) -> None:
+        """A value entered in a filter column's header: onto every sample ticked on 3. Filter."""
+        for row in self._analysed():
+            self._row_filters(row)                             # the window is set before it is written over
+        changed = apply_filter_setting(self._analysed(), field, value)
+        label = FILTER_COLUMN_LABELS.get(field, field)
+        if not changed:
+            self._notify(f"{label}: no ticked sample takes it, or every one has it already.", "secondary")
+            self._mount_sidebar()
+            return
+        shown = ("on" if value else "off") if isinstance(value, bool) else f"{value}"
+        self._filters_edited()
+        self._notify(f"{label} = {shown} on {len(changed)} ticked sample(s).", "positive")
+        self._mount_sidebar()
+
+    def _filter_rows(self) -> list[dict[str, Any]]:
+        """One row per analysed sample, in the list's order."""
+        return [filter_row(row, self._row_filters(row), status=self._filter_state(row), analyzed=self._analyzed_at(row),
+                           state=self._filter_state(row)) for row in self._analysed()]
+
+    def _handle_filter_change(self, event: Any) -> None:
+        payload = getattr(event, "args", {})
+        if not isinstance(payload, dict):
+            return
+        row = next((item for item in self.matrix if item.uid == str(payload.get("uid") or "")), None)
+        if row is None:
+            return
+        field_name, value = str(payload.get("field") or ""), payload.get("value")
+        if field_name == "active":
+            row.to_filter = bool(value)
+            self._save_matrix()
+            self._sync_use_all()
+            self._sync_action_box()
+            self._sync_tables()
+            self._mount_sidebar()
+            return
+        kind = filter_field_kind(field_name)
+        if kind is None:
+            return
+        self._set_filter(row, field_name, cast_filter_value(kind, value))
+
+    def _set_filter(self, row: MatrixRow, key: str, value: Any) -> None:
+        filters = self._row_filters(row)
+        if filters.get(key) == value:
+            return
+        filters[key] = value
+        row.filters = filters
+        self.selected_uid = row.uid
+        self._filters_edited()
+
+    def _filters_edited(self) -> None:
+        """A filter changed: the row turns yellow and the editor shows the outcome; Apply makes the summary."""
+        self._sync_previews()
+        self._sync_tables()
+        self._sync_action_box()
+        self._mount_sidebar()
+        self._save_matrix()
+
+    def _apply_filters(self) -> None:
+        """Apply: the summary of every ticked yellow sample made again from its stored detections."""
+        rows = [row for row in self._filter_targets() if self._filter_state(row) == "filter"]
+        if not rows:
+            self._notify("Every ticked sample is filtered as set.", "secondary")
+            self._mount_sidebar()
+            return
+        made = self._summarise(rows)
+        self._notify(f"Filters applied: {_count(made, 'summary')} made again from the stored detections · see 4. Results.",
+                     "success")
+        self._log(f"filter: {made} summar{'y' if made == 1 else 'ies'} made again")
+        self._refresh(force_mount=True)
+
+    def _render_filter_editor(self) -> None:
+        """The selected sample through its filters, the same for a video and an image folder: the frame or
+        image with every detection drawn, kept green and excluded red, the filters, a histogram of the sizes
+        with the kept window shaded, and the counts."""
+        from nicegui import ui
+
+        target = self._selected_row()
+        with ui.column().classes("panel w-full gap-2 p-3"):
+            if target is None or self._stored_result(target) is None:
+                ui.label("Filter of the selected sample").classes("section-title")
+                ui.label("Select an analysed sample in the table above." if self._analysed() else
+                         "Nothing analysed yet: run the ticked files on 2. Analyse.").classes("muted text-xs")
+                return
+            ui.label(f"Filter of {target.name}").classes("section-title")
+            _path_label(target.source_path)
+            source = Path(target.source_path)
+            shown = self._filter_frame_source(target)
+            with ui.element("div").classes("editor-grid w-full"):
+                with ui.column().classes("gap-1 min-w-0"):
+                    if shown["error"]:
+                        ui.label(shown["error"]).classes("editor-note editor-warning")
+                    else:
+                        image = ui.interactive_image(shown["src"], content="", cross=False).classes(
+                            "admet-frame admet-frame-still").style(f"max-width:{shown['width']}px")
+                        self._refs["filter_image"] = image
+                    self._refs["filter_caption"] = ui.label("").classes("muted text-xs")
+                    with ui.row().classes("items-center gap-x-4 gap-y-1"):
+                        ui.checkbox("Show what each filter removed", value=self.show_filter_tiles,
+                                    on_change=lambda event: self._toggle_filter_tiles(event.value))
+                        ui.label("kept green · excluded red").classes("muted text-xs")
+                    self._refs["filter_tiles"] = ui.html("").classes("w-full")
+                    if target.engine == "opencv":
+                        frames = _video_size(source)[0]
+                        start, end = _row_int(target, "start_frame", 0), _row_int(target, "end_frame", 0) or frames
+                        self._slider_editor(target, "preview_frame", "Frame", start, max(end - 1, start), default=start)
+                    else:
+                        self._slider_editor(target, "image_frame", "Image", 1, _image_count(source), default=1)
+                with ui.column().classes("gap-0 min-w-0 editor-settings"):
+                    ui.label("Filters").classes("muted text-xs font-semibold uppercase")
+                    self._filter_editors(target)
+                    ui.label("Plain ranges on what was measured, the same for every engine; a change turns the row "
+                             "yellow, and Apply makes the summary again from the stored detections.").classes(
+                        "muted text-xs")
+                    ui.label("Counts").classes("muted text-xs font-semibold uppercase mt-2")
+                    self._refs["filter_counts"] = ui.table(
+                        columns=[{"name": "item", "label": "Objects", "field": "item", "align": "left"},
+                                 {"name": "count", "label": "Count", "field": "count", "align": "right"},
+                                 {"name": "volume", "label": "Volume, %", "field": "volume", "align": "right"}],
+                        rows=[]).classes("w-full").props("dense flat hide-bottom")
+                    with ui.column().classes("plot-card filter-chart w-full"):
+                        self._refs["filter_chart"] = ui.echart(size_histogram_chart((), None)).classes("w-full h-full")
+            self._sync_filter_preview(target)
+
+    def _filter_editors(self, target: MatrixRow) -> None:
+        """The sample's filters as the table has them, for the one sample."""
+        from nicegui import ui
+
+        filters = self._row_filters(target)
+        for name, label, kind, _default in FILTER_FIELDS:
+            if kind is ParamKind.BOOLEAN:
+                ui.checkbox(label, value=bool(filters[name]),
+                            on_change=lambda e, n=name: self._set_filter(target, n, bool(e.value))).props("dense")
+                continue
+            with ui.row().classes("slider-label-row w-full items-center no-wrap"):
+                ui.label(label).classes("muted text-xs font-semibold grow")
+                box = ui.number(value=filters[name], format="%g").props(
+                    "dense borderless input-class=text-right").classes("slider-number")
+                box.on("blur", lambda _e, n=name, b=box: self._set_filter(target, n, _numeric(b.value)))
+                box.on("keydown.enter", lambda _e, n=name, b=box: self._set_filter(target, n, _numeric(b.value)))
+
+    def _toggle_filter_tiles(self, show: bool) -> None:
+        self.show_filter_tiles = bool(show)
+        self._sync_previews()
+
+    def _filter_frame_id(self, target: MatrixRow) -> int:
+        """The frame or image the filter editor shows: the video's preview frame, the image's frame number."""
+        if target.engine == "opencv":
+            return _preview_frame_index(target)
+        return _frame_id_at(Path(target.source_path), _row_int(target, "image_frame", 1))
+
+    def _filter_frame_source(self, target: MatrixRow) -> dict[str, Any]:
+        source = Path(target.source_path)
+        if target.engine == "opencv":
+            frame = _read_video_frame(source, _preview_frame_index(target))
+            return {**frame, "error": _friendly_video_error(frame["error"]) if frame["error"] else ""}
+        return _read_image_source(source, _row_int(target, "image_frame", 1))
+
+    def _filter_outcomes(self, target: MatrixRow, frame_id: int, filters: dict[str, Any]) -> list[tuple[dict[str, Any], str | None]]:
+        """Every stored detection of the frame with its outcome under FILTERS: None kept, else the reason."""
         analysis = self._stored_analysis(target)
         if analysis is None or not analysis["rows_path"].is_file():
-            return view, "8 · Gates: run the file first to see its droplets classed"
-        result = self._row_result(target, gates=target.gates)
-        report = result.gate_report if result is not None else {}
-        mode, main_brightness = float(report.get("mode") or 0.0), float(report.get("main_brightness") or 0.0)
+            return []
         raw = analysis["rows_path"]
         scale, _fps = self._row_scale(target)
-        blur = self._blur(target)
-        frame = (view.shape[1], view.shape[0])
-        counts: dict[str, int] = {}
-        for detection in _overlay_index(str(raw), raw.stat().st_mtime, analysis["file_id"])["frames"].get(frame_index, []):
-            props = object_properties(detection, scale=scale, engine="opencv", frame=frame,
-                                      channel_um=_channel_width(target), blur_px=blur["smear_px"] * blur["share"],
-                                      margin_px=self._gate_margin(target))
-            klass = classify_one(props, target.gates, mode, main_brightness)
-            counts[klass] = counts.get(klass, 0) + 1
-            points = np_points(_detection_outline(detection))
-            if points is not None:
-                cv2.polylines(view, [points], True, GATE_COLOURS[klass], 2)
-        seen = ", ".join(f"{n} {CLASS_LABELS[k]}" for k, n in counts.items())
-        whole = result.excluded_text if result is not None else ""
-        return view, (f"8 · Gates: {seen or 'no droplet in this frame'} (main green, satellites orange, bubbles cyan, "
-                      f"merged red, cut grey)" + (f"; the file: {whole} excluded" if whole else ""))
+        blur = self._blur(target) if target.engine == "opencv" else {"smear_px": 0.0, "share": 0.0}
+        context = self._stored_result(target).metadata if target.engine == "opencv" else {}
+        frame = (int(_numeric(context.get("frame_width")) or 0), int(_numeric(context.get("frame_height")) or 0))
+        if target.engine == "opencv" and not frame[0]:            # a result without its frame size: the crop's, else the video's
+            crop = analysis["settings"]
+            size = _known_video_size(Path(target.source_path)) or (0, 0, 0)
+            frame = (int(crop.get("roi_width") or size[1]), int(crop.get("roi_height") or size[2]))
+        outcomes = []
+        for detection in _overlay_index(str(raw), raw.stat().st_mtime, analysis["file_id"])["frames"].get(frame_id, []):
+            own = (int(_numeric(detection.get("image_width")) or 0), int(_numeric(detection.get("image_height")) or 0))
+            props = object_properties(detection, scale=scale, engine=target.engine,
+                                      frame=own if own[0] else frame if frame[0] else None,
+                                      channel_um=_channel_width(target) if target.engine == "opencv" else 0.0,
+                                      blur_px=blur["smear_px"] * blur["share"], margin_px=filters["edge_margin_px"])
+            outcomes.append((detection, judge(props, filters)))
+        return outcomes
+
+    def _filter_overlay_svg(self, target: MatrixRow, outcomes: list[tuple[dict[str, Any], str | None]],
+                            width: int, height: int) -> str:
+        """Every detection of the frame drawn, kept green and excluded red, over the frame."""
+        analysis = self._stored_analysis(target)
+        crop = analysis["settings"] if analysis is not None else {}
+        dx, dy = (int(crop.get("roi_x") or 0), int(crop.get("roi_y") or 0)) \
+            if crop.get("roi_width") or crop.get("roi_height") else (0, 0)
+        parts = []
+        for detection, why in outcomes:
+            klass = "ov-kept" if why is None else "ov-excluded"
+            title = html.escape(REASON_LABELS[why]) if why else "kept"
+            if target.engine == "opencv":
+                outline = " ".join(f"{px + dx:.1f},{py + dy:.1f}" for px, py in _detection_outline(detection))
+                parts.append(f'<polygon class="{klass}" points="{outline}"><title>{title}</title></polygon>')
+            else:
+                cx, cy, radius = _droplet_circle(detection)
+                parts.append(f'<circle class="{klass}" cx="{cx:.1f}" cy="{cy:.1f}" r="{radius:.1f}"><title>{title}</title></circle>')
+        return (f'<svg class="admet-overlay" viewBox="0 0 {width} {height}" preserveAspectRatio="none">'
+                + "".join(parts) + "</svg>")
+
+    def _sync_filter_preview(self, target: MatrixRow) -> None:
+        """The filter editor follows the sample's filters: the overlay, the tiles, the counts and the histogram."""
+        filters = self._row_filters(target)
+        frame_id = self._filter_frame_id(target)
+        outcomes = self._filter_outcomes(target, frame_id, filters)
+        image = self._refs.get("filter_image")
+        shown = self._filter_frame_source(target)
+        if image is not None and not image.is_deleted and not shown["error"]:
+            image.set_source(shown["src"])
+            image.set_content(self._filter_overlay_svg(target, outcomes, shown["width"], shown["height"]))
+        caption = self._refs.get("filter_caption")
+        kept = sum(1 for _d, why in outcomes if why is None)
+        if caption is not None and not caption.is_deleted:
+            what = "frame" if target.engine == "opencv" else "image"
+            caption.set_text(f"{what} {frame_id} · {kept} kept, {len(outcomes) - kept} excluded here")
+        result = self._row_result(target, filters=filters)
+        report = result.filter_report if result is not None else {}
+        tiles = self._refs.get("filter_tiles")
+        if tiles is not None and not tiles.is_deleted:
+            tiles.content = self._filter_tiles_html(target, outcomes, shown, filters, report)
+        counts = self._refs.get("filter_counts")
+        if counts is not None and not counts.is_deleted:
+            counts.rows = _filter_count_rows(report)
+            counts.update()
+        chart = self._refs.get("filter_chart")
+        if chart is not None and not chart.is_deleted and result is not None:
+            chart.options.clear()
+            chart.options.update(size_histogram_chart(result.sizes_all, (filters["size_min"], filters["size_max"])))
+            chart.update()
+
+    def _filter_tiles_html(self, target: MatrixRow, outcomes: list[tuple[dict[str, Any], str | None]],
+                           shown: dict[str, Any], filters: dict[str, Any], report: dict[str, Any]) -> str:
+        """One tile per filter in force: the objects it removed from this frame outlined red, with how many it
+        removed from the whole file."""
+        if not self.show_filter_tiles or shown["error"]:
+            return ""
+        import cv2
+        import numpy as np
+
+        data = base64.b64decode(shown["src"].split(",", 1)[1])
+        base = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+        if base is None:
+            return ""
+        analysis = self._stored_analysis(target)
+        crop = analysis["settings"] if analysis is not None else {}
+        dx, dy = (int(crop.get("roi_x") or 0), int(crop.get("roi_y") or 0)) \
+            if crop.get("roi_width") or crop.get("roi_height") else (0, 0)
+        in_force = {"cut": filters["whole"], "size": filters["size_min"] is not None or filters["size_max"] is not None,
+                    "circularity": filters["circularity_on"], "brightness": filters["brightness_on"]}
+        tiles = []
+        for number, reason in enumerate((r for r in REASONS if in_force[r]), start=1):
+            view = base.copy()
+            removed = [detection for detection, why in outcomes if why == reason]
+            for detection in removed:
+                if target.engine == "opencv":
+                    points = np_points([(px + dx, py + dy) for px, py in _detection_outline(detection)])
+                    if points is not None:
+                        cv2.polylines(view, [points], True, EXCLUDED_BGR, 2)
+                else:
+                    cx, cy, radius = _droplet_circle(detection)
+                    cv2.circle(view, (int(round(cx)), int(round(cy))), max(int(round(radius)), 1), EXCLUDED_BGR, 2)
+            whole = (report.get("removed") or {}).get(reason) or {}
+            caption = (f"{number} · {REASON_LABELS[reason].capitalize()}: {len(removed)} removed here, "
+                       f"{whole.get('count', 0)} in the file ({whole.get('volume_pct', 0):g} % of the volume)")
+            tiles.append(f'<figure class="stage-tile"><img src="{_png_src(view)}" alt="{html.escape(caption)}">'
+                         f"<figcaption>{html.escape(caption)}</figcaption></figure>")
+        return f'<div class="stage-grid">{"".join(tiles)}</div>' if tiles else ""
 
     def _render_image_editor(self, target: MatrixRow) -> None:
         """The image with the stored droplets over it; a click on a droplet corrects it."""
@@ -1655,15 +1873,17 @@ class AnalyzeWorkflowView:
                         ui.checkbox("Show the stored analysis", value=self.show_overlay,
                                     on_change=lambda event: self._toggle_overlay(event.value))
                         ui.label(f"from {analysis['analyzed']}").classes("muted text-xs")
+                    ui.checkbox("Show detection stages", value=self.show_stages,
+                                on_change=lambda event: self._toggle_stages(event.value))
                 if analysis is not None:
                     ui.label("Click a droplet to switch it off or on · shift-click adds an inclusion · "
-                             "alt-click removes one · ctrl-click only shows its properties").classes("muted text-xs")
+                             "alt-click removes one").classes("muted text-xs")
                 else:
                     ui.label("Run the file to see its droplets here and correct them.").classes("muted text-xs")
-                self._refs["object_card"] = ui.column().classes("w-full gap-0")
-                self._sync_object_card(target)
+                self._refs["image_stages"] = ui.html(self._image_stages_html(target)).classes("w-full")
                 self._slider_editor(target, "image_frame", "Image", 1, _image_count(source), default=1)
             with ui.column().classes("gap-2 min-w-0 editor-settings"):
+                self._editor_facts(target)
                 ui.label("Segmentation").classes("muted text-xs font-semibold uppercase")
                 with ui.row().classes("slider-label-row w-full items-center no-wrap"):
                     ui.label("Frame limit (0 = all)").classes("muted text-xs font-semibold grow")
@@ -1685,9 +1905,8 @@ class AnalyzeWorkflowView:
                     rows=_corrections_rows(target)).classes("w-full").props("dense flat hide-bottom")
                 ui.button("Clear corrections", on_click=lambda: self._clear_corrections(target)).props(
                     "dense no-caps outline")
-                ui.label("Corrections count on 3. Results and in the export; the stored rows stay as found."
+                ui.label("Corrections count on 4. Results and in the export; the stored rows stay as found."
                          ).classes("muted text-xs")
-                self._render_gates(target)
 
     def _image_overlay_svg(self, target: MatrixRow, frame_id: int, width: int, height: int) -> str:
         """The stored droplets of this image as circles with their inclusion counts, corrections applied."""
@@ -1720,8 +1939,7 @@ class AnalyzeWorkflowView:
             raw = analysis["rows_path"]
             droplets = _overlay_index(str(raw), raw.stat().st_mtime, analysis["file_id"])["frames"].get(frame_id, [])
             hit = _droplet_at(droplets, event.image_x, event.image_y)
-            self._pick_object(target, frame_id, hit)                  # the card shows the droplet clicked
-            if hit is None or getattr(event, "ctrl", False) or getattr(event, "meta", False):
+            if hit is None:
                 return
             fixes = dict(target.settings.get("corrections") or {})
             key = correction_key(frame_id, hit.get("droplet_id"))
@@ -1855,7 +2073,9 @@ class AnalyzeWorkflowView:
         return {"rows_path": stored.rows_path, "file_id": stored.file_id, "settings": stored.settings,
                 "analyzed": local_time(stored.analyzed_at) if stored.analyzed_at else "an earlier run"}
 
-    # -- 3. Results -----------------------------------------------------------------------
+    # -- 4. Results -----------------------------------------------------------------------
+
+    # -- 4. Results -----------------------------------------------------------------------
 
     def _render_results_table(self) -> None:
         """The one table of the stage: a line per sample under its condition, with a tick per source it
@@ -1974,7 +2194,7 @@ class AnalyzeWorkflowView:
         return lives
 
     def _live_shown(self) -> list[MatrixRow]:
-        """The videos whose live QC is in the plots: listed past 1. Files and ticked Live on 3. Results."""
+        """The videos whose live QC is in the plots: listed past 1. Runs and ticked Live on 4. Results."""
         return [row for row in self.matrix if row.active and row.live_plotted and self._live_qc(row) is not None]
 
     def _render_results_plots(self) -> None:
@@ -2057,16 +2277,16 @@ class AnalyzeWorkflowView:
             stored = self._stored_result(row)
             if stored is None:
                 continue
-            # Read with the gates the summary was last made with (Run writes them), so what is shown and
-            # exported follows Run; the editor previews the row's own gates through _row_result.
-            results.extend(result for result in self._row_results(row, stored, stored.applied_gates)
+            # Read with the filters the summary was last made with (Run and Apply write them), so what is shown
+            # and exported follows Apply; the Filter editor previews the row's own filters through _row_result.
+            results.extend(result for result in self._row_results(row, stored, stored.applied_filters)
                            if _result_key(result) in listed)
         return results
 
-    def _row_results(self, row: MatrixRow, stored: StoredResult, gates: dict[str, Any] | None) -> list[FileResult]:
-        """One file's results from its stored rows under GATES (None: every object kept), named as the row is.
+    def _row_results(self, row: MatrixRow, stored: StoredResult, filters: dict[str, Any] | None) -> list[FileResult]:
+        """One file's results from its stored rows under FILTERS (None: every object kept), named as the row is.
 
-        Each file's rows are read with its own scale, fps, flow, corrections and gates, so a change to one
+        Each file's rows are read with its own scale, fps, flow, corrections and filters, so a change to one
         file leaves the others' parsed results in the cache. The name, the condition and the replicate are
         the row's, stamped on after the parse: renaming or moving a file between sets re-reads nothing.
         """
@@ -2074,14 +2294,14 @@ class AnalyzeWorkflowView:
         scales = json.dumps({"scale": [*self._row_scale(row), self._row_flow(row)],
                              "read": self._read_settings(row)}, sort_keys=True)
         return [replace(result, sample_id=row.name, condition=row.condition, replicate=row.replicate)
-                for result in _cached_results(stored, fixes, scales, gates_key(gates) if gates is not None else "")]
+                for result in _cached_results(stored, fixes, scales, filters_key(filters) if filters is not None else "")]
 
-    def _row_result(self, row: MatrixRow, *, gates: dict[str, Any] | None) -> FileResult | None:
-        """The file's one result under GATES, or None when it has no stored analysis."""
+    def _row_result(self, row: MatrixRow, *, filters: dict[str, Any] | None) -> FileResult | None:
+        """The file's one result under FILTERS, or None when it has no stored analysis."""
         stored = self._stored_result(row)
         if stored is None:
             return None
-        return next(iter(self._row_results(row, stored, gates)), None)
+        return next(iter(self._row_results(row, stored, filters)), None)
 
     def _read_settings(self, row: MatrixRow) -> dict[str, Any]:
         """The settings applied when the file's rows are read, not by a run: the window and the gate
@@ -2213,8 +2433,8 @@ class AnalyzeWorkflowView:
                     "result_key": stored.result_dir.name if stored is not None else "",
                     "analysed_at": result.analyzed_at if result is not None else "",
                     "settings": dict(row.settings), "read_settings": self._read_settings(row),
-                    "gates": dict(result.gates) if result is not None else normalize_gates(row.gates),
-                    "gate_report": dict(result.gate_report) if result is not None else {},
+                    "filters": dict(result.filters) if result is not None else filter_settings(row.filters),
+                    "filter_report": dict(result.filter_report) if result is not None else {},
                     "um_per_px": result.scale if result is not None else None,
                     "fps": result.fps if result is not None and row.engine == "opencv" else None,
                     "frames": result.frames if result is not None else None,
@@ -2482,7 +2702,7 @@ class AnalyzeWorkflowView:
             self._sync_action_box()
             self._notify(self._stage_summary(), "primary")
             self._mount_sidebar()
-            self._sync_tables()                          # past 1. Files the row greys out, or comes back
+            self._sync_tables()                          # past 1. Runs the row greys out, or comes back
             if self._stage_id() != "files":
                 self._schedule_redraw()                     # the plots follow the ticks, once they settle
             return
@@ -2502,7 +2722,7 @@ class AnalyzeWorkflowView:
         self._select(str(row.get("uid") or ""))
 
     def _selected_row(self) -> MatrixRow | None:
-        """The file picked in the table; past 1. Files an unticked one is not on the page, so not picked."""
+        """The file picked in the table; past 1. Runs an unticked one is not on the page, so not picked."""
         row = next((row for row in self.matrix if row.uid == self.selected_uid), None)
         if row is not None and not row.active and self._stage_id() != "files":
             return None
@@ -2510,24 +2730,27 @@ class AnalyzeWorkflowView:
 
     @staticmethod
     def _tick(row: MatrixRow, stage: str, value: bool) -> None:
-        """Each stage's Use is its own: 1. Files passes a file on, 2. Analyse runs it, 3. Results plots it."""
+        """Each stage's Use is its own: 1. Runs passes a file on, 2. Analyse runs it, 3. Filter applies to it,
+        4. Results plots it."""
         if stage == "files":
             row.active = value
         elif stage == "analyse":
             row.to_run = value
+        elif stage == "filter":
+            row.to_filter = value
         else:
             row.plotted = value
 
     def _listed(self) -> list[MatrixRow]:
-        """The files that went on from 1. Files: what the stages after it list."""
+        """The files that went on from 1. Runs: what the stages after it list."""
         return [row for row in self.matrix if row.active]
 
     def _targets(self, engine: str | None = None) -> list[MatrixRow]:
-        """The files to run: listed past 1. Files and ticked on 2. Analyse."""
+        """The files to run: listed past 1. Runs and ticked on 2. Analyse."""
         return [row for row in self.matrix if row.active and row.to_run and (engine is None or row.engine == engine)]
 
     def _shown(self) -> list[MatrixRow]:
-        """The files in the plots and the export: listed past 1. Files and ticked on 3. Results."""
+        """The files in the plots and the export: listed past 1. Runs and ticked on 4. Results."""
         return [row for row in self.matrix if row.active and row.plotted]
 
     def _row_ready(self, row: MatrixRow) -> bool:
@@ -2590,14 +2813,15 @@ class AnalyzeWorkflowView:
                                   sample_id=str(entry.get("sample_id") or ""),
                                   cache_policy=str(entry.get("cache_policy") or "use"),
                                   active=bool(entry.get("active", True)), to_run=bool(entry.get("to_run", True)),
+                                  to_filter=bool(entry.get("to_filter", True)),
                                   plotted=bool(entry.get("plotted", True)),
                                   live_plotted=bool(entry.get("live_plotted", True)),
-                                  settings=dict(entry.get("settings") or {}), run=run,
+                                  settings=dict(entry.get("settings") or {}),
+                                  filters=dict(entry.get("filters") or {}), run=run,
                                   condition=str(entry.get("condition") or "") or derived, derived_condition=derived,
                                   note=str(entry.get("note") or ""), last_result=str(entry.get("last_result") or ""),
                                   sample_code=str(entry.get("sample_code") or ""),
-                                  matched=bool(entry.get("matched", False)),
-                                  gates=dict(entry.get("gates") or {}), **origin))
+                                  matched=bool(entry.get("matched", False)), **origin))
         for row in rows:
             self._prefill_settings(row)
         _match_by_code(rows)
@@ -2609,10 +2833,11 @@ class AnalyzeWorkflowView:
     def _matrix_record(rows: list[MatrixRow]) -> list[dict[str, Any]]:
         return [{"path": row.source_path, "engine": row.engine, "sample_id": row.sample_id,
                  "cache_policy": row.cache_policy, "active": row.active, "to_run": row.to_run, "plotted": row.plotted,
+                 "to_filter": row.to_filter, "filters": dict(row.filters),
                  "settings": dict(row.settings), "run": row.run, "protocol": row.protocol, "run_time": row.run_time,
                  "replicate": row.replicate, "condition": row.condition, "note": row.note,
                  "last_result": row.last_result, "live_plotted": row.live_plotted,
-                 "sample_code": row.sample_code, "matched": row.matched, "gates": dict(row.gates)}
+                 "sample_code": row.sample_code, "matched": row.matched}
                 for row in rows]
 
     def _save_matrix(self) -> None:
@@ -2658,7 +2883,7 @@ class AnalyzeWorkflowView:
                             protocol=str(entry.get("protocol") or ""), run_time=str(entry.get("run_time") or ""),
                             replicate=_int_or_none(entry.get("replicate")),
                             condition=str(entry.get("condition") or "") or derived, derived_condition=derived,
-                            sample_code=str(entry.get("sample_code") or ""), gates=dict(entry.get("gates") or {}))
+                            sample_code=str(entry.get("sample_code") or ""))
             self._prefill_settings(row)
             self.matrix.append(row)
         _match_by_code(self.matrix)
@@ -2671,33 +2896,25 @@ class AnalyzeWorkflowView:
     # -- running --------------------------------------------------------------------------
 
     async def _run(self) -> None:
-        """Run: analyse every red ticked file, then make the summary of every red and yellow one with its
-        gates; a green file is left as it is."""
+        """Run: analyse every red ticked file; its summary is then made with the sample's filters, so 4. Results
+        has it at once. A green file is left as it is."""
         rows = [row for row in self._targets() if self._row_ready(row)]
-        states = {row.uid: self._run_state(row) for row in rows}
-        to_analyse = [row for row in rows if states[row.uid] == "analyse"]
-        to_gate = [row for row in rows if states[row.uid] == "gates"]
+        to_analyse = [row for row in rows if self._run_state(row) == "analyse"]
         if self._running:
             return
-        if not to_analyse and not to_gate:
-            self._notify("Every ticked file is up to date.", "secondary")
+        if not to_analyse:
+            self._notify("Every ticked file is analysed.", "secondary")
             self._mount_sidebar()
             return
-        if to_analyse:
-            await self._run_rows(to_analyse, gate_rows=to_gate)
-            return
-        made = self._summarise(to_gate)
-        self._notify(f"Gates applied: {_count(made, 'summary')} made again from the stored objects · see 3. Results.",
-                     "success")
-        self._log(f"gates: {made} summar{'y' if made == 1 else 'ies'} made again")
-        self._refresh(force_mount=True)
+        await self._run_rows(to_analyse)
 
     def _summarise(self, rows: list[MatrixRow]) -> int:
-        """Each file's summary made from its stored objects with its gates, and kept beside its rows; how many."""
+        """Each file's summary made from its stored detections with the sample's filters, and kept beside its
+        rows; how many."""
         made = 0
         for row in rows:
             stored = self._stored_result(row)
-            result = self._row_result(row, gates=row.gates) if stored is not None else None
+            result = self._row_result(row, filters=self._row_filters(row)) if stored is not None else None
             if result is None:
                 continue
             write_summary(stored.result_dir, result)
@@ -2707,7 +2924,7 @@ class AnalyzeWorkflowView:
             self._save_matrix()
         return made
 
-    async def _run_rows(self, rows: list[MatrixRow], gate_rows: list[MatrixRow] = ()) -> None:
+    async def _run_rows(self, rows: list[MatrixRow]) -> None:
         import asyncio
 
         from nicegui import ui
@@ -2756,7 +2973,7 @@ class AnalyzeWorkflowView:
                 row.last_result = Path(job.result_dir).name        # tells stale from never run, later
                 finished.append(row)
         self._save_matrix()
-        summaries = self._summarise([*finished, *gate_rows])       # the gates applied once the objects are stored
+        summaries = self._summarise(finished)                      # the filters applied once the detections are stored
         if page.is_deleted:                    # the browser left meanwhile: the results are saved, nothing to show
             return
         stopped = [job for job in report.jobs if job.status == "stopped"]
@@ -2770,7 +2987,7 @@ class AnalyzeWorkflowView:
                          "danger")
         else:
             self._notify(f"Analysed {_count(len(report.jobs), 'file')}, {_count(summaries, 'summary')} made · "
-                         "see 3. Results.", "success")
+                         "filter on 3. Filter, see 4. Results.", "success")
         self._log(f"analysis: {'stopped' if stopped else 'done'}, {done} of {len(report.jobs)} complete, "
                   f"{summaries} summaries")
         self._refresh(force_mount=True)
@@ -2841,6 +3058,8 @@ class AnalyzeWorkflowView:
             return self._reset_ticked_settings
         if action == "run":
             return self._run
+        if action == "apply_filters":
+            return self._apply_filters
         if action == "stop_analysis":
             return self._stop_analysis
         if action == "export_csv":
@@ -2864,6 +3083,8 @@ class AnalyzeWorkflowView:
             return selected is not None and selected.active and self._row_ready(selected)
         if guard == "has_results":
             return bool(self._results())
+        if guard == "has_analysed":
+            return bool(self._analysed())
         if guard == "running":
             return self._running
         return True
@@ -2887,8 +3108,14 @@ class AnalyzeWorkflowView:
             if not ticked:
                 return "No files ticked."
             states = [self._run_state(row) for row in ticked]
-            return (f"{len(ticked)} ticked: {states.count('analyse')} to analyse, {states.count('gates')} with gates "
-                    f"to apply, {states.count('done')} up to date.")
+            return f"{len(ticked)} ticked: {states.count('analyse')} to analyse, {states.count('done')} done."
+        if stage_id == "filter":
+            analysed = self._analysed()
+            if not analysed:
+                return "Nothing analysed yet."
+            states = [self._filter_state(row) for row in analysed]
+            return (f"{_count(len(analysed), 'sample')} analysed: {states.count('filter')} with filters to apply, "
+                    f"{states.count('done')} up to date.")
         results, lives = self._results(), self._lives()
         live_note = f", {_count(len(lives), 'live line')}" if lives else ""
         return (f"{_count(len(results), 'result')}{live_note} for the ticked files." if results
@@ -2922,9 +3149,9 @@ class AnalyzeWorkflowView:
 
 @lru_cache(maxsize=256)
 def _results_of(result_dir: str, _mtime: float, source_path: str, engine: str, sample_id: str, run: str,
-                fixes: str, scales: str, gates: str = "") -> tuple[FileResult, ...]:
+                fixes: str, scales: str, filters: str = "") -> tuple[FileResult, ...]:
     """One file's results parsed from its rows: FIXES are its own corrections, SCALES its own
-    (µm/px, fps, flow) and GATES its gates (empty: every object kept), as JSON, so the cache is keyed
+    (µm/px, fps, flow) and FILTERS its filters (empty: every object kept), as JSON, so the cache is keyed
     by what the parse depends on and no more."""
     stored = load_stored_result(Path(result_dir), source_path=Path(source_path), engine=engine, sample_id=sample_id,
                                 run=run)
@@ -2936,8 +3163,8 @@ def _results_of(result_dir: str, _mtime: float, source_path: str, engine: str, s
     reading = json.loads(scales) if scales else {}
     scale_of = {key: tuple(reading["scale"])} if reading.get("scale") else {}
     settings_of = {key: dict(reading["read"])} if reading.get("read") else {}
-    gates_of = {key: json.loads(gates)} if gates else None
-    return tuple(file_results(stored, iter_rows(stored.rows_path), corrections, scale_of, settings_of, gates_of))
+    filters_of = {key: json.loads(filters)} if filters else None
+    return tuple(file_results(stored, iter_rows(stored.rows_path), corrections, scale_of, settings_of, filters_of))
 
 
 NEW_SAMPLE = "__new__"
@@ -3048,13 +3275,13 @@ def _result_key(result: FileResult) -> tuple[str, str, str]:
     return (result.run, result.engine, str(Path(result.source_path).resolve()))
 
 
-def _cached_results(stored: StoredResult, fixes: str = "", scales: str = "", gates: str = "") -> tuple[FileResult, ...]:
+def _cached_results(stored: StoredResult, fixes: str = "", scales: str = "", filters: str = "") -> tuple[FileResult, ...]:
     try:
         mtime = stored.rows_path.stat().st_mtime
     except OSError:
         return ()
     return _results_of(str(stored.result_dir), mtime, str(stored.source_path), stored.engine, "",   # named by the row
-                       stored.run, fixes, scales, gates)
+                       stored.run, fixes, scales, filters)
 
 
 _cached_results.cache_clear = _results_of.cache_clear  # type: ignore[attr-defined]
@@ -3457,27 +3684,6 @@ def _contour_points(path: str) -> Any:
         return data["points"]
 
 
-def _detection_at(detections: list[dict[str, Any]], x: float, y: float) -> dict[str, Any] | None:
-    """The stored detection under a point of the frame: the nearest whose box holds it."""
-    best, best_distance = None, None
-    for detection in detections:
-        bx, by = float(detection.get("bbox_x", 0)), float(detection.get("bbox_y", 0))
-        bw, bh = float(detection.get("bbox_width", 0)), float(detection.get("bbox_height", 0))
-        if not (bx - 2 <= x <= bx + bw + 2 and by - 2 <= y <= by + bh + 2):
-            continue
-        distance = math.hypot(x - float(detection.get("centroid_x", bx + bw / 2)),
-                              y - float(detection.get("centroid_y", by + bh / 2)))
-        if best_distance is None or distance < best_distance:
-            best, best_distance = detection, distance
-    return best
-
-
-def _object_id(picked: dict[str, Any] | None) -> str:
-    values = (picked or {}).get("values") or {}
-    droplet = values.get("droplet_id")
-    return f"#{int(droplet)}" if droplet is not None else f"at {float(values.get('centroid_x', values.get('center_x', 0))):.0f} px"
-
-
 def np_points(outline: list[tuple[float, float]]) -> Any:
     """An outline as the integer points OpenCV draws; None for fewer than two."""
     import numpy as np
@@ -3487,10 +3693,21 @@ def np_points(outline: list[tuple[float, float]]) -> Any:
     return np.asarray(outline, dtype=np.int32).reshape(-1, 1, 2)
 
 
-# The gate classes' outline colours on the stage tile, BGR: main green, satellites orange, bubbles cyan,
-# merged red, cut grey, off the mode yellow, by rule magenta.
-GATE_COLOURS = {"main": (60, 200, 90), "satellite": (0, 140, 255), "bubble": (230, 220, 40), "merged": (60, 60, 220),
-                "cut": (160, 160, 160), "off": (0, 220, 220), "rule": (200, 60, 200)}
+EXCLUDED_BGR = (60, 60, 220)                     # an excluded object's outline on the filter tiles, red
+
+
+def _filter_count_rows(report: dict[str, Any]) -> list[dict[str, Any]]:
+    """The filter editor's counts: every object, the kept, the excluded, and per filter what it removed."""
+    if not report:
+        return [{"item": "Objects", "count": 0, "volume": ""}]
+    rows = [{"item": "Objects", "count": report.get("objects", 0), "volume": ""},
+            {"item": "Kept", "count": report.get("kept", 0), "volume": f"{100 - report.get('excluded_volume_pct', 0.0):g}"},
+            {"item": "Excluded", "count": report.get("excluded", 0), "volume": f"{report.get('excluded_volume_pct', 0.0):g}"}]
+    for reason in REASONS:
+        entry = (report.get("removed") or {}).get(reason) or {}
+        rows.append({"item": f"  {REASON_LABELS[reason]}", "count": entry.get("count", 0),
+                     "volume": f"{entry.get('volume_pct', 0.0):g}"})
+    return rows
 
 
 def _detection_outline(detection: dict[str, Any]) -> list[tuple[float, float]]:
@@ -3748,6 +3965,10 @@ def _style() -> str:
     .admet-overlay .ov-path { fill: none; stroke: #ffd166; stroke-width: 1.5; vector-effect: non-scaling-stroke; }
     .admet-overlay .ov-label { fill: #ffd166; font: 9px Menlo, Consolas, monospace; }
     .admet-overlay .ov-off { fill: rgba(255, 90, 95, 0.18); stroke: #ff5a5f; stroke-width: 2; stroke-dasharray: 6 4; vector-effect: non-scaling-stroke; }
+    .admet-overlay .ov-kept { fill: none; stroke: #39d353; stroke-width: 2; vector-effect: non-scaling-stroke; }
+    .admet-overlay .ov-excluded { fill: rgba(255, 90, 95, 0.18); stroke: #ff5a5f; stroke-width: 2; vector-effect: non-scaling-stroke; }
+    .filter-chart { aspect-ratio: 4 / 3; min-height: 0; margin-top: 6px; }
+    .filter-table .q-field { max-width: 92px; }
     .admet-overlay .ov-count { fill: #ffd166; font: 600 22px Menlo, Consolas, monospace; text-anchor: middle; dominant-baseline: middle; paint-order: stroke; stroke: rgba(0,0,0,0.55); stroke-width: 3px; }
     .admet-overlay .ov-count-fixed { fill: #4cc9f0; }
     .admet-frame-still { cursor: pointer; }
@@ -3803,19 +4024,13 @@ def _style() -> str:
     .chip-folder { cursor: pointer; } .chip-folder:hover { border-color: var(--accent); }
     .sample-picker { min-width: 200px; } .sample-picker .q-field__control { min-height: 30px; }
     .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--text-disabled); margin-right: 4px; }
-    .dot-done { background: var(--success-hover); } .dot-stale, .dot-gates { background: var(--warning); }
+    .dot-done { background: var(--success-hover); } .dot-stale, .dot-filter { background: var(--warning); }
     .dot-running { background: var(--accent); animation: dot-pulse 1s infinite; }
-    /* What Run does to a row, as its tint: analyse (red), apply the gates (yellow), nothing (green), running. */
+    /* A row's tint: analyse (red, 2. Analyse), filters to apply (yellow, 3. Filter), up to date (green), running. */
     .matrix-table .q-table td.run-analyse { background: color-mix(in srgb, var(--danger-hover) 14%, var(--bg-control)); }
-    .matrix-table .q-table td.run-gates { background: color-mix(in srgb, var(--warning) 20%, var(--bg-control)); }
+    .matrix-table .q-table td.run-filter { background: color-mix(in srgb, var(--warning) 20%, var(--bg-control)); }
     .matrix-table .q-table td.run-done { background: color-mix(in srgb, var(--success-hover) 12%, var(--bg-control)); }
     .matrix-table .q-table td.run-running { background: color-mix(in srgb, var(--accent) 12%, var(--bg-control)); }
-    .gate-row .gate-switch { min-width: 0; } .gate-row .gate-switch .q-checkbox__label { font-size: 12px; }
-    .gate-row .gate-unit { width: 120px; flex: 0 0 auto; white-space: nowrap; }
-    .rule-line { padding: 1px 0; }
-    .object-card { border: 1px solid var(--border); border-left: 4px solid var(--accent); border-radius: 4px; padding: 8px 10px; background: var(--bg-app); margin-top: 4px; }
-    .object-class-main { color: var(--success-hover); } .object-class-satellite, .object-class-off, .object-class-merged, .object-class-rule { color: var(--warning); }
-    .object-class-bubble { color: var(--accent); } .object-class-cut { color: var(--text-muted); }
     @keyframes dot-pulse { 50% { opacity: 0.3; } }
     .matrix-num { text-align: right; }
     .results-wrap { overflow-x: auto; }

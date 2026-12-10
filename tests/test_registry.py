@@ -168,7 +168,6 @@ class RegistryTests(unittest.TestCase):
             self.assertEqual(own["sample_id"], "set1_ns.2026-12-08-18-33-43")        # the name is the sample
             self.assertEqual((by_id["sample_id"], by_id["sample_code"]), ("", "K7Q-03-r2"))   # its id names it, later
             self.assertEqual(given["sample_id"], "")                                 # a video is named by its run or file
-            self.assertEqual(own["gates"], {})
             self.assertEqual(registry.source(folder)["sample_id"], "set1_ns.2026-12-08-18-33-43")
 
     def test_an_export_folder_and_a_single_run_scan_too(self):

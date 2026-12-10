@@ -16,6 +16,7 @@ from admet.ui.analyze import (
     _addable,
     _browser_entries,
     _droplet_at,
+    _filter_count_rows,
     _roi_from_drag,
     _uid,
     apply_click,
@@ -39,9 +40,12 @@ class WorkflowShapeTests(unittest.TestCase):
     def test_three_stages_with_their_actions(self):
         workflow = create_analyze_workflow()
 
-        self.assertEqual([stage.id for stage in workflow.stages], ["files", "analyse", "results"])
+        self.assertEqual([stage.id for stage in workflow.stages], ["files", "analyse", "filter", "results"])
+        self.assertEqual([stage.label for stage in workflow.stages], ["1. Runs", "2. Analyse", "3. Filter", "4. Results"])
         self.assertEqual([action.label for action in workflow.stages[1].actions], ["Run", "Stop"])   # one action
-        self.assertEqual([action.label for action in workflow.stages[2].actions], ["Export…", "Export plots"])
+        self.assertEqual([action.label for action in workflow.stages[2].actions], ["Apply"])
+        self.assertEqual([action.label for action in workflow.stages[3].actions], ["Export…", "Export plots"])
+        self.assertEqual(workflow.stages[2].editor.kind, "filter_editor")
 
 
 class UidUniquenessTests(unittest.TestCase):
@@ -178,7 +182,7 @@ class ReadinessTests(unittest.TestCase):
         self.assertIn("1 missing µm/px or FPS", view._progress()[1])
         view.matrix[1].settings["fps"] = 200
         self.assertTrue(view._guard_value("targets_ready"))
-        self.assertEqual(view._progress()[1], "2 ticked · 2 to analyse · 0 gates to apply · 0 up to date")
+        self.assertEqual(view._progress()[1], "2 ticked · 2 to analyse · 0 done")
 
     def test_an_image_folder_needs_only_its_scale(self):
         view = _make_view()
@@ -337,7 +341,7 @@ class LiveRowTests(unittest.TestCase):
             self.assertEqual([name for name, _ in result_charts([], lives, view="aggregated")],
                              ["diameter_per_sample", "cv_per_sample", "rate_per_sample"])   # live: no L/w
             self.assertEqual(len(view._live_runs()), 1)
-            view.state = replace(view.state, index=2)                                        # 3. Results
+            view.state = replace(view.state, index=3)                                        # 4. Results
             view._handle_results_tick(SimpleNamespace(args={"uid": sample["uid"], "field": "live", "value": False}))
             self.assertEqual((video.active, video.plotted, video.live_plotted), (True, True, False))
             self.assertFalse(view._sample_rows()[1]["live"])                                 # still listed, greyed
@@ -345,7 +349,7 @@ class LiveRowTests(unittest.TestCase):
             self.assertEqual(view._result_sections(), ["aggregated", "live"])
             view._handle_results_tick(SimpleNamespace(args={"uid": sample["uid"], "field": "live", "value": True}))
             self.assertEqual([folder for folder, _label in view._live_runs()], [video.run])
-            view.state = replace(view.state, index=0)                                        # 1. Files
+            view.state = replace(view.state, index=0)                                        # 1. Runs
             view._handle_matrix_change(SimpleNamespace(args={"uid": video.uid, "field": "active", "value": False}))
             self.assertFalse(video.active)
             self.assertEqual(view._sample_rows(), [])                                        # unticked here: gone downstream
@@ -385,7 +389,7 @@ class SetTests(unittest.TestCase):
             view._use_condition("nothing")
             self.assertEqual([row.active for row in view.matrix], [True, True, False])
             c.active = True
-            view.state = replace(view.state, index=2)                                    # 3. Results
+            view.state = replace(view.state, index=3)                                    # 4. Results
             self.assertEqual([row.name for row in view._for_results()],
                              ["Oil A_rep1", "Oil A_rep2", "Water_rep1"])                 # built from the sets
             view._clear_condition()
@@ -447,10 +451,10 @@ class StoredResultTests(unittest.TestCase):
 
 
 class RunTests(unittest.TestCase):
-    """Run does what each row's colour says: red analyses, yellow applies the gates, green nothing."""
+    """Run analyses the red rows of 2. Analyse; Apply recomputes the yellow rows of 3. Filter from the stored rows."""
 
     def _view_with_result(self, tmp: Path):
-        from tests.test_analyze_gates import _rows
+        from tests.test_analyze_filters import _rows
 
         store = Registry(tmp / "analyze")
         view = _make_view(store)
@@ -464,46 +468,65 @@ class RunTests(unittest.TestCase):
         result_dir = store.result_dir(video, view._engine_settings(clip))
         result_dir.mkdir(parents=True)
         (result_dir / "result.json").write_text(json.dumps({"analyzed_at": "2026-12-10T10:00:00+00:00", "window": "whole",
-                                                            "total_droplets": 10, "file_id": "f1", "settings": {}}))
+                                                            "total_droplets": 10, "file_id": "f1", "settings": {},
+                                                            "frame_width": 400, "frame_height": 80}))
         (result_dir / "rows.jsonl").write_text("\n".join(json.dumps(row) for row in _rows()) + "\n")
         return view, clip, result_dir
 
-    def test_a_row_is_red_yellow_or_green_and_run_applies_the_gates_without_detection(self):
+    def test_analyse_is_red_or_green_and_filter_is_yellow_until_apply_recomputes_from_the_rows(self):
         import asyncio
 
         with tempfile.TemporaryDirectory() as tmp:
             view, clip, result_dir = self._view_with_result(Path(tmp))
             view.state = replace(view.state, index=1)                                    # 2. Analyse
 
-            self.assertEqual(view._run_state(clip), "gates")                              # analysed, no summary yet
-            self.assertEqual(view._progress()[1], "1 ticked · 0 to analyse · 1 gates to apply · 0 up to date")
+            self.assertEqual(view._run_state(clip), "done")                               # analysed: green here
+            self.assertEqual(view._progress()[1], "1 ticked · 0 to analyse · 1 done")
             self.assertEqual([spec["label"] for spec in view._action_specs("analyse")], ["Run", "Stop"])
-            self.assertEqual(view._results()[0].droplets, 10)                             # no gates applied yet
-
             asyncio.run(view._run())
+            self.assertEqual(view.notices[-1], ("secondary", "Every ticked file is analysed."))
+            self.assertEqual(view._results()[0].droplets, 10)                             # no summary: every object
+            view.state = replace(view.state, index=2)                                    # 3. Filter
+            self.assertEqual([spec["label"] for spec in view._action_specs("filter")], ["Apply"])
+            self.assertTrue(view._guard_value("has_analysed"))
+            self.assertEqual(view._filter_state(clip), "filter")                          # no summary yet: yellow
+            self.assertEqual(view._progress()[1], "1 sample analysed · 1 filters to apply · 0 up to date")
+            rows = view._filter_rows()
+            self.assertEqual((rows[0]["state"], rows[0]["whole"], rows[0]["size_min"], rows[0]["size_max"]),
+                             ("filter", True, 105.0, 175.0))                              # the window from the mode ± 25 %
+            self.assertEqual(clip.filters["size_max"], 175.0)                             # kept with the sample
+
+            view._apply_filters()
 
             self.assertTrue((result_dir / "summary.json").is_file())
-            self.assertEqual(view._run_state(clip), "done")
-            self.assertEqual(view._results()[0].droplets, 6)                              # the summary's gates apply
-            self.assertIn("1 merged", view._sample_rows()[1]["cv_gates"])
+            self.assertEqual(view._filter_state(clip), "done")
+            self.assertEqual(view._results()[0].droplets, 6)                              # the summary's filters apply
+            self.assertIn("4 of 10", view._sample_rows()[1]["cv_excluded"])
+            self.assertIn("outside the size window", view._sample_rows()[1]["cv_excluded"])
             self.assertEqual(view.notices[-1][0], "success")
-            asyncio.run(view._run())
-            self.assertEqual(view.notices[-1], ("secondary", "Every ticked file is up to date."))
-            view._set_gate(clip, "merged", "on", False)                                   # a gate changed: yellow
-            self.assertEqual(view._run_state(clip), "gates")
+            view._apply_filters()
+            self.assertEqual(view.notices[-1], ("secondary", "Every ticked sample is filtered as set."))
+            view._handle_filter_change(SimpleNamespace(args={"uid": clip.uid, "field": "size_max", "value": ""}))
+            self.assertIsNone(clip.filters["size_max"])                                   # no upper bound
+            self.assertEqual(view._filter_state(clip), "filter")                          # a filter changed: yellow
             self.assertEqual(view._results()[0].droplets, 6)                              # Results keep the last summary
-            self.assertEqual(view._row_result(clip, gates=clip.gates).droplets, 6)        # the window still shuts it
-            view._set_gate(clip, "mode", "on", False)                                     # the window off: each gate alone
-            self.assertEqual(view._row_result(clip, gates=clip.gates).droplets, 7)        # the editor previews the change
-            self.assertEqual(_make_view(view.store).matrix[0].gates["merged"]["on"], False)   # kept with the file
-            asyncio.run(view._run())
-            self.assertEqual((view._run_state(clip), view._results()[0].droplets), ("done", 7))
+            self.assertEqual(view._row_result(clip, filters=view._row_filters(clip)).droplets, 7)   # the editor previews it
+            view._handle_filter_header_set("whole", False)                                # on every ticked sample
+            self.assertEqual(view._row_result(clip, filters=view._row_filters(clip)).droplets, 8)
+            self.assertEqual(_make_view(view.store).matrix[0].filters["whole"], False)    # kept with the sample
+            view._apply_filters()
+            self.assertEqual((view._filter_state(clip), view._results()[0].droplets), ("done", 8))
+            self.assertEqual(view._results()[0].filters["whole"], False)
+            self.assertNotIn("whole", view._engine_settings(clip))                        # the engine knows no filter
             clip.settings["k_sigma"] = 6.0                                                 # detection changed: red
             self.assertEqual(view._run_state(clip), "analyse")
             self.assertEqual(view._analyse_rows()[0]["state"], "analyse")
+            self.assertEqual(view._filter_rows(), [])                                     # not analysed as set: not on Filter
+            view._handle_filter_change(SimpleNamespace(args={"uid": clip.uid, "field": "active", "value": False}))
+            self.assertFalse(clip.to_filter)
 
     @unittest.skipUnless(find_spec("nicegui"), "NiceGUI is not installed")
-    def test_every_stage_renders_with_the_gates_and_the_card(self):
+    def test_every_stage_renders_and_both_editors_look_alike(self):
         from nicegui import Client
         from nicegui.page import page
 
@@ -517,38 +540,42 @@ class RunTests(unittest.TestCase):
             view._append_source(folder)
             images = view.matrix[-1]
             view._summarise([clip])
-            clip.settings["preview_frame"] = 36
-            view._click_frame(clip, 200, 40)
-            for index in (0, 1, 2):
+            view.show_stages = view.show_filter_tiles = True
+            for index in (0, 1, 2, 3):
                 view.state = replace(view.state, index=index)
                 for uid in (clip.uid, images.uid):
                     view.selected_uid = uid
                     with Client(page(""), request=None):
                         view.render()                                              # every stage, both editors
                     if index == 1 and uid == images.uid:
-                        self.assertIn("gate_rules", view._refs)                    # the gates beside the corrections
-                        self.assertIn("object_card", view._refs)
+                        self.assertIn("image_stages", view._refs)                  # the image's stage tiles
+                        self.assertIn("Run the folder first", view._refs["image_stages"].content)
+                    if index == 2 and uid == clip.uid:
+                        self.assertIn("filter_counts", view._refs)                 # the filter editor, for a video
+                        self.assertIn("filter_chart", view._refs)
+                        self.assertEqual(view._refs["filter_counts"].rows[1]["count"], 6)   # kept
             self.assertEqual((images.sample_id, images.settings["px_to_um"]), ("imgs", 0.88))   # the metadata's scale
+            self.assertNotIn("mode_pct", images.settings)                                      # no gate settings
 
-    def test_a_rule_by_example_is_written_from_the_clicked_object(self):
+    def test_the_filter_editor_shows_the_frames_detections_as_kept_or_excluded(self):
         with tempfile.TemporaryDirectory() as tmp:
             view, clip, _result_dir = self._view_with_result(Path(tmp))
-            view._summarise([clip])
-            clip.settings["preview_frame"] = 36                                            # the merged droplet's frame
+            filters = view._row_filters(clip)
+            clip.settings["preview_frame"] = 36                                            # the long droplet's frame
 
-            view._click_frame(clip, 200, 40)
+            outcomes = view._filter_outcomes(clip, 36, filters)
+            svg = view._filter_overlay_svg(clip, outcomes, 400, 80)
 
-            self.assertIsNotNone(view._picked)
-            props, klass = view._picked_object(clip)
-            self.assertEqual((klass, round(props["size"])), ("merged", 300))
-            view._exclude_like(clip, props)
-            self.assertEqual(len(clip.gates["rules"]), 1)
-            self.assertEqual(view._run_state(clip), "gates")
-            self.assertEqual(view._row_result(clip, gates=clip.gates).gate_report["classes"]["rule"]["count"], 1)
-            view._include_like(clip, props)
-            self.assertEqual(clip.gates["rules"], [])
-            view._click_frame(clip, 5, 5)                                                   # nothing there
-            self.assertIsNone(view._picked)
+            self.assertEqual([why for _d, why in outcomes], ["size"])
+            self.assertIn("ov-excluded", svg)
+            self.assertIn("outside the size window", svg)
+            self.assertEqual([why for _d, why in view._filter_outcomes(clip, 4, filters)], [None])   # a main droplet: kept
+            self.assertIn("ov-kept", view._filter_overlay_svg(clip, view._filter_outcomes(clip, 4, filters), 400, 80))
+            self.assertEqual([why for _d, why in view._filter_outcomes(clip, 40, filters)], ["cut"])
+            report = view._row_result(clip, filters=filters).filter_report
+            rows = {row["item"].strip(): row["count"] for row in _filter_count_rows(report)}
+            self.assertEqual((rows["Objects"], rows["Kept"], rows["Excluded"], rows["cut by the edge"]), (10, 6, 4, 1))
+            self.assertEqual(_filter_count_rows({})[0]["count"], 0)
 
 
 class StopTests(unittest.TestCase):
@@ -622,7 +649,7 @@ class DownstreamTests(unittest.TestCase):
         self.assertIsNone(view._use_state())                                              # some to run
         view._handle_use_all(True)
         self.assertTrue(b.to_run)
-        view.state = replace(view.state, index=0)                                        # 1. Files
+        view.state = replace(view.state, index=0)                                        # 1. Runs
         view._handle_matrix_change(SimpleNamespace(args={"uid": b.uid, "field": "active", "value": False}))
         self.assertEqual((b.active, b.to_run), (False, True))
         self.assertEqual([row["rep"] for row in view._files_rows() if row["kind"] == "sample"],
@@ -842,10 +869,10 @@ class SampleTests(unittest.TestCase):
                                                                  ("Cells M", "pressure 310 mbar")])   # the video's own
             self.assertEqual(view._details(row)[0], ("Run", run.run_id))
 
-    def test_a_files_status_is_new_done_gates_or_stale(self):
+    def test_a_files_status_is_new_done_or_stale_and_its_filter_state_yellow_or_green(self):
         from unittest.mock import patch
 
-        from admet.ui.analyze_gates import normalize_gates
+        from admet.ui.analyze_filters import filter_settings
         from admet.ui.analyze_results import StoredResult
 
         view = _make_view()
@@ -858,16 +885,20 @@ class SampleTests(unittest.TestCase):
             view._running, view._running_uids = True, {row.uid}
             self.assertEqual((view._file_status(row), view._run_state(row)), ("running", "running"))
             view._running, view._running_uids = False, set()
+            self.assertEqual(view._filter_state(row), "analyse")                       # not on 3. Filter at all
         stored = StoredResult(source_path=Path(row.source_path), engine="opencv", sample_id="v", result_dir=Path("/r"),
-                              metadata={}, summary={"gates": normalize_gates({})})
-        with patch.object(view, "_stored_result", return_value=stored):
+                              metadata={}, summary={"filters": filter_settings({})})
+        with patch.object(view, "_stored_result", return_value=stored), patch.object(view, "_row_result", return_value=None):
             self.assertEqual((view._file_status(row), view._run_state(row)), ("done", "done"))
-            row.gates = {"mode": {"pct": 30}}                                    # a gate changed since the summary
-            self.assertEqual((view._file_status(row), view._run_state(row)), ("gates", "gates"))
-            self.assertIn("dot-gates", view._analyse_row(row)["status"])
-            self.assertEqual(view._analyse_row(row)["state"], "gates")
-        with patch.object(view, "_stored_result", return_value=replace(stored, summary={})):
-            self.assertEqual(view._run_state(row), "gates")                      # no summary yet: Run makes one
+            self.assertEqual(view._filter_state(row), "done")
+            self.assertEqual(view._analyse_row(row)["state"], "done")
+            row.filters["size_min"] = 30                                              # a filter changed since the summary
+            self.assertEqual((view._run_state(row), view._filter_state(row)), ("done", "filter"))   # red/green stay; yellow on Filter
+            self.assertIn("dot-filter", view._filter_rows()[0]["status"])
+            self.assertEqual(view._filter_rows()[0]["state"], "filter")
+        with patch.object(view, "_stored_result", return_value=replace(stored, summary={})), \
+                patch.object(view, "_row_result", return_value=None):
+            self.assertEqual(view._filter_state(row), "filter")                     # no summary yet: Apply makes one
         row.last_result = "abc"
         with patch.object(view, "_stored_result", return_value=None):
             self.assertIn("dot-stale", view._analyse_row(row)["status"])

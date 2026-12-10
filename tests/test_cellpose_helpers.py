@@ -102,6 +102,39 @@ class OmeMetadataTests(unittest.TestCase):
             self.assertIsNone(CELLPOSE_SETTINGS.defaults()["px_to_um"])                   # unset: the metadata decides
 
 
+class ImageStagesTests(unittest.TestCase):
+    """The stages of one image come from the folder's stored run, as the video's come from its frames."""
+
+    def test_the_stages_show_the_image_the_masks_and_the_measured_objects(self):
+        import cv2
+
+        from admet.engines.cellpose.debug import STAGES, image_stages
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "imgs"
+            folder.mkdir()
+            image = np.full((64, 96), 180, np.uint8)
+            cv2.circle(image, (48, 32), 20, 90, -1)
+            cv2.imwrite(str(folder / "set1_a01f03d4.png"), image)
+            result_dir = Path(tmp) / "results" / "k"
+            self.assertIn("Run the folder first", image_stages(folder, None, 3)["error"])
+            self.assertIn("Run the folder first", image_stages(folder, result_dir, 3)["error"])
+            cache = Cache(load_config(), cache_dir=result_dir)
+            ring = ",".join(f"{48 + int(20 * np.cos(a))},{32 + int(20 * np.sin(a))}" for a in np.linspace(0, 6.2, 24))
+            cache.save_frame("set1_a01f03d4.png", image, [ring])
+            self.assertTrue(cache.has_frame("set1_a01f03d4.png"))
+
+            stages = image_stages(folder, result_dir, 3, px_to_um=0.88)
+
+            self.assertEqual(stages["error"], "")
+            self.assertEqual(tuple(stages["images"]), STAGES)
+            self.assertEqual(stages["count"], 1)
+            self.assertTrue(all(img.shape == (64, 96, 3) for img in stages["images"].values()))
+            self.assertFalse(np.array_equal(stages["images"]["masks"], stages["images"]["image"]))   # the mask is filled
+            self.assertFalse(np.array_equal(stages["images"]["objects"], stages["images"]["image"]))  # outlined, sized
+            self.assertIn("No image 9", image_stages(folder, result_dir, 9)["error"])
+
+
 class CellposeHelperTests(unittest.TestCase):
     def test_load_config_returns_builtin_defaults(self):
         config = load_config()

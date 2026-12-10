@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from admet.core.engine import ParamKind
+from admet.ui.analyze_filters import FILTER_FIELDS, FILTER_KINDS
 
 # The settings a file can carry, in the order their columns go: the field, its label, its kind, the
 # engines it applies to. Each is a column of the Analyse table when chosen, with a value in its header
@@ -29,6 +30,8 @@ SETTING_FIELDS: tuple[tuple[str, str, ParamKind, tuple[str, ...]], ...] = (
     ("detect_inclusions", "Detect inclusions", ParamKind.BOOLEAN, ("cellpose",)),
     ("slide_height_um", "Slide height, µm", ParamKind.FLOAT, ("cellpose",)),
 )
+# The Filter table's columns: the same filters for every engine (see analyze_filters).
+FILTER_COLUMN_LABELS: dict[str, str] = {name: label for name, label, _kind, _default in FILTER_FIELDS}
 MASS_EDIT_FIELDS = SETTING_FIELDS
 # The columns the Analyse table can show, in order: every setting, and two read-only summaries.
 ANALYSE_COLUMN_LABELS: dict[str, str] = {**{field: label for field, label, _kind, _applies in SETTING_FIELDS},
@@ -164,7 +167,7 @@ def analyse_fields(chosen) -> list[str]:
 
 def analyse_columns(fields) -> list[dict[str, Any]]:
     """The Analyse table's columns: Use, the sample, the file, the chosen setting columns, then its status.
-    Where the file came from is on 1. Files, under Details, not here."""
+    Where the file came from is on 1. Runs, under Details, not here."""
     columns = [
         {"name": "active", "label": "Use", "field": "active", "align": "center"},
         {"name": "sample_id", "label": "Sample", "field": "sample_id", "align": "left"},
@@ -208,18 +211,18 @@ def wire_results_table(table: Any, on_change: Any, html_fields: tuple[str, ...],
 
 
 STATUS_TITLES = {"new": "not run", "running": "running", "done": "analysed", "stale": "settings changed since",
-                 "gates": "gates changed since the summary"}
-# What Run does to a row, and the tint it wears: analyse (red), apply the gates (yellow), nothing (green).
-RUN_STATES = ("analyse", "gates", "done", "running")
+                 "filter": "filters changed since the summary"}
+# A row's tint: analyse (red, on 2. Analyse), filter (yellow, on 3. Filter), done (green), running.
+RUN_STATES = ("analyse", "filter", "done", "running")
 RUN_TITLES = {"analyse": "Run analyses it: never run, or its detection changed since",
-              "gates": "Run applies its gates to the stored objects: a gate changed since its summary",
+              "filter": "Apply recomputes its summary from the stored detections: a filter changed since",
               "done": "up to date", "running": "running"}
 # Every cell of a file's row carries its state as a class, so the whole row is tinted; a condition's line is not.
 CELL_CLASS = "props.row.kind === 'condition' ? 'cond-cell' : (props.row.state ? 'run-' + props.row.state : '')"
 
 
 def status_html(status: str, when: str = "") -> str:
-    """A dot for a file's state on 2. Analyse: grey not run, blue running, green done, amber stale or gates."""
+    """A dot for a file's state on 2. Analyse: grey not run, blue running, green done, amber stale or filters to apply."""
     title = STATUS_TITLES.get(status, status) + (f", {when}" if when else "")
     return f'<span class="dot dot-{status}" title="{title}"></span>'
 
@@ -243,7 +246,7 @@ def analyse_row(row: Any, *, range_text: str, crop_text: str, status: str, analy
         "kind": "file",
         "state": state,
         "active": row.to_run,                 # the tick of 2. Analyse: run it
-        "sample_id": row.rep,                 # "rep 2" under its condition's line; the full name is on 1. Files
+        "sample_id": row.rep,                 # "rep 2" under its condition's line; the full name is on 1. Runs
         "auto": "",
         "condition": row.condition,
         "protocol": row.protocol,
@@ -295,6 +298,85 @@ def wire_analyse_table(table: Any, on_change: Any, fields) -> None:
             table.add_slot(f"body-cell-{field}", _required_number_slot(field, applies=f"props.row.{field}_applies",
                                                                         required=required))
     table.on("matrix-change", on_change)
+
+
+def filter_columns() -> list[dict[str, Any]]:
+    """The Filter table's columns: Use, the sample, the file, every filter, then its status."""
+    columns = [
+        {"name": "active", "label": "Use", "field": "active", "align": "center"},
+        {"name": "sample_id", "label": "Sample", "field": "sample_id", "align": "left"},
+        {"name": "source", "label": "File", "field": "source", "align": "left"},
+    ]
+    columns += [{"name": name, "label": label, "field": name, "align": "left"} for name, label in FILTER_COLUMN_LABELS.items()]
+    columns.append({"name": "status", "label": "Status", "field": "status", "align": "left"})
+    return columns
+
+
+def filter_row(row: Any, filters: dict[str, Any], *, status: str, analyzed: str = "", state: str = "") -> dict[str, Any]:
+    """An analysed sample's row of the Filter table: its filters as cells, and STATE, what Apply will do."""
+    cells: dict[str, Any] = {
+        "uid": row.uid, "kind": "file", "state": state, "active": row.to_filter, "sample_id": row.rep, "auto": "",
+        "source": Path(row.source_path).name or row.source_path, "engine": row.engine,
+        "status": status_html(status, analyzed),
+    }
+    for name, kind in FILTER_KINDS.items():
+        value = filters.get(name)
+        cells[name] = bool(value) if kind is ParamKind.BOOLEAN else _number(value)
+        cells[f"{name}_applies"] = True
+    return cells
+
+
+def wire_filter_table(table: Any, on_change: Any) -> None:
+    """Each filter column edits per row, a tick per row says whether Apply takes it; the headers' controls
+    are NiceGUI elements, added by the view into the header-cell slots."""
+    table.add_slot("body-cell-active", _bool_cell_slot("active", applies="props.row.kind !== 'condition'"))
+    table.add_slot("body-cell-sample_id", f"""
+    <q-td :props="props" :class="props.row.kind === 'condition' ? 'cond-cell' : 'sample-cell ' + ({CELL_CLASS})">
+      <span :class="props.row.kind === 'condition' ? 'cond-alias' : ''">{{{{ props.row.sample_id }}}}</span>
+      <span v-if="props.row.auto" class="cond-auto">{{{{ props.row.auto }}}}</span>
+    </q-td>
+    """)
+    table.add_slot("body-cell-source", f"""
+    <q-td :props="props" :class="{CELL_CLASS}"><span v-if="props.row.kind !== 'condition'" class="chip"
+      :title="props.row.source">{{{{ props.row.engine === 'cellpose' ? '▣' : '▶' }}}} {{{{ props.row.source }}}}</span></q-td>
+    """)
+    table.add_slot("body-cell-status", f"""
+    <q-td :props="props" :class="{CELL_CLASS}"><div v-html="props.row.status"></div></q-td>
+    """)
+    for name, kind in FILTER_KINDS.items():
+        if kind is ParamKind.BOOLEAN:
+            table.add_slot(f"body-cell-{name}", _bool_cell_slot(name, applies=f"props.row.{name}_applies"))
+        else:
+            table.add_slot(f"body-cell-{name}", _required_number_slot(name, applies=f"props.row.{name}_applies",
+                                                                       required=False))
+    table.on("matrix-change", on_change)
+
+
+def filter_field_kind(field: str) -> ParamKind | None:
+    return FILTER_KINDS.get(field)
+
+
+def apply_filter_setting(rows: list[Any], field: str, value: Any) -> list[Any]:
+    """Set one filter on every row ticked on 3. Filter; the rows that changed."""
+    kind = FILTER_KINDS.get(field)
+    if kind is None:
+        return []
+    changed = []
+    for row in rows:
+        if not (row.active and row.to_filter):
+            continue
+        new = cast_filter_value(kind, value)
+        if row.filters.get(field) != new:
+            row.filters[field] = new
+            changed.append(row)
+    return changed
+
+
+def cast_filter_value(kind: ParamKind, value: Any) -> Any:
+    """A filter's value typed: a size bound left empty is None, no bound."""
+    if kind is ParamKind.BOOLEAN:
+        return bool(value)
+    return _number(value)
 
 
 def setting_key(field: str, engine: str) -> str:

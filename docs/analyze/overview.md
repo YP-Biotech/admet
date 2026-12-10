@@ -38,12 +38,13 @@ The list comes back as you left it.
 
 | Stage | What you do there |
 |---|---|
-| **1. Files** | **Add folder…** takes a folder of runs (a data folder, the export folder on the server, or one run) and lists every run's videos as samples under their generation condition; **Add files…** takes single videos and image folders. Tick **Use** on the samples to take on; put an image folder into its sample from the picker. The selected sample's first frame and facts are shown below the list. Only ticked files go on to 2. Analyse and 3. Results. |
-| **2. Analyse** | Fill in **µm/px** and **FPS** for every ticked file (red cells are missing; both are prefilled from the recording or the images' metadata), set a file up on its preview when it needs a crop, other detection or other gates, then **Run**. Each row's colour says what Run does to it: **red** is analysed (never run, or its detection changed since), **yellow** has its gates applied again to the stored objects (no detection), **green** is left as it is. **Stop** ends a run at its next step. |
-| **3. Results** | View only: one row per sample with its numbers, the plots, and **Export…** / **Export plots**. |
+| **1. Runs** | **Add folder…** takes a folder of runs (a data folder, the export folder on the server, or one run) and lists every run's videos as samples under their generation condition; **Add files…** takes single videos and image folders. Tick **Use** on the samples to take on; put an image folder into its sample from the picker. The selected sample's first frame and facts are shown below the list. Only ticked files go on to the stages after it. |
+| **2. Analyse** | How each file is analysed: fill in **µm/px** and **FPS** for every ticked file (red cells are missing; both are prefilled from the recording or the images' metadata), set a file up on its preview when it needs a crop or other detection, then **Run**. A **red** row is analysed (never run, or its detection changed since), a **green** one is done. The engines detect and measure only. **Stop** ends a run at its next step. |
+| **3. Filter** | What is worked with, out of the raw detections: one row per analysed sample with its filters, plain ranges on what was measured. A **yellow** row's filters changed since its summary was made; **Apply** recomputes it from the stored detections, with no new detection; **green** is up to date. The selected sample is shown with every detection drawn, kept or excluded. |
+| **4. Results** | View only: one row per sample with the kept objects' numbers and what was excluded, the plots, and **Export…** / **Export plots**. |
 
 Image folders are analysed with Cellpose and videos with OpenCV; both go through the
-same three stages.
+same four stages.
 
 ## Samples and files
 
@@ -79,7 +80,7 @@ Label what you collected with the sample's id: rename the folder the microscope
 writes so that its name holds the id, anywhere in it, in any case, with the parts
 joined by `-`, `_`, `.`, a space or nothing, the replicate as `r2` or `rep2`:
 `K7Q-03-r2_set101.2026-11-26-14-03-11`, `k7q_03_rep2`. Watch the folder the
-microscope writes into (**Add folder…** on 1. Files) and every folder of
+microscope writes into (**Add folder…** on 1. Runs) and every folder of
 images named with an id is listed by itself and put into the sample of that id,
 in the condition of its video, when the video is there. Put elsewhere or taken out
 by hand, it stays where you put it. A folder with an id no run has is a sample of
@@ -100,7 +101,7 @@ control` when there is one, else from the protocol itself. Runs of one protocol 
 the same setpoints thus fall into one condition on their own, whatever day they
 ran. Type over a condition's line to give it an alias, `Oil 300`; the derived
 condition stays beside it, and every sample of the condition takes the alias in its
-name. Conditions carry through to 3. Results: the table groups its lines by
+name. Conditions carry through to 4. Results: the table groups its lines by
 condition with the condition in a column, every file of a condition shares its hue
 in the plots with a shade per file, and the export carries the condition and the
 replicate of every row. A file in no condition is grouped by its sample name alone.
@@ -165,15 +166,17 @@ L/w), and **skip left / right** (% of
 the width left out, where droplets form and where they leave) and the **gate** (% of
 the width, where droplets are counted as they pass). The run always searches the
 whole width and keeps every droplet; the window and the gate choose among them.
-Tick *Show detection stages* to see each detection step on the preview frame,
-the last tile showing the droplets in their gate classes. *Reset settings*, by
-the editor's title, puts the selected file back to the defaults and to its scale
-and FPS.
+Tick *Show detection stages* to see each detection step on the preview frame.
+*Reset settings*, by the editor's title, puts the selected file back to the
+defaults and to its scale and FPS. The two editors, a video's and an image
+folder's, are laid out alike: the facts first (the one scale line, what the file
+holds), the engine's own settings, and the frame or image with its detection
+stages.
 
 ### One scale
 
-A file has one scale, shown on 1. Files with where it comes from, and nothing
-else. A video's is the µm/px its channel's walls give: the walls measured when
+A file has one scale, shown on 1. Runs and in the editor with where it comes
+from, and nothing else. A video's is the µm/px its channel's walls give: the walls measured when
 the recording started, else the walls measured now on the video itself, with the
 recording's channel width (else 125 µm) in the same line; only when no walls are
 found does the scale the record carries from control stand in. An image folder's
@@ -199,17 +202,13 @@ will do to it:
 
 - **red**: analyse. The file was never run, or a detection setting (frame range,
   crop, threshold, satellite size, min area) changed since its result was made.
-- **yellow**: apply the gates. The file has its result, but a gate changed since
-  its summary was last made (or no summary was made yet): Run computes the summary
-  again from the stored objects, with no detection.
-- **green**: nothing to do; the result and the summary are as set up now.
+- **green**: done; the result is there as set up now.
 
-The dot in the **Status** column says the same: grey not run, blue running,
-amber a change since, green up to date. Run analyses the red files first, then
-makes the summary of every red and yellow one; **Stop** ends a run at its next
-step, and the files already finished keep their results. 3. Results and the
-export read every file with the gates of its last summary, so what they show
-follows Run, not the edit in hand; the editor previews the gates as they are.
+The dot in the **Status** column says the same: grey not run, blue running, amber
+its detection changed since, green done. **Stop** ends a run at its next step,
+and the files already finished keep their results. A freshly analysed file gets
+its first summary at once, with its sample's filters as they are, so 4. Results
+has it without a step of your own.
 
 ## Setting an image folder up
 
@@ -228,54 +227,49 @@ turns the correction off. Areas stay the footprints measured. The editor shows e
 image with the stored droplets drawn over it: a circle per droplet with its
 inclusion count. Corrections are made on the image: **click** a droplet to switch
 it off (or back on), **shift-click** to add an inclusion, **alt-click** to remove
-one; **ctrl-click** only shows the droplet's properties card. They are saved with
-the project and count on **3. Results** and in the export; the stored rows stay as
-found, and *Clear corrections* drops them. The folder's scale comes from its
-images' metadata (see [One scale](#one-scale)), and an image folder added with
-**Add files…** whose name carries no sample id is a sample of its own, named
-after the folder.
+one. They are saved with the project and count on **4. Results** and in the export;
+the stored rows stay as found, and *Clear corrections* drops them. Tick *Show
+detection stages* to see the selected image through the pipeline, as the video
+editor shows a frame: the image (the min-projection, its contrast equalised), the
+segmentation masks Cellpose found and the measured objects (each outline with its
+equivalent diameter); the stages come from the folder's stored run, so they appear
+once the folder has been run. The folder's scale comes from its images' metadata
+(see [One scale](#one-scale)), and an image folder added with **Add files…** whose
+name carries no sample id is a sample of its own, named after the folder.
 
-## Gates
+## Filtering what is worked with
 
-Detection stores every object once, with the same properties for a video's
-droplet and an image's: its size (L and W along and across the channel for a
-video, d_eq for an image), its circularity and solidity, how bright it is inside
-against the empty field, where it is, and whether the frame's edge cuts it. A
-**gate** is a rule on these properties, kept with the file in the registry and
-applied when the summary is computed from the stored rows: a gate never runs
-detection again. Changing one turns the row yellow until Run makes the summary
-again.
+The engines detect and measure; they class nothing. **3. Filter** chooses, out of
+every object an engine stored, what the results are made of. Its table has one
+row per analysed sample, the filters as its columns, the same for a video and an
+image folder; a value typed in a column's header lands on every ticked row, and
+every column also edits per row. A filter is a plain range on what was measured,
+and the outcome is **kept** or **excluded**:
 
-The built-in gates sit beside the stages in the editor, each on or off with its
-parameter:
-
-| Gate | Parameter | What it takes out |
+| Filter | Default | What it keeps |
 |---|---|---|
-| **Whole objects only** | margin, px (2) | objects touching the frame's edge: a video's left and right edges, an image's four |
-| **Main mode ±** | % (25) | everything outside the window around the main mode; the mode is the median of the objects within the window around the densest size |
-| **Satellites** | % below the mode (25) | small objects not brighter inside than the main ones |
-| **Bubbles** | brightness, × the main (1.1) | small objects brighter inside than the main ones by this factor: a bubble or a lens |
-| **Merged** | % above the mode (25) | objects larger than the window: merged droplets |
+| **Whole objects only**, with its **margin** in px | on, 2 px | objects not touching the frame's edge within the margin: a video's left and right edges (the walls bound it above and below), an image's four |
+| **Size min** and **Size max**, µm | the main mode ± 25 % | objects in the window; the size is L along the channel for a video's droplet, d_eq for an image's. The window starts at the mode of the sizes found, and is then a pair of numbers of your own; an empty bound is no bound |
+| **Circularity** min–max | off, 0–1 | when ticked, objects whose circularity is within the range |
+| **Brightness** min–max | off, 0–2 | when ticked, objects whose interior brightness, over the empty field's, is within the range |
 
-With the main-mode gate on, every object outside its window is excluded and
-reported by its class; with it off, the satellite, bubble and merged gates each
-decide for their own class. An object the engine measured no brightness for is a
-satellite when small.
+An object fails the first filter it does not pass, in that order, and the filter
+that excluded it is named: the summary reports per filter how many objects it
+removed and what share of the volume. A property the engine did not measure fails
+no filter.
 
-**Rules by example.** Click a droplet on the frame (ctrl-click on an image) and
-its properties card opens under it: L × W or d_eq, volume, circularity, solidity,
-brightness inside, position, and its class under the gates as they are. **Exclude
-objects like this** writes a rule from them, its size and brightness within ± 15 %
-and its shape within ± 0.1, into the file's gates, where it reads as
-`exclude size 255–345 µm, brightness 0.51–0.69, …` with a way to drop it;
-**Include objects like this** removes every rule the object matches. A rule comes
-before the built-in gates.
+A row is **yellow** when its filters changed since its summary was last made, or
+no summary was made yet; **Apply** then makes the summary again from the stored
+detections, with no new detection, and the row turns **green**. 4. Results and
+the export read every sample with the filters of its last summary, so what they
+show follows Apply; the editor below the table previews the filters as they are.
 
-What the gates did is reported for every sample on 3. Results and in the export:
-the main mode, the kept objects' median size and CV, and per class the count and
-the share of the volume it excluded. The stage tile *Gates* outlines the preview
-frame's droplets in their classes: main green, satellites orange, bubbles cyan,
-merged red, cut grey.
+The editor is the same for both engines: the frame or image (pick it with the
+slider) with every stored detection drawn, kept green and excluded red (hover one
+for the filter that excluded it); *Show what each filter removed*, one tile per
+filter in force with the objects it removed outlined; the sample's filters; the
+counts, every object, kept and excluded, and per filter what it removed, with the
+volume shares; and a histogram of every object's size with the kept window shaded.
 
 ## Results
 
@@ -283,13 +277,15 @@ The stage is one page with one table, in the Action Panel: one line per sample
 under its condition's line. Each sample has a tick per source it has, **OpenCV**
 for its video's analysis, **Cellpose** for its image folder's, **Live** for what
 the rig measured while the video was recorded, with that source's numbers beside
-the tick: droplets, **L/w** (the main mode's median, with the mean, L, W and w
+the tick: droplets, **L/w** (the kept objects' median, with the mean, L, W and w
 under it), the CV of L, the volume
 per droplet (with the flow's under it when known), the projected diameter, the
-rate and **Excluded**, what each gate took out by count and volume share, from
+rate and **Excluded**, how many of the objects found the filters left out and
+what share of the volume, with per filter what it removed, from
 OpenCV; the median diameter, CV, inclusions per droplet and the exclusions from
 Cellpose; rate and CV from the rig, with its state in
-the rig's colour. A source with no number yet says why, *not run* or *stale*. A
+the rig's colour. Every number is over the kept objects, as filtered on 3. Filter.
+A source with no number yet says why, *not run* or *stale*. A
 tick off greys its numbers and takes that source out of every plot and the export;
 the ticks are remembered. The table follows each tick at once; the plots are drawn
 again once the ticking has rested for a moment, so ticking several samples is one
@@ -321,7 +317,7 @@ marker (`oil_rep2`, `oil #2`) are replicates of one group and share its hue.
 **Export…** asks for a folder on the server, the last one chosen proposed, and a
 background process writes `analysis_<date>_<time>.tar.gz` there; the page stays
 usable while it works and says when the archive is whole. The archive holds a
-folder of the same name with three files, over what is ticked on 3. Results when
+folder of the same name with three files, over what is ticked on 4. Results when
 Export is pressed and read with the settings of the moment, so window, gate, frame
 limit, slide height and hand corrections are applied:
 
@@ -340,18 +336,18 @@ limit, slide height and hand corrections are applied:
   the plug volume of the median droplet and the flow's volume per droplet for
   videos; projected diameter mean, SD and CV, area mean and SD, rate and speed;
   mean inclusions for image folders, and the rig's state for live rows; then the
-  gates' columns, `l_over_w_median`, `projected_diameter_median_um`,
-  `mode_size_um`, `excluded_count`, `excluded_volume_percent` and `excluded`, the
-  exclusions in words.
+  filters' columns, `l_over_w_median`, `projected_diameter_median_um`,
+  `size_min_um`, `size_max_um`, `excluded_count`, `excluded_volume_percent` and
+  `excluded`, the exclusions in words. Every statistic is over the kept objects.
 - `details.json`, everything else: when and with which version, each condition
   with its protocol and setpoints, and each sample with its note and its files,
-  where they came from, their result key, every setting, the gates and their
-  report, the scale and fps, and the live QC in full.
+  where they came from, their result key, every setting, the filters and what they
+  excluded, the scale and fps, and the live QC in full.
 
 ## Where results go
 
 - `analyze/results/<key>/` in the home: one folder per file and detection settings,
   with the detections (`rows.jsonl`), the engine's summary (`result.json`) and,
-  once Run made it, `summary.json`: the gates applied and what they did.
+  once Run or Apply made it, `summary.json`: the filters applied and what they did.
 - `analyze/registry.json`: the folders watched and the file list as left, each
-  file with its settings and its gates.
+  file with its settings and its sample's filters.
