@@ -207,11 +207,19 @@ def wire_results_table(table: Any, on_change: Any, html_fields: tuple[str, ...],
     table.on("matrix-change", on_change)
 
 
-STATUS_TITLES = {"new": "not run", "running": "running", "done": "analysed", "stale": "settings changed since"}
+STATUS_TITLES = {"new": "not run", "running": "running", "done": "analysed", "stale": "settings changed since",
+                 "gates": "gates changed since the summary"}
+# What Run does to a row, and the tint it wears: analyse (red), apply the gates (yellow), nothing (green).
+RUN_STATES = ("analyse", "gates", "done", "running")
+RUN_TITLES = {"analyse": "Run analyses it: never run, or its detection changed since",
+              "gates": "Run applies its gates to the stored objects: a gate changed since its summary",
+              "done": "up to date", "running": "running"}
+# Every cell of a file's row carries its state as a class, so the whole row is tinted; a condition's line is not.
+CELL_CLASS = "props.row.kind === 'condition' ? 'cond-cell' : (props.row.state ? 'run-' + props.row.state : '')"
 
 
 def status_html(status: str, when: str = "") -> str:
-    """A dot for a file's state on 2. Analyse: grey not run, blue running, green done, amber stale."""
+    """A dot for a file's state on 2. Analyse: grey not run, blue running, green done, amber stale or gates."""
     title = STATUS_TITLES.get(status, status) + (f", {when}" if when else "")
     return f'<span class="dot dot-{status}" title="{title}"></span>'
 
@@ -226,11 +234,14 @@ def analyse_condition_row(key: str, alias: str, auto: str) -> dict[str, Any]:
     return cells
 
 
-def analyse_row(row: Any, *, range_text: str, crop_text: str, status: str, analyzed: str = "") -> dict[str, Any]:
-    """A file's row: every setting it can carry (None and "<field>_applies" False where its engine has none)."""
+def analyse_row(row: Any, *, range_text: str, crop_text: str, status: str, analyzed: str = "",
+                state: str = "") -> dict[str, Any]:
+    """A file's row: every setting it can carry (None and "<field>_applies" False where its engine has none),
+    and STATE, what Run will do to it, which tints the row."""
     cells: dict[str, Any] = {
         "uid": row.uid,
         "kind": "file",
+        "state": state,
         "active": row.to_run,                 # the tick of 2. Analyse: run it
         "sample_id": row.rep,                 # "rep 2" under its condition's line; the full name is on 1. Files
         "auto": "",
@@ -256,19 +267,23 @@ def wire_analyse_table(table: Any, on_change: Any, fields) -> None:
     """Each setting column edits per row; a cell is dimmed when the row's engine has no such setting.
     The headers' controls are NiceGUI elements, added by the view into the header-cell slots."""
     table.add_slot("body-cell-active", _bool_cell_slot("active", applies="props.row.kind !== 'condition'"))
-    table.add_slot("body-cell-sample_id", """
-    <q-td :props="props" :class="props.row.kind === 'condition' ? 'cond-cell' : 'sample-cell'">
-      <span :class="props.row.kind === 'condition' ? 'cond-alias' : ''">{{ props.row.sample_id }}</span>
-      <span v-if="props.row.auto" class="cond-auto">{{ props.row.auto }}</span>
+    table.add_slot("body-cell-sample_id", f"""
+    <q-td :props="props" :class="props.row.kind === 'condition' ? 'cond-cell' : 'sample-cell ' + ({CELL_CLASS})">
+      <span :class="props.row.kind === 'condition' ? 'cond-alias' : ''">{{{{ props.row.sample_id }}}}</span>
+      <span v-if="props.row.auto" class="cond-auto">{{{{ props.row.auto }}}}</span>
     </q-td>
     """)
-    table.add_slot("body-cell-source", """
-    <q-td :props="props"><span v-if="props.row.kind !== 'condition'" class="chip"
-      :title="props.row.source">{{ props.row.engine === 'cellpose' ? '\u25A3' : '\u25B6' }} {{ props.row.source }}</span></q-td>
+    table.add_slot("body-cell-source", f"""
+    <q-td :props="props" :class="{CELL_CLASS}"><span v-if="props.row.kind !== 'condition'" class="chip"
+      :title="props.row.source">{{{{ props.row.engine === 'cellpose' ? '\u25A3' : '\u25B6' }}}} {{{{ props.row.source }}}}</span></q-td>
     """)
-    table.add_slot("body-cell-status", """
-    <q-td :props="props"><div v-html="props.row.status"></div></q-td>
+    table.add_slot("body-cell-status", f"""
+    <q-td :props="props" :class="{CELL_CLASS}"><div v-html="props.row.status"></div></q-td>
     """)
+    for field in ("range", "crop"):
+        table.add_slot(f"body-cell-{field}", f"""
+        <q-td :props="props" :class="{CELL_CLASS}">{{{{ props.row.{field} }}}}</q-td>
+        """)
     kinds = dict(FIELD_KINDS)
     for field in analyse_fields(fields):
         if field not in kinds:
@@ -323,7 +338,7 @@ def _required_number_slot(field: str, *, applies: str = "true", required: bool =
     # For a required field, empty or zero is "missing": the cell is outlined red until a value is in.
     missing = f"props.row.{field} > 0 ? '' : 'matrix-missing'" if required else "''"
     return f"""
-    <q-td :props="props">
+    <q-td :props="props" :class="{CELL_CLASS}">
       <q-input v-if="{applies}" dense outlined type="number" step="any" input-class="matrix-num"
         :class="{missing}"
         v-model.number="props.row.{field}"
@@ -339,7 +354,7 @@ def _text_cell_slot(field: str, *, placeholder: str = "") -> str:
     """A text field per row; PLACEHOLDER names the row field shown greyed when nothing is written."""
     hint = f' :placeholder="props.row.{placeholder}"' if placeholder else ""
     return f"""
-    <q-td :props="props">
+    <q-td :props="props" :class="{CELL_CLASS}">
       <q-input dense outlined class="matrix-text" v-model="props.row.{field}"{hint}
         @click.stop @mousedown.stop
         @blur="$parent.$emit('matrix-change', {{uid: props.row.uid, field: '{field}', value: props.row.{field}}})"
@@ -350,7 +365,7 @@ def _text_cell_slot(field: str, *, placeholder: str = "") -> str:
 
 def _bool_cell_slot(field: str, *, applies: str = "true") -> str:
     return f"""
-    <q-td :props="props">
+    <q-td :props="props" :class="{CELL_CLASS}">
       <q-checkbox v-if="{applies}" dense v-model="props.row.{field}"
         @click.stop @mousedown.stop
         @update:model-value="(val, evt) => $parent.$emit('matrix-change', {{uid: props.row.uid, field: '{field}', value: val,

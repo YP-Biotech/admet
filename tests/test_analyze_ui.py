@@ -1,5 +1,7 @@
+import json
 import tempfile
 import unittest
+from dataclasses import replace
 from importlib.util import find_spec
 from pathlib import Path
 from types import SimpleNamespace
@@ -38,8 +40,7 @@ class WorkflowShapeTests(unittest.TestCase):
         workflow = create_analyze_workflow()
 
         self.assertEqual([stage.id for stage in workflow.stages], ["files", "analyse", "results"])
-        self.assertEqual([action.label for action in workflow.stages[1].actions],
-                         ["Analyse all", "Run selected", "Stop", "Reset ticked", "Reset file settings"])
+        self.assertEqual([action.label for action in workflow.stages[1].actions], ["Run", "Stop"])   # one action
         self.assertEqual([action.label for action in workflow.stages[2].actions], ["Export…", "Export plots"])
 
 
@@ -177,7 +178,7 @@ class ReadinessTests(unittest.TestCase):
         self.assertIn("1 missing µm/px or FPS", view._progress()[1])
         view.matrix[1].settings["fps"] = 200
         self.assertTrue(view._guard_value("targets_ready"))
-        self.assertEqual(view._progress()[1], "2 ticked · 0 analysed")
+        self.assertEqual(view._progress()[1], "2 ticked · 2 to analyse · 0 gates to apply · 0 up to date")
 
     def test_an_image_folder_needs_only_its_scale(self):
         view = _make_view()
@@ -445,6 +446,111 @@ class StoredResultTests(unittest.TestCase):
                              {"frame_limit": 3, "detect_inclusions": True, "slide_height_um": None})
 
 
+class RunTests(unittest.TestCase):
+    """Run does what each row's colour says: red analyses, yellow applies the gates, green nothing."""
+
+    def _view_with_result(self, tmp: Path):
+        from tests.test_analyze_gates import _rows
+
+        store = Registry(tmp / "analyze")
+        view = _make_view(store)
+        view._notify = lambda text, kind: view.__dict__.setdefault("notices", []).append((kind, text))
+        video = tmp / "v.avi"
+        video.write_bytes(b"video")
+        clip = MatrixRow(uid=_uid(), source_path=str(video), engine="opencv", sample_id="v",
+                         settings={"microns_per_pixel": 2.0, "fps": 100.0})
+        view.matrix = [clip]
+        view.selected_uid = clip.uid
+        result_dir = store.result_dir(video, view._engine_settings(clip))
+        result_dir.mkdir(parents=True)
+        (result_dir / "result.json").write_text(json.dumps({"analyzed_at": "2026-12-10T10:00:00+00:00", "window": "whole",
+                                                            "total_droplets": 10, "file_id": "f1", "settings": {}}))
+        (result_dir / "rows.jsonl").write_text("\n".join(json.dumps(row) for row in _rows()) + "\n")
+        return view, clip, result_dir
+
+    def test_a_row_is_red_yellow_or_green_and_run_applies_the_gates_without_detection(self):
+        import asyncio
+
+        with tempfile.TemporaryDirectory() as tmp:
+            view, clip, result_dir = self._view_with_result(Path(tmp))
+            view.state = replace(view.state, index=1)                                    # 2. Analyse
+
+            self.assertEqual(view._run_state(clip), "gates")                              # analysed, no summary yet
+            self.assertEqual(view._progress()[1], "1 ticked · 0 to analyse · 1 gates to apply · 0 up to date")
+            self.assertEqual([spec["label"] for spec in view._action_specs("analyse")], ["Run", "Stop"])
+            self.assertEqual(view._results()[0].droplets, 10)                             # no gates applied yet
+
+            asyncio.run(view._run())
+
+            self.assertTrue((result_dir / "summary.json").is_file())
+            self.assertEqual(view._run_state(clip), "done")
+            self.assertEqual(view._results()[0].droplets, 6)                              # the summary's gates apply
+            self.assertIn("1 merged", view._sample_rows()[1]["cv_gates"])
+            self.assertEqual(view.notices[-1][0], "success")
+            asyncio.run(view._run())
+            self.assertEqual(view.notices[-1], ("secondary", "Every ticked file is up to date."))
+            view._set_gate(clip, "merged", "on", False)                                   # a gate changed: yellow
+            self.assertEqual(view._run_state(clip), "gates")
+            self.assertEqual(view._results()[0].droplets, 6)                              # Results keep the last summary
+            self.assertEqual(view._row_result(clip, gates=clip.gates).droplets, 6)        # the window still shuts it
+            view._set_gate(clip, "mode", "on", False)                                     # the window off: each gate alone
+            self.assertEqual(view._row_result(clip, gates=clip.gates).droplets, 7)        # the editor previews the change
+            self.assertEqual(_make_view(view.store).matrix[0].gates["merged"]["on"], False)   # kept with the file
+            asyncio.run(view._run())
+            self.assertEqual((view._run_state(clip), view._results()[0].droplets), ("done", 7))
+            clip.settings["k_sigma"] = 6.0                                                 # detection changed: red
+            self.assertEqual(view._run_state(clip), "analyse")
+            self.assertEqual(view._analyse_rows()[0]["state"], "analyse")
+
+    @unittest.skipUnless(find_spec("nicegui"), "NiceGUI is not installed")
+    def test_every_stage_renders_with_the_gates_and_the_card(self):
+        from nicegui import Client
+        from nicegui.page import page
+
+        from tests.test_cellpose_helpers import ome_png
+
+        with tempfile.TemporaryDirectory() as tmp:
+            view, clip, _result_dir = self._view_with_result(Path(tmp))
+            folder = Path(tmp) / "imgs"
+            folder.mkdir()
+            ome_png(folder / "a01f00d4.png", pixel_size=0.88)
+            view._append_source(folder)
+            images = view.matrix[-1]
+            view._summarise([clip])
+            clip.settings["preview_frame"] = 36
+            view._click_frame(clip, 200, 40)
+            for index in (0, 1, 2):
+                view.state = replace(view.state, index=index)
+                for uid in (clip.uid, images.uid):
+                    view.selected_uid = uid
+                    with Client(page(""), request=None):
+                        view.render()                                              # every stage, both editors
+                    if index == 1 and uid == images.uid:
+                        self.assertIn("gate_rules", view._refs)                    # the gates beside the corrections
+                        self.assertIn("object_card", view._refs)
+            self.assertEqual((images.sample_id, images.settings["px_to_um"]), ("imgs", 0.88))   # the metadata's scale
+
+    def test_a_rule_by_example_is_written_from_the_clicked_object(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            view, clip, _result_dir = self._view_with_result(Path(tmp))
+            view._summarise([clip])
+            clip.settings["preview_frame"] = 36                                            # the merged droplet's frame
+
+            view._click_frame(clip, 200, 40)
+
+            self.assertIsNotNone(view._picked)
+            props, klass = view._picked_object(clip)
+            self.assertEqual((klass, round(props["size"])), ("merged", 300))
+            view._exclude_like(clip, props)
+            self.assertEqual(len(clip.gates["rules"]), 1)
+            self.assertEqual(view._run_state(clip), "gates")
+            self.assertEqual(view._row_result(clip, gates=clip.gates).gate_report["classes"]["rule"]["count"], 1)
+            view._include_like(clip, props)
+            self.assertEqual(clip.gates["rules"], [])
+            view._click_frame(clip, 5, 5)                                                   # nothing there
+            self.assertIsNone(view._picked)
+
+
 class StopTests(unittest.TestCase):
     def test_stop_asks_the_run_in_hand_to_stop_now_and_only_works_while_running(self):
         from admet.workflows.analyze_runner import AnalysisStop
@@ -624,32 +730,37 @@ class SampleTests(unittest.TestCase):
         view._append_source(folder)
         return view, store, folder
 
-    def test_files_are_listed_as_samples_under_their_condition_and_a_folder_waits_unassigned(self):
+    def test_files_are_listed_as_samples_under_their_condition_and_a_folder_is_a_sample_of_its_own(self):
         with tempfile.TemporaryDirectory() as tmp:
             view, _store, folder = self._view_with_runs(Path(tmp))
 
             samples = view._samples()
             self.assertEqual([(s["name"], s["condition"], s["primary"].rep) for s in samples],
-                             [("Oil 3_rep1", "Oil 3", "rep 1"), ("Oil 3_rep2", "Oil 3", "rep 2"),
-                              ("Oil 3_rep3", "Oil 3", "rep 3")])                      # numbered across the two runs
+                             [("plate3_A1", "", "plate3_A1"), ("Oil 3_rep1", "Oil 3", "rep 1"),
+                              ("Oil 3_rep2", "Oil 3", "rep 2"), ("Oil 3_rep3", "Oil 3", "rep 3")])   # numbered across the two runs
             rows = view._files_rows()
-            self.assertEqual([r["kind"] for r in rows], ["condition", "sample", "sample", "sample", "condition", "unassigned"])
+            self.assertEqual([r["kind"] for r in rows], ["condition", "sample", "sample", "sample", "condition", "sample"])
             self.assertEqual((rows[0]["alias"], rows[0]["count"], rows[0]["active"], rows[0]["mixed"]),
                              ("Oil 3", "3 samples", True, False))
             self.assertEqual((rows[1]["rep"], rows[1]["images"], rows[1]["live"]), ("rep 1", "", ""))
-            self.assertEqual((rows[4]["alias"], rows[4]["fixed"]), ("Unassigned", True))
-            self.assertEqual(rows[5]["images"], "plate3_A1")
+            self.assertEqual((rows[4]["alias"], rows[4]["fixed"]), ("No condition", False))
+            self.assertEqual((rows[5]["rep"], rows[5]["images"]), ("plate3_A1", "plate3_A1"))   # added by hand: its name is the sample
+            self.assertFalse(view.matrix[-1].unassigned)
+            self.assertEqual([r["sample_id"] for r in view._analyse_rows()],
+                             ["Oil 3", "rep 1", "rep 2", "rep 3", "No condition", "plate3_A1"])   # the condition line first
+            self.assertEqual([r["kind"] for r in view._analyse_rows()][:2], ["condition", "file"])
+            view._unassign(view.matrix[-1])
+            self.assertTrue(view.matrix[-1].unassigned)                                # taken out by hand: it waits
+            rows = view._files_rows()
+            self.assertEqual((rows[4]["alias"], rows[4]["fixed"], rows[5]["kind"]), ("Unassigned", True, "unassigned"))
             self.assertEqual([o["label"] for o in rows[5]["options"]],
                              ["Oil 3 · rep 1", "Oil 3 · rep 2", "Oil 3 · rep 3", "new sample…"])
-            self.assertTrue(view.matrix[-1].unassigned)
-            self.assertEqual([r["sample_id"] for r in view._analyse_rows()],
-                             ["Oil 3", "rep 1", "rep 2", "rep 3", "plate3_A1"])              # the condition line first
-            self.assertEqual([r["kind"] for r in view._analyse_rows()][:2], ["condition", "file"])
 
     def test_a_folder_joins_a_sample_from_the_picker_or_becomes_one_of_its_own(self):
         with tempfile.TemporaryDirectory() as tmp:
             view, store, folder = self._view_with_runs(Path(tmp))
             loose = view.matrix[-1]
+            view._unassign(loose)
 
             view._handle_assign(SimpleNamespace(args={"uid": loose.uid, "sample": "Oil 3_rep2"}))
 
@@ -731,24 +842,36 @@ class SampleTests(unittest.TestCase):
                                                                  ("Cells M", "pressure 310 mbar")])   # the video's own
             self.assertEqual(view._details(row)[0], ("Run", run.run_id))
 
-    def test_a_files_status_is_new_done_or_stale(self):
+    def test_a_files_status_is_new_done_gates_or_stale(self):
         from unittest.mock import patch
+
+        from admet.ui.analyze_gates import normalize_gates
+        from admet.ui.analyze_results import StoredResult
 
         view = _make_view()
         row = _row(sample="v")
         view.matrix = [row]
         with patch.object(view, "_stored_result", return_value=None):
-            self.assertEqual(view._file_status(row), "new")
+            self.assertEqual((view._file_status(row), view._run_state(row)), ("new", "analyse"))
             row.last_result = "abc"
-            self.assertEqual(view._file_status(row), "stale")
+            self.assertEqual((view._file_status(row), view._run_state(row)), ("stale", "analyse"))
             view._running, view._running_uids = True, {row.uid}
-            self.assertEqual(view._file_status(row), "running")
+            self.assertEqual((view._file_status(row), view._run_state(row)), ("running", "running"))
             view._running, view._running_uids = False, set()
-        with patch.object(view, "_stored_result", return_value=object()):
-            self.assertEqual(view._file_status(row), "done")
+        stored = StoredResult(source_path=Path(row.source_path), engine="opencv", sample_id="v", result_dir=Path("/r"),
+                              metadata={}, summary={"gates": normalize_gates({})})
+        with patch.object(view, "_stored_result", return_value=stored):
+            self.assertEqual((view._file_status(row), view._run_state(row)), ("done", "done"))
+            row.gates = {"mode": {"pct": 30}}                                    # a gate changed since the summary
+            self.assertEqual((view._file_status(row), view._run_state(row)), ("gates", "gates"))
+            self.assertIn("dot-gates", view._analyse_row(row)["status"])
+            self.assertEqual(view._analyse_row(row)["state"], "gates")
+        with patch.object(view, "_stored_result", return_value=replace(stored, summary={})):
+            self.assertEqual(view._run_state(row), "gates")                      # no summary yet: Run makes one
         row.last_result = "abc"
         with patch.object(view, "_stored_result", return_value=None):
             self.assertIn("dot-stale", view._analyse_row(row)["status"])
+            self.assertEqual(view._analyse_row(row)["state"], "analyse")
 
 
 

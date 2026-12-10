@@ -37,17 +37,15 @@ def create_analyze_workflow() -> Workflow:
                     StageInstruction("No files ticked. Tick Use on 1. Files.", guard="not has_targets"),
                     StageInstruction("Fill in µm/px and FPS for every ticked file: the red cells are missing.",
                                      guard="not targets_ready"),
-                    StageInstruction("Analyse all runs every ticked file that has no result yet or whose detection "
-                                     "settings changed since. Select a file only to crop it or change its detection."),
+                    StageInstruction("Run does what each ticked row's colour says: red is analysed (never run, or "
+                                     "its detection changed since), yellow has its gates applied to the stored "
+                                     "objects (a gate changed since its last summary), green is left as it is. "
+                                     "Select a file to crop it, change its detection or its gates."),
                 ),
                 settings_panel=SettingsSpec("matrix", title="Ticked files"),
                 actions=(
-                    StageAction("Analyse all", "analyze", guard="targets_ready", completes=True),
-                    StageAction("Run selected", "analyze_selected", guard="selected_ready", variant="secondary"),
+                    StageAction("Run", "run", guard="targets_ready", completes=True),
                     StageAction("Stop", "stop_analysis", guard="running", variant="warning"),
-                    StageAction("Reset ticked", "reset_ticked_settings", guard="has_targets", variant="secondary"),
-                    StageAction("Reset file settings", "reset_row_settings", guard="has_selected",
-                                variant="secondary"),
                 ),
                 editor=EditorSpec("file_editor"),
             ),
