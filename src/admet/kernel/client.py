@@ -50,10 +50,11 @@ class Rig:
             raise RigError(f"no kernel at {self.url}: {exc.reason if hasattr(exc, 'reason') else exc}") from None
         return payload if raw else json.loads(payload)
 
-    def receive(self, job: str, out: Path) -> Path:
-        """Subscribe to this job's finished data over the submitting connection."""
+    def receive(self, job: str, out: Path, *, videos: bool = False) -> Path:
+        """This job's delivery (its files, its runs' and their measurements; the videos too with VIDEOS)
+        into the home OUT, waiting until the kernel has measured every recording."""
         from admet.kernel.delivery import receive
-        request = urllib.request.Request(f"{self.url}/jobs/{job}/delivery",
+        request = urllib.request.Request(f"{self.url}/jobs/{job}/delivery" + ("?videos=1" if videos else ""),
                                          headers={"Authorization": f"Bearer {self.token}"})
         out.mkdir(parents=True, exist_ok=True)
         failures = 0
@@ -79,11 +80,13 @@ class Rig:
                 raise RigError(f"Delivery of {job} failed: {exc}. Retry with admet exec fetch {job} --wait-analysis") from exc
 
 
-def follow(rig: Rig, job: str, out: Path, name: str, *, local: bool = False, write: Any = print) -> dict[str, Any]:
-    """JOB's output as it comes, until it ends; its files into OUT's session folder; its last state.
+def follow(rig: Rig, job: str, out: Path, name: str, *, local: bool = False, wait: bool = False,
+           videos: bool = False, write: Any = print) -> dict[str, Any]:
+    """JOB's output as it comes, until it ends; its last state. The delivery (into the home OUT) follows
+    at once when its recordings are measured, else with WAIT; otherwise ``admet exec fetch JOB`` later.
     LOCAL when the kernel runs in this process: Enter answers a waiting job here."""
     folder = out / "jobs" / job
-    write(f"job {job}; receipt in {folder}")
+    write(f"job {job}; delivery into {folder}")
     shown, waiting = 0, ""
     while True:
         state = rig.call("GET", f"/jobs/{job}?since={shown}")
@@ -100,10 +103,16 @@ def follow(rig: Rig, job: str, out: Path, name: str, *, local: bool = False, wri
     write(f"{state['state']}: result {json.dumps(state['result'])}")
     if state["error"]:
         write(state["error"])
-    if unfinished(state):
-        write("Waiting for the kernel to deliver the analyzed recordings.")
-    folder = rig.receive(job, out)
-    write(f"Received job {job} in {folder}; runs: {', '.join(state['runs']) or 'none'}")
+    pending = unfinished(state)
+    if pending and not wait:
+        write(f"measurement pending for {', '.join(pending)}: " + (
+            "a kernel serving this home measures it while idle" if local else
+            f"the rig measures it while idle; later: admet exec fetch {job}"))
+        return state
+    if pending:
+        write(f"waiting for the measurement of {', '.join(pending)}")
+    folder = rig.receive(job, out, videos=videos)
+    write(f"received job {job} in {folder}; runs: {', '.join(state['runs']) or 'none'}")
     state = json.loads((folder / "job.json").read_text(encoding="utf-8"))
     for entry in state.get("analysis", {}).values():
         if entry["state"] == "failed":
@@ -116,7 +125,8 @@ def unfinished(state: dict[str, Any]) -> list[str]:
     return [name for name, entry in (state.get("analysis") or {}).items() if entry["state"] in ("pending", "running")]
 
 
-def fetch(rig: Rig, job: str, out: Path, *, write: Any = print) -> Path:
-    folder = rig.receive(job, out)
-    write(f"Received job {job} in {folder}")
+def fetch(rig: Rig, job: str, out: Path, *, videos: bool = False, write: Any = print) -> Path:
+    """JOB's delivery into the home OUT once its recordings are measured (the videos too with VIDEOS)."""
+    folder = rig.receive(job, out, videos=videos)
+    write(f"received job {job} in {folder}")
     return folder

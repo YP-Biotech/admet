@@ -98,9 +98,16 @@ uv run admet exec status --home ~/.admet            # no --rig: a kernel in this
 uv run admet exec stepped --flows "300,40,40" --hold 5 --simulated   # a simulated kernel in this process
 ```
 
-Set `--rig URL` and `--token TOKEN` for a remote kernel, or use `--home PATH` for a local kernel. Job commands accept `--name NAME` for display and `--out DIR` for the receiving ADMET home (default `rig_jobs`).
+Every one shot takes `--rig URL` and `--token TOKEN` (defaults from the environment), and `--home PATH`
+for a kernel in this process. A job command also takes `--name NAME` (the job's name), `--out DIR` (the
+ADMET home on this computer the delivery goes into, `rig_jobs` by default: `jobs/<id>/`, `runs/<word>/`,
+`analyze/`), `--wait-analysis` and `--videos`.
 
-The submitting CLI follows the job and waits for its analyzed data. It imports the same identifiers, relative paths and metadata into the receiving home. A failed analysis is recorded with the error and the raw recording. After a disconnect, run `admet exec fetch JOB --out DIR` to receive the same delivery again.
+The one shot follows the job's output and returns when the job ends, at rest. Its delivery (the job's
+files, its runs' files, the measurements and reports) comes at once when the rig has already measured the
+recordings, else with `--wait-analysis`, or later with `admet exec fetch JOB`: the rig measures while idle.
+The videos stay on the rig; `--videos` puts them in the delivery too. The delivery keeps the rig's
+identifiers, paths and metadata; a failed measurement comes with its error.
 
 ### The commands
 
@@ -195,7 +202,7 @@ The service commands run at once on the kernel, not as jobs, and print their lin
 | `status` | the liquid used and where the budget came from, the session, the job under way, the analysis queue |
 | `jobs [--limit 10]` | the last jobs and their state, with the run each recorded; the jobs of earlier kernels too |
 | `sessions [--limit 10]` | the session setups kept, newest first, each with its budget |
-| `cancel [JOB]` | cancel a job: the one given, else the one under way |
+| `cancel [JOB]` | cancel a job: the one given, else the one under way; a running one ends the way its command ends, the chip at the session's rest |
 | `estop` | every channel to zero, the job stopped |
 | `continue JOB [TEXT]` | the person at the rig has done what the job waits for, with what they would type |
 
@@ -203,7 +210,9 @@ For an unattended agent, run `admet serve` on the receiving computer. Set `ADMET
 
 #### fetch
 
-`admet exec fetch JOB` waits for acquisition and analysis, then imports the job's delivery. HTTP clients use the authenticated delivery URL returned by `POST /jobs`. A 202 response means the job is pending. A 200 response carries the ZIP archive and receipt.
+`admet exec fetch JOB [--videos]` waits until the job's recordings are measured, then receives its
+delivery into `--out`. Over HTTP, `GET /jobs/<id>/delivery[?videos=1]` is the same: 202 while the job or
+its measurement is under way, 200 with the zip archive and its receipt.
 
 ### Jobs
 
@@ -270,12 +279,16 @@ a service command at once, `GET /status`, `GET /sessions?limit=N`, `POST /estop`
 
 ### Run guards
 
-| Guard | Default trigger | Scope |
+| Guard | Trips when | On by default |
 |---|---|---|
-| Wall displacement | Either detected wall shifts more than 8 px for 3 seconds | Recorded stepped and reference runs |
-| Session drift | A channel's reference-pressure ratio differs from 1 by more than 10% | Pressure steps with a saved session reference |
+| `drift` | a channel's A-now / A-session ratio is more than 10 % from 1 (the drift check before the steps of a pressure run) | yes |
+| `walls` | either channel wall, found on the live frames, sits more than 8 px from where the run first saw it, for 3 s | no: `guards={"walls": 8}` in a job |
 
-Either guard commands the session rest pressures and records the reason. The job waits indefinitely for acknowledgement. Enter at the rig or `admet exec continue JOB` finishes that interrupted job at rest. Starting generation again requires a new job. `--no-guards` disables both checks. Manual cancel and emergency stop remain operator commands.
+A trip rests the chip, keeps what was recorded and says why; the job waits for Enter at the rig (or
+`admet exec continue JOB`) for 10 min, then goes on alone, and ends at rest: nothing is replayed, the
+next generation is a new job. `--no-guards` turns both off; a dict in a job sets limits by name
+(`guards={"drift": 5, "walls": 12}`), `False` drops one. The rig's live window is what watches the
+camera during a run.
 
 ### Session setup
 

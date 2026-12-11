@@ -33,7 +33,7 @@ class SurfaceTests(unittest.TestCase):
         for command in ("serve", "control", "analyze", "install-sdk", "exec"):
             self.assertIn(f"  {command} ", shown)
         one_shots = _commands()["exec"]._subparsers._group_actions[0].choices
-        self.assertEqual(set(one_shots), {"fetch", "session", *commands.COMMANDS})
+        self.assertEqual(set(one_shots), {"fetch", *commands.COMMANDS})
         shown = _commands()["exec"].format_help()
         self.assertIn("    stepped    steps of three pressures or flows, one recording, back to rest", shown)
         flat = " ".join(shown.split())                                          # argparse wraps the lines
@@ -52,12 +52,12 @@ class SurfaceTests(unittest.TestCase):
         self.assertEqual((args.command, args.exec_command, args.flows, args.rig, args.token, args.name, str(args.out),
                           args.simulated),
                          ("exec", "stepped", [(300.0, 40.0, 40.0)], "http://rig:8765", "t", "dose", "jobs", False))
-        args = build_parser().parse_args(["exec", "setup", "--session", "etrack", "--budget", "5000,1000,1000"])
-        self.assertEqual((args.session, args.budget, args.rig, str(args.out)), ("etrack", (5000.0, 1000.0, 1000.0), None, "rig_jobs"))
-        args = build_parser().parse_args(["exec", "fetch", "20260612_081456_3e41d6", "--wait-analysis"])
-        self.assertEqual((args.job, args.wait_analysis, str(args.out)), ("20260612_081456_3e41d6", True, "rig_jobs"))
+        args = build_parser().parse_args(["exec", "setup", "--budget", "5000,1000,1000", "--wait-analysis", "--videos"])
+        self.assertEqual((args.budget, args.rig, str(args.out), args.wait_analysis, args.videos),
+                         ((5000.0, 1000.0, 1000.0), None, "rig_jobs", True, True))
+        args = build_parser().parse_args(["exec", "fetch", "20260612_081456_3e41d6", "--videos"])
+        self.assertEqual((args.job, args.videos, str(args.out)), ("20260612_081456_3e41d6", True, "rig_jobs"))
         self.assertEqual(build_parser().parse_args(["exec", "continue", "abc", "31,21,36"]).text, "31,21,36")
-        self.assertEqual(build_parser().parse_args(["exec", "session", "etrack"]).name, "etrack")
 
     def test_serve_parses_its_options_and_nothing_about_a_run(self):
         args = build_parser().parse_args(["serve"])

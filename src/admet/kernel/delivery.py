@@ -23,7 +23,12 @@ def ready(job):
         entry["state"] in ("done", "failed") for entry in job.analysis.values())
 
 
-def stream(agent, job, output):
+VIDEO_SUFFIXES = (".avi", ".part.avi")      # left out of a delivery unless asked for: the measurements travel
+
+
+def stream(agent, job, output, *, videos=False):
+    """JOB's delivery as a zip into OUTPUT: its folder, its runs' folders (the videos only with VIDEOS),
+    their reports and measurement sets, the sessions they name, and a receipt."""
     home = agent.home
     files = {}
     sessions = set()
@@ -32,7 +37,8 @@ def stream(agent, job, output):
             rel = path.relative_to(home.root)
             if (path.is_file() and path.resolve().is_relative_to(folder.resolve())
                     and not any(part.startswith(".") for part in rel.parts)
-                    and not path.name.endswith(("-wal", "-shm", ".tmp", ".part"))):
+                    and not path.name.endswith(("-wal", "-shm", ".tmp", ".part"))
+                    and (videos or not path.name.endswith(VIDEO_SUFFIXES))):
                 files[rel.as_posix()] = path
     add(job.folder, nested=True)
     for word in job.runs:
@@ -159,12 +165,13 @@ def return_address(value):
         raise ValueError("return_to requires url and token")
     url = urlsplit(str(value.get("url") or ""))
     token = value.get("token")
+    videos = bool(value.get("videos", False))
     if (url.scheme not in ("http", "https") or not url.hostname or url.username or url.password
             or url.query or url.fragment or url.path not in ("", "/") or not isinstance(token, str)
             or not token or "\r" in token or "\n" in token):
         raise ValueError("Invalid return_to URL or receiver token")
     _ = url.port
-    return {"url": url.geturl().rstrip("/"), "token": token}
+    return {"url": url.geturl().rstrip("/"), "token": token, "videos": videos}
 
 
 def push(agent, job, destination):
@@ -174,7 +181,7 @@ def push(agent, job, destination):
     address = urlsplit(destination["url"])
     transport = http.client.HTTPSConnection if address.scheme == "https" else http.client.HTTPConnection
     with tempfile.TemporaryFile(dir=agent.home.root) as archive:
-        stream(agent, job, archive)
+        stream(agent, job, archive, videos=bool(destination.get("videos")))
         length = archive.tell()
         archive.seek(0)
         connection = transport(address.hostname, address.port, timeout=60)

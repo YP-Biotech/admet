@@ -67,7 +67,7 @@ class OneShotTests(unittest.TestCase):
         (folder / "job.json").unlink()
         code, text, _err = self.shot("fetch", job_id)
         self.assertEqual(code, 0, text)
-        self.assertIn(f"Received job {job_id} in {folder}", text)
+        self.assertIn(f"received job {job_id} in {folder}", text)
         self.assertEqual(json.loads((folder / "job.json").read_text())["result"], 7)
         self.assertEqual(len(list((self.out / "jobs").iterdir())), 1)
         code, text, err = self.shot("fetch", "20260101_000000_nojob")
@@ -84,7 +84,7 @@ class OneShotTests(unittest.TestCase):
         self.enterContext(mock.patch.object(simulated, "FPS", 400.0))
         self.enterContext(mock.patch.multiple(rig_commands, LEAD_S=0.2, TAIL_S=0.3))
         self.agent.analyse = fake_analyser()
-        code, text, _err = self.shot("stepped", "--pressures", "790,410,520", "--hold", "0.3", "--no-guards")
+        code, text, _err = self.shot("stepped", "--pressures", "790,410,520", "--hold", "0.3", "--no-guards", "--wait-analysis")
         self.assertEqual(code, 0, text)
         folder, = (self.out / "jobs").iterdir()
         job = json.loads((folder / "job.json").read_text())
@@ -94,8 +94,10 @@ class OneShotTests(unittest.TestCase):
         self.assertEqual((run / "steps.json").read_bytes(), (self.home.runs_dir / word / "steps.json").read_bytes())
         report_path = Path(job["analysis"][word]["report_path"]) / "analysis.json"
         self.assertEqual((self.out / report_path).read_bytes(), (self.home.root / report_path).read_bytes())
-        code, text, _err = self.shot("fetch", job["id"], "--wait-analysis")
+        self.assertEqual(list(run.glob("*.avi")), [])                          # the videos stay on the rig
+        code, text, _err = self.shot("fetch", job["id"], "--videos")
         self.assertEqual(code, 0, text)
+        self.assertEqual([p.name for p in run.glob("*.avi")], [f"{word}-1.avi"])
 
     def test_service_commands_print_their_lines_and_continue_answers_a_waiting_job(self):
         code, text, _err = self.shot("status", out=False)
