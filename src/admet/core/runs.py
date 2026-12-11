@@ -32,7 +32,7 @@ RECORD = rundb.DB_NAME             # a sealed run's file in its folder
 HOME_DB = rundb.HOME_DB            # every run of a home, in the home
 RUNS_DIR = "runs"
 RUN_ID = re.compile(r"[a-z]+\d*|\d{8}_\d{6}_[a-z0-9_]+")       # a word, or a run of 0.2 by its folder's name
-FINISHED = frozenset({"completed", "failed", "cancelled"})
+FINISHED = frozenset({"completed", "failed", "cancelled", "paused_at_rest"})
 RECORDED = ("recording", "command")                            # the kinds a recording's stop completes
 # An event is kept when one of these changed since the last one kept; the ticks between only carry progress.
 EVENT_KEYS = ("state", "outcome", "step_index", "step_name", "confirmation_message", "error")
@@ -240,9 +240,14 @@ class RunStore:
         taken = set(self.ids())
         if self.runs_dir.is_dir():
             taken |= {path.name for path in self.runs_dir.iterdir()}
-        word = new_run_id(taken)
-        (self.runs_dir / word).mkdir(parents=True)
-        return Run(self.runs_dir / word)
+        while True:
+            word = new_run_id(taken)
+            try:
+                (self.runs_dir / word).mkdir(parents=True)
+            except FileExistsError:
+                taken.add(word)
+                continue
+            return Run(self.runs_dir / word)
 
     def begin(self, plan: dict[str, Any], *, facts: dict[str, Any] | None = None) -> Run:
         """A protocol run starts: its folder and its record, named after the run's tag or the protocol;

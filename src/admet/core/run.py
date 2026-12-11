@@ -24,6 +24,7 @@ class RunJob:
     sink: RunSink | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
     progress: Callable[[int, str], None] | None = None
+    checkpoint: Callable[[], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -42,9 +43,17 @@ class JsonlRunSink:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._handle = self.path.open("a", encoding="utf-8")
         self.row_count = 0
+        self.numeric_columns: dict[str, set[str]] = {}
+        self.columns: dict[str, set[str]] = {}
 
     def write(self, row: dict[str, Any]) -> None:
         self._handle.write(json.dumps(row, sort_keys=True, default=str) + "\n")
+        kind = str(row.get("kind", "row"))
+        values = row.get("values") or {}
+        self.columns.setdefault(kind, set()).update(values)
+        if kind in ("detection", "droplet"):
+            self.numeric_columns.setdefault(kind, set()).update(
+                key for key, value in values.items() if isinstance(value, (int, float)))
         self.row_count += 1
 
     def close(self) -> None:

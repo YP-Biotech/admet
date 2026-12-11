@@ -24,7 +24,7 @@ from admet.core.droplets import dispersed_flow_ul_min, expected_rate_hz  # noqa:
 from admet.engines.acquisition.fluidics.config import FLUIDIC_CHANNEL_LABELS
 from admet.engines.opencv.blur import blur_px
 from admet.ui import theme
-from admet.ui.analyze_gating import REASONS, in_window, report_text, window_bounds
+from admet.ui.analyze_gating import REASONS, in_window, outside_ranges, report_text, window_bounds
 from admet.ui.series_style import SeriesStyle, series_styles
 
 SUMMARY = "summary.json"               # beside rows.jsonl: the gating the summary was last made with, and what it left out
@@ -336,7 +336,7 @@ def file_results(stored: StoredResult, rows, corrections: dict[tuple[str, str], 
                                 "scale": tuple((scales or {}).get((stored.engine, source), (0.0, 0.0))),
                                 "read": dict((settings or {}).get((stored.engine, source), {})),
                                 "width": None, "height": None, "frames_kept": [], "smear_px": 0.0, "blur_px": 0.0,
-                                "outside": set(), "left_out": {reason: 0 for reason in REASONS}}
+                                "outside": {}, "saw_detections": False, "left_out": {reason: 0 for reason in REASONS if reason != "measurement"}}
         if kind == "run_context":
             acc["context"] = _values(row)
             acc["width"] = _num(acc["context"].get("frame_width"))
@@ -347,14 +347,18 @@ def file_results(stored: StoredResult, rows, corrections: dict[tuple[str, str], 
             continue
         if kind not in {"detection", "droplet", "track"}:
             continue
+        if kind == "detection":
+            acc["saw_detections"] = True
+        if kind == "track" and acc["saw_detections"]:
+            continue
         values = _values(row)
         frame = _num(values.get("frame"))
         why = _left_out_by(acc, kind, values, frame)
         if why is not None:
-            if why == "window" and values.get("droplet_id") is not None:
-                acc["outside"].add(int(_num(values["droplet_id"]) or 0))     # a droplet, once all its sightings are
+            if kind == "detection" and values.get("droplet_id") is not None:
+                acc["outside"][int(values["droplet_id"])] = why     # a droplet, once all its sightings are
             else:
-                acc["left_out"][why] += 1
+                acc["left_out"][why] = acc["left_out"].get(why, 0) + 1
             continue
         if frame is not None:
             acc["frames"].add(int(frame))
@@ -423,6 +427,8 @@ def _left_out_by(acc: dict[str, Any], kind: str, values: dict[str, Any], frame: 
                 if len(kept) >= limit:
                     return "frame_limit"
                 kept.append(int(frame))
+    if outside_ranges(values, read.get("measurement_ranges") or {}):
+        return "measurement"
     return None
 
 
@@ -522,7 +528,7 @@ def _finish(stored: StoredResult, key: tuple[str, str], acc: dict[str, Any]) -> 
     crossings = int(_num(generation.get("crossings")) or 0)
     period_frames = _num(generation.get("period_frames")) or 0.0
     # Read with a window or a frame limit, the droplets are the ones kept, not the run's total.
-    filtered = any(acc["read"].get(key) for key in ("skip_left_pct", "skip_right_pct", "frame_limit"))
+    filtered = any(acc["read"].get(key) for key in ("skip_left_pct", "skip_right_pct", "frame_limit", "measurement_ranges"))
     gate_pct = _num(acc["read"].get("gate_pct"))
     if acc["width"] and gate_pct is not None and 0 < gate_pct < 100:
         # The gate of the day, counted over the stored tracks: no new run for a moved gate.
@@ -556,7 +562,9 @@ def _finish(stored: StoredResult, key: tuple[str, str], acc: dict[str, Any]) -> 
     points = sorted(acc["points"])
     counted = len(per_droplet) or len([item for item in loose if item["d"]])
     left_out = dict(acc["left_out"])
-    left_out["window"] += len(acc["outside"] - set(per_droplet))        # droplets never seen inside the window
+    for droplet, reason in acc["outside"].items():
+        if droplet not in per_droplet:
+            left_out[reason] = left_out.get(reason, 0) + 1
     report = {"objects": counted + sum(left_out.values()), "counted": counted, "left_out": left_out,
               "tracked": len(arrivals), "gate_crossings": crossings if acc["width"] else None}
     settings = _run_settings(stored, analysis, _as_dict(context.get("detection")))

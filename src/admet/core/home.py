@@ -2,11 +2,11 @@
 
     ~/.admet/          ADMET_HOME overrides it
       admet.db         the runs index and records, the sessions, the jobs, the rig's settings
-      runs/<word>/     one folder per run: run.db, its recordings, its reports and analyses
+      runs/<word>/     one folder per run: run.db, its recordings, sensor timeline and live QC report
       jobs/<id>/       job.json and script.py of each job
       logs/            agent.log
       protocols/       the control window's saved protocol definitions
-      analyze/         what analyze makes: its registry and results
+      analyze/         measurement sets, processing settings, registry and derived reports
 
 Copying runs/ carries every run; a home whose admet.db is missing rebuilds its index from them.
 """

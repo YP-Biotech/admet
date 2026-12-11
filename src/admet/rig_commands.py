@@ -23,7 +23,7 @@ from types import SimpleNamespace
 from typing import Any, Callable
 
 from admet.core.sessions import SessionStore
-from admet.guards import Guard, GuardTrip, checks_for, gray
+from admet.guards import Guard, GuardTrip, gray
 
 REST = (37.0, 25.0, 40.0)                 # mbar, oil/M1/M2: the chip at rest without a session
 CHANNELS = 3
@@ -194,14 +194,13 @@ def _close_camera(service: Any) -> None:
 
 
 # -- run guards --------------------------------------------------------------------------------------
-GUARD_WINDOW_S = 600.0                    # the region window and a guard's question wait this long for the person
-WARMUP_S = 15.0                           # at a step's values before it starts again; each part of the drift check
+GUARD_WINDOW_S = 600.0                    # legacy window timeout for camera setup
+WARMUP_S = 15.0                           # duration of each part of the reference drift check
 REFERENCE_FLOWS = (300.0, 40.0, 40.0)     # µL/min: setup's reference flows when the session keeps none
 
 
-class RunStopped(Exception):
-    """A guard ended the run with the chip at rest: a stop_at_rest action, or the region window or a
-    guard's question went unanswered."""
+class GenerationPaused(Exception):
+    """Operator acknowledged a guard pause. The job leaves the rig at rest."""
 
 
 def drift_ratios(a_session: tuple[float, ...], a_now: list[float], rest_pressures: tuple[float, ...]) -> list[float]:
@@ -217,11 +216,11 @@ def drift_steps(steps: list[tuple[float, ...]], ratios: list[float],
 
 
 def _drift_check(context: Context, steps: list[tuple[float, ...]], rest_pressures: tuple[float, ...],
-                 timeout_s: float, guard: Guard) -> tuple[list[tuple[float, ...]], dict[str, Any] | None]:
+                 guard: Guard) -> tuple[list[tuple[float, ...]], dict[str, Any] | None]:
     """WARMUP_S at the session's reference pressures A, then WARMUP_S at its reference flows by flow;
     the pressures of the last MEAN_S are A now, and the steps are mapped by each channel's drift.
     The worst channel's drift goes through GUARD's ``drift`` check: beyond its limit the chip goes to
-    rest and the person at the rig is asked whether to go on."""
+    rest until the operator acknowledges the interruption."""
     service = context.service
     known = session(service)
     if not known.get("reference_pressures"):
@@ -232,13 +231,11 @@ def _drift_check(context: Context, steps: list[tuple[float, ...]], rest_pressure
     print(f"drift check: {WARMUP_S:g} s at the session's A {_row(a_session).strip()} mbar, then {WARMUP_S:g} s at "
           f"{_row(flows).strip()} uL/min by flow")
     started = datetime.now()
-    guard.begin("drift", a_session, mode="pressure")
     set_pressures(service, a_session)
-    _hold(context, WARMUP_S)
+    _hold(context, WARMUP_S, guard)
     by_flow = datetime.now()
-    guard.begin("drift", flows, mode="flow")
     set_flows(service, flows)
-    _hold(context, WARMUP_S)
+    _hold(context, WARMUP_S, guard)
     a_now = readings(service, MEAN_S)["pressures"]
     if len(a_now) != CHANNELS:
         print("drift check: no pressures read, the steps stay as given")
@@ -255,37 +252,14 @@ def _drift_check(context: Context, steps: list[tuple[float, ...]], rest_pressure
     print(f"drift check: A now {_row(a_now).strip()} mbar, ratios {ratios}")
     for given, mapped in zip(steps, corrected):
         print(f"  {_row(given)}  ->  {_row(mapped)} mbar")
-    tripped = guard.judge("drift", worst, f"the chip drifted {worst:.1f} % from the session")
-    if tripped is not None and "stop_at_rest" in tripped["action"]:
-        raise RunStopped(f"the chip drifted {worst:.1f} % from the session (limit {guard.limit('drift'):g} %): "
-                         "the run ended at rest")
-    if tripped is not None and "pause_and_ask" in tripped["action"]:
+    if round(worst, 8) > guard.limits["drift"]:
+        trip = GuardTrip("drift", f"session reference pressure drifted {worst:.1f}%", worst)
         record["paused"] = True
-        rest(service, rest_pressures)
-        print(f"drift check: {worst:.1f} % off (limit {guard.limit('drift'):g} %): the chip at rest, waiting at the rig")
-        if not context.wait_for_user(f"the chip drifted {worst:.1f} % from the session: press Enter to go on "
-                                     f"with the corrected steps, or cancel the job", timeout_s):
-            raise RunStopped(f"the drift of {worst:.1f} % was not confirmed at the rig in time: the run ended at rest")
+        trip.event["drift"] = record
+        raise trip
     return corrected, record
 
 
-def _session_walls(service: Any, camera_size: tuple[int, int] | None) -> tuple[float, float] | None:
-    """The walls the session's optics saved, when they were found on a region of CAMERA_SIZE."""
-    optics = session(service).get("optics") or {}
-    walls, frame = optics.get("wall_px"), optics.get("frame")
-    if not walls or len(walls) != 2 or (frame and camera_size and list(frame) != list(camera_size)):
-        return None
-    return float(walls[0]), float(walls[1])
-
-
-def _keep_optics(service: Any, optics: dict[str, Any]) -> None:
-    """OPTICS as the latest session's (the rig's are saved by the region window)."""
-    latest = session(service)
-    if latest.get("id"):
-        SessionStore.of(service).update(latest["id"], optics=optics)
-
-
-# -- commands ----------------------------------------------------------------------------------------
 def stepped(context: Context, steps: list, *, mode: str = "pressure", hold_s: float = 10.0, record: bool = True,
             qc_method: str = "caps", qc_burst_frames: int = 16, qc_window_s: float = 5.0,
             camera_size: tuple[int, int] | None = (320, 80), rest_pressures: tuple[float, ...] | None = None,
@@ -305,15 +279,8 @@ def stepped(context: Context, steps: list, *, mode: str = "pressure", hold_s: fl
     ``collected`` goes to steps.json and the collected steps and time to the result. Without it
     nothing is said.
 
-    GUARDS (on by default; a dict overrides the checks, see guards.checks_for): the run guards'
-    worker (Guard) watches the walls, the camera's frame rate, the live QC and the fluidics against
-    its check list while the run goes, and a pressure run first checks the chip's drift against the
-    session (_drift_check) and maps its steps. A check that pauses the run rests the chip, stops
-    the recording's segment and asks at the rig: for the camera, setup's region window (the camera
-    reconnected first when it was lost; GUARD_WINDOW_S to accept it, else RunStopped), else Enter;
-    then it records a new segment, WARMUP_S at the coming step's values and the interrupted step
-    again from its start (repeat_step) or the next one. stop_at_rest ends the run at rest. The
-    guards' events go to steps.json and the result (``guard_events``)."""
+    A wall displacement or session drift pauses generation at rest. Acknowledgement finishes
+    the interrupted job. The step and remaining script are never replayed."""
     if mode not in ("pressure", "flow"):
         raise ValueError(f"mode is 'pressure' or 'flow', not {mode!r}")
     service = context.service
@@ -333,10 +300,8 @@ def stepped(context: Context, steps: list, *, mode: str = "pressure", hold_s: fl
         collect = sorted({int(n) for n in collect})
         if any(n < 1 or n > len(steps) for n in collect):
             raise ValueError(f"collect names steps 1 to {len(steps)}, not {collect}")
-    if guards:
-        checks = checks_for(session(service), guards if isinstance(guards, dict) else None)
-        guard = Guard(context, checks, mode=mode, record=record, rest_pressures=rest_pressures,
-                      session_walls=_session_walls(service, camera_size) if record else None)
+    if guards is not False:
+        guard = Guard(service.engine("acquisition"), session(service), guards if isinstance(guards, dict) else {}, record)
     fluidics = rested = False
     origin: datetime | None = None
     vessel: list[str] = []                    # the vessel under the outlet, the last one said
@@ -376,116 +341,55 @@ def stepped(context: Context, steps: list, *, mode: str = "pressure", hold_s: fl
         segments[-1]["video"] = named or (f"{segments[-1]['recording_id']}.avi" if segments[-1]["recording_id"] else "")
         stops.append(stopped)
 
-    def pause(trip: GuardTrip, number: int) -> None:
-        """TRIP's pause: the chip at rest, the segment stopped, the person asked (the region window
-        for the camera, reconnected first when it was lost), then the guard and a new segment on again."""
-        print(trip.headline)
-        note = {"at": datetime.now().isoformat(timespec="milliseconds"), "step": number, "check": trip.field,
-                "action": list(trip.actions), "why": trip.headline, "walls_before": trip.event.get("reference"),
-                "walls_seen": trip.event.get("walls"), "segment_before": len(segments) or None}
-        pauses.append(note)
-        guard.pause()
-        rest(service, rest_pressures)
-        if segments and "ended_at" not in segments[-1]:
-            stop_segment()
-        if trip.field in ("walls", "scale", "frames"):
-            lost = trip.field == "frames"
-            print(f"rest at {list(rest_pressures)} mbar; "
-                  + ("the camera reconnects" if lost else "the region window opens on the rig"))
-            try:
-                _camera, optics = _place_camera(context, guard_window_s, guard_window_s, None, again=True,
-                                                must_accept=True, ask=not lost)
-            except TimeoutError as exc:
-                note["ended"] = str(exc)
-                raise RunStopped(f"{trip.headline} and {exc}: the run ended at rest") from exc
-            if optics:
-                _keep_optics(service, optics)
-            note["walls_after"] = list(optics["wall_px"]) if optics else None
-            _open_camera(service, qc_method, camera_size, **qc)
-        else:
-            print(f"rest at {list(rest_pressures)} mbar; waiting at the rig")
-            if not context.wait_for_user(f"{trip.headline}: press Enter to go on, or cancel the job", guard_window_s):
-                note["ended"] = "not confirmed in time"
-                raise RunStopped(f"{trip.headline} was not confirmed at the rig in time: the run ended at rest")
-        guard.resume()
-        if record:
-            start_segment()
-        note |= {"segment_after": len(segments) or None, "resumed_at": datetime.now().isoformat(timespec="milliseconds")}
-
     try:
         if record:
             _open_camera(service, qc_method, camera_size, **qc)
         service.do("connect_fluidics", {"simulated": _simulated(context, simulated)})
         fluidics = True
         service.do("apply_corrections", rig_corrections(service))
-        if guard is not None:
-            guard.start()
         _hold(context, 1.0)
         announce("WASTE vessel under the outlet", "WASTE")
         if record:
             origin = datetime.now()
             start_segment()
-            if guard is not None:
-                guard.begin("lead")
             _hold(context, LEAD_S)
-        if guard is not None and mode == "pressure":
-            steps, drift = _drift_check(context, steps, rest_pressures, guard_window_s, guard)
+        if guard is not None and "drift" in guard.limits and mode == "pressure":
+            steps, drift = _drift_check(context, steps, rest_pressures, guard)
         print(f"{'step':>4} {'set':>22} {'pressure mbar':>24} {'flow uL/min':>24}")
-        number, warm = 1, False
-        while number <= len(steps):
-            values, started = steps[number - 1], False
-            try:
-                if guard is not None:
-                    guard.check()
-                if warm:
-                    announce("warm-up: WASTE vessel", "WASTE")
-                    print(f"warm-up: {WARMUP_S:g} s at step {number}'s values, then the step from its start")
-                    guard.begin("warmup", values, number)
-                    apply(service, values)
-                    _hold(context, WARMUP_S, guard)
-                announce(*step_vessel(number))
-                started_at = datetime.now()
-                origin = origin or started_at
-                timed.append({"name": f"step {number}", "mode": mode, "values": list(values), "started_at": started_at,
-                              "segment": len(segments) or None}
-                             | ({"collected": number in collect} if collect is not None else {}))
-                started = True
-                if guard is not None:
-                    guard.begin("step", values, number)
-                apply(service, values)
-                _hold(context, hold_s, guard)
-            except GuardTrip as trip:
-                if started:
-                    timed[-1] |= {"ended_at": datetime.now(), "name": f"step {number} (interrupted)",
-                                  "interrupted": trip.headline}
-                if "stop_at_rest" in trip.actions:
-                    print(f"{trip.headline}: the run ends at rest")
-                    raise RunStopped(f"{trip.headline}: the run ended at rest") from trip
-                pause(trip, number)
-                warm = True
-                if started and "repeat_step" not in trip.actions:
-                    number += 1
-                continue
+        for number, values in enumerate(steps, 1):
+            announce(*step_vessel(number))
+            started_at = datetime.now()
+            origin = origin or started_at
+            timed.append({"name": f"step {number}", "mode": mode, "values": list(values), "started_at": started_at,
+                          "segment": len(segments) or None}
+                         | ({"collected": number in collect} if collect is not None else {}))
+            apply(service, values)
+            _hold(context, hold_s, guard)
             timed[-1]["ended_at"] = datetime.now()
             means = readings(service, MEAN_S)
             done.append({"step": number, mode: list(values), **means})
             print(f"{number:>4} {_row(values):>22} {_row(means['pressures']):>24} {_row(means['flows']):>24}")
-            number, warm = number + 1, False
-        if guard is not None:
-            guard.begin("rest", rest_pressures, mode="pressure")
         rest(service, rest_pressures)
         rested = True
         print(f"rest at {list(rest_pressures)} mbar")
         announce("done: remove the vessel", None)
         _hold(context, TAIL_S if record else 1.0)
-        if guard is not None:                     # the rest check: held until the pressures are there, or it warns
-            end = time.monotonic() + guard.hold("rest")
-            while not guard.settled("rest") and time.monotonic() < end:
-                _hold(context, 0.25)
+    except GuardTrip as trip:
+        rest(service, rest_pressures)
+        rested = True
+        if timed and "ended_at" not in timed[-1]:
+            timed[-1].update(ended_at=datetime.now(), interrupted=str(trip))
+        if segments and "ended_at" not in segments[-1]:
+            stop_segment()
+        pauses.append({**trip.event, "step": len(timed) or None})
+        drift = trip.event.get("drift", drift)
+        announce("paused: WASTE vessel", "WASTE")
+        write_steps(_out(context), timed, origin, label, segments[-1]["video"] if segments else "",
+                    segments=segments, pauses=pauses, drift=drift, guard_events=pauses)
+        context.wait_for_user(f"{trip}. Paused at rest. Acknowledge to finish this job.", None)
+        raise GenerationPaused(str(trip)) from trip
     finally:
         try:
-            if guard is not None:
-                guard.close()
             if fluidics and not rested:
                 rest(service, rest_pressures)
                 print(f"rest at {list(rest_pressures)} mbar")
@@ -502,10 +406,9 @@ def stepped(context: Context, steps: list, *, mode: str = "pressure", hold_s: fl
                     service.do("disconnect_fluidics")
                 if record:
                     _close_camera(service)
-                events = guard.events if guard is not None else []
-                if timed or pauses or drift or events:
+                if not pauses and (timed or drift):
                     write_steps(_out(context), timed, origin, label, segments[-1]["video"] if segments else "",
-                                segments=segments, pauses=pauses, drift=drift, guard_events=events)
+                                segments=segments, pauses=pauses, drift=drift, guard_events=pauses)
     keys = ("frames_recorded", "acquisition_fps", "duration_s", "stopped_by")
     kept = [{k: (stopped.get("recording") or {}).get(k) for k in keys} | {"video": segment["video"]}
             for stopped, segment in zip(stops, segments)]
@@ -514,7 +417,7 @@ def stepped(context: Context, steps: list, *, mode: str = "pressure", hold_s: fl
     result = {"mode": mode, "hold_s": hold_s, "steps": done, "rest": end,
               "recording": kept[-1] | ({"segments": kept} if len(kept) > 1 else {}) if record else None}
     if guard is not None:
-        result |= {"drift": drift, "pauses": pauses, "guard_events": guard.events}
+        result |= {"drift": drift, "pauses": pauses, "guard_events": pauses}
     if collect is not None:
         collected = [t for t in timed if t.get("collected") and "ended_at" in t]
         result |= {"collected_steps": collect,
@@ -568,7 +471,8 @@ def write_steps(out: Path, timed: list[dict[str, Any]], origin: datetime | None,
     if guard_events:
         document.setdefault("guard_events", []).extend({"label": label, **event} for event in guard_events)
     document["clock"] = STEPS_CLOCK
-    path.write_text(json.dumps(document, indent=1), encoding="utf-8")
+    from admet.core.files import write_atomic
+    write_atomic(path, json.dumps(document, indent=1))
     return path
 
 
@@ -885,6 +789,9 @@ def _keep_session(context: Context, record: dict[str, Any]) -> str:
         rest_measured=rest.get("measured"), rest_final=rest.get("final"), prime1=record.get("prime_1"),
         prime2=record.get("prime_2"), camera=record.get("camera"), optics=record.get("optics"),
         notes=record["notes"], details=record)
+    run = context.service.job_run()
+    if run is not None:
+        run.update(session=row)
     (context.out / "setup.json").write_text(json.dumps(record | {"id": row}, indent=1), encoding="utf-8")
     print(f"setup: session {row} kept ({record['state']})")
     return row

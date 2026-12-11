@@ -1053,6 +1053,13 @@ class AcquisitionEngine:
     def acknowledge_camera_frame(self) -> None:
         self._camera.acknowledge_frame()
 
+    def preview_frame(self):
+        """Latest published preview image, safe for readers to retain."""
+        return self._camera.latest_frame()
+
+    def timestamped_preview(self):
+        return self._camera.timestamped_preview()
+
     def camera_stats(self) -> dict[str, Any]:
         """The live camera's latest statistics and resulting rate (CameraController.live_stats)."""
         return self._camera.live_stats()

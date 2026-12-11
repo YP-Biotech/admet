@@ -236,9 +236,24 @@ class Admet:
         return ExperimentStore(self.home.root)
 
     # -- the job under way ------------------------------------------------------
-    def begin_job(self, job_id: str) -> None:
-        """JOB_ID runs from now on: its first recording opens its run, the next ones attach to it."""
-        self._job = {"id": job_id, "runs": []}
+    def begin_job(self, job_id: str, name: str = "", *, on_run=None) -> Run:
+        """Reserve this execution's word before its first action, including unrecorded jobs."""
+        run = self.runs.begin_command(job_id, name or job_id, facts=self._run_facts())
+        self._job = {"id": job_id, "runs": [run.run_id], "owner": threading.get_ident(), "on_run": on_run}
+        if on_run:
+            on_run(run.run_id)
+        return run
+
+    def wait_for_job_plans(self, check) -> None:
+        """A script may return while its protocol is still recording."""
+        job = self._job
+        while job and self._executing_plan_id:
+            plan = self._protocol_plans.get(self._executing_plan_id) or {}
+            if plan.get("run_id") not in job["runs"]:
+                return
+            check()
+            self._refresh_plan_lifecycle()
+            time.sleep(0.1)
 
     def end_job(self) -> list[str]:
         """The job is over; the runs it opened (one at most)."""
@@ -247,8 +262,9 @@ class Admet:
 
     def job_run(self) -> Run | None:
         """The run of the job under way, once it recorded; None before, and without a job."""
-        if self._job and self._job["runs"]:
-            return self.runs.open(self._job["runs"][-1])
+        job = self._job
+        if job and job["runs"]:
+            return self.runs.open(job["runs"][0])
         return None
 
     def _run_facts(self) -> dict[str, Any]:
@@ -257,7 +273,8 @@ class Admet:
 
         latest = SessionStore.of(self).latest() or {}
         rig = self.rig()
-        return {"session": latest.get("id"), "camera": rig.get("camera"), "optics": rig.get("optics")}
+        return {"session": latest.get("id"), "camera": rig.get("camera"), "optics": rig.get("optics"),
+                "rig_settings": rig}
 
 
     @property
@@ -607,9 +624,19 @@ class Admet:
         plan["executed_at"] = _now_iso()
         self._executing_plan_id = plan_id
         try:
-            run = self.runs.begin(plan, facts=self._run_facts())    # the run's folder, its record holding the plan
+            job = self._job
+            owned = job is not None and job["owner"] == threading.get_ident()
+            facts = self._run_facts()
+            if owned:
+                facts["job"] = job["id"]
+            run = self.runs.begin(plan, facts=facts)
+            if owned:
+                job["runs"].append(run.run_id)
+                if job["on_run"]:
+                    job["on_run"](run.run_id)
             plan["run_id"] = run.run_id
-            self._run_artifacts[plan_id] = {"run": run, "artifacts": {}, "recording": False}
+            self._run_artifacts[plan_id] = {"run": run, "artifacts": {}, "recording": False,
+                                            "owner": threading.get_ident()}
             if plan["operation_id"] == "run_json_protocol":
                 if engine is not None and engine.recording_active:
                     raise RuntimeError("stop the existing recording before executing a JSON protocol")
@@ -1090,11 +1117,13 @@ class Admet:
         if not spec.outputs:
             return job
         label = str(job.settings.get("recording_label") or job.id)
-        if self.runs.exists(label):                       # a protocol's run records into its own folder
+        plan = self._protocol_plans.get(self._executing_plan_id) or {}
+        if (label == plan.get("run_id") and self._execution_lock.locked() and
+                self._run_artifacts.get(self._executing_plan_id, {}).get("owner") == threading.get_ident()):
             run, recording_id = self.runs.open(label), label
         else:
             run = self._recording_run(label)
-            recording_id = run.attach()                   # <word>-<n>: the run's next segment
+            recording_id = run.attach()
         targets = {"video": run.path / f"{recording_id}.avi", "timeline": run.ref}
         missing = set(spec.outputs) - set(targets)
         if missing:
@@ -1105,14 +1134,10 @@ class Admet:
         return replace(job, outputs={name: targets[name] for name in spec.outputs}, metadata=metadata)
 
     def _recording_run(self, label: str) -> Run:
-        """The run a recording goes into: the job's, opened by its first recording, else a run of its own."""
-        if self._job is None:
-            return self.runs.begin_recording(label, facts=self._run_facts())
-        if not self._job["runs"]:
-            run = self.runs.begin_command(self._job["id"], label, facts=self._run_facts())
-            self._job["runs"].append(run.run_id)
-            return run
-        return self.runs.open(self._job["runs"][-1])
+        """The current command owns its recordings. Manual recordings get a new run."""
+        if self._job and self._job["owner"] == threading.get_ident():
+            return self.runs.open(self._job["runs"][0])
+        return self.runs.begin_recording(label, facts=self._run_facts())
 
     def _keep_recording(self, recording: dict[str, Any] | None) -> None:
         """What the recording left behind goes into its run's record, named within the folder: one of

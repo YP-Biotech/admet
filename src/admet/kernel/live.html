@@ -1,0 +1,36 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ADMET · Live generation</title>
+<style>
+*{box-sizing:border-box}body{background:#14191d;color:#e9eff2;font:16px system-ui;margin:0 auto;max-width:1100px;padding:1.5rem}
+h1{font-size:1.6rem}form,dl{display:flex;gap:1rem;align-items:end;flex-wrap:wrap}input,button{padding:.6rem}dt,small{color:#acbdc6}dd{margin:0;font-size:1.7rem;font-variant-numeric:tabular-nums}dl{justify-content:space-between}img{display:block;max-width:100%;margin:1rem auto}#frame{width:100%;max-height:35vh;object-fit:contain;background:#080a0b}img[hidden],form[hidden]{display:none}
+</style>
+<h1>Live generation</h1>
+<form id="login"><label>Kernel token <input id="token" type="password" required></label><button>Connect</button></form>
+<p id="status" role="status">Connecting…</p>
+<dl><div><dt>Generation rate</dt><dd id="rate">—</dd></div><div><dt>CV of length</dt><dd id="cv">—</dd></div><div><dt>L/w</dt><dd id="lw">—</dd></div></dl>
+<small id="age"></small><img id="frame" alt="Live camera preview" hidden><img id="chart" alt="Pressure, flow, droplet rate, length over width and CV over time" hidden>
+<script>
+const el=id=>document.getElementById(id);
+let key=location.hash ? decodeURIComponent(location.hash.slice(1)) : sessionStorage.getItem('admet-live') || '';
+history.replaceState(null,'',location.pathname);
+let tick=0, lastJob='';
+el('login').onsubmit=e=>{e.preventDefault();key=el('token').value;el('token').value='';};
+function picture(id,value){const img=el(id);img.hidden=!value;if(value)img.src='data:image/jpeg;base64,'+value;}
+function measure(id,v,unit){el(id).textContent=v==null?'—':Number(v).toFixed(2)+unit;}
+async function update(){
+ try{
+  if(!key){el('status').textContent='Enter the kernel token to view this rig.';return;}
+  const plot=tick++%4===0;
+  const response=await fetch('/live/data'+(plot?'?plot=1':''),{headers:{Authorization:'Bearer '+key},cache:'no-store'});
+  if(!response.ok){if(response.status===401){key='';sessionStorage.removeItem('admet-live');el('login').hidden=false;}throw Error('Connection unavailable ('+response.status+')');}
+  el('login').hidden=true;sessionStorage.setItem('admet-live',key);
+  const s=await response.json();
+  el('status').textContent=[s.job||'Idle',s.run,s.waiting].filter(Boolean).join(' · ');
+  measure('rate',s.qc.rate_hz,' Hz');measure('cv',s.qc.n?s.qc.cv_length_percent:null,' %');measure('lw',s.qc.l_over_w||null,'');
+  el('age').textContent=s.job?[(s.frame_age==null?'Waiting for camera':'Frame age '+s.frame_age.toFixed(1)+' s'),(s.qc_age==null?'Waiting for QC':'QC age '+s.qc_age.toFixed(1)+' s')].join(' · '):'';
+  picture('frame',s.frame);if(plot||lastJob!==s.run)picture('chart',s.plot);lastJob=s.run;
+ }catch(e){el('status').textContent=e.message;el('age').textContent='';for(const id of ['rate','cv','lw'])measure(id,null,'');picture('frame',null);picture('chart',null);}
+ finally{setTimeout(update,500);}
+}
+update();
+</script></html>

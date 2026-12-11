@@ -30,6 +30,7 @@ class CameraController:
         self._acquisition: CameraAcquisitionThread | None = None
         self._preview_size = (0, 0)
         self._last_frame: np.ndarray | None = None
+        self._preview_at: float | None = None
         self._stats: dict[str, Any] = {}
         self._preflight_cache: dict[str, Any] = {}
         self._frame_callbacks: list[Callable[[np.ndarray], None]] = []
@@ -430,6 +431,10 @@ class CameraController:
         with self._lock:
             return self._last_frame
 
+    def timestamped_preview(self) -> tuple[np.ndarray | None, float | None]:
+        with self._lock:
+            return self._last_frame, self._preview_at
+
     def live_stats(self) -> dict[str, Any]:
         """The acquisition's latest statistics (total_frames, latest_frame_monotonic, the recording's
         frames) with the camera's resulting rate as camera_fps; empty before the first frames."""
@@ -473,6 +478,7 @@ class CameraController:
         now = time.monotonic()
         with self._lock:
             self._last_frame = frame
+            self._preview_at = now
             self._preview_size = (frame.shape[1], frame.shape[0])
             callbacks = tuple(self._frame_callbacks)
             if now - self._scale_frame_at >= SCALE_FRAME_INTERVAL_S:

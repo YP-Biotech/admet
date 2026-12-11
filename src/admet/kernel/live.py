@@ -1,0 +1,72 @@
+"""Read-only generation monitor, served by the kernel on its existing HTTP port."""
+from __future__ import annotations
+
+import base64
+import threading
+import time
+from collections import deque
+from pathlib import Path
+
+PAGE = Path(__file__).with_name("live.html")
+
+
+def jpeg(image):
+    import cv2
+    if image is None:
+        return None
+    ok, encoded = cv2.imencode(".jpg", image)
+    return base64.b64encode(encoded).decode("ascii") if ok else None
+
+
+class LiveRun:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.rows = deque(maxlen=1200)
+        self.job_id = None
+        self.started = self.last_sample = 0.0
+        self.qc = {}
+        self.qc_at = None
+
+    def sample(self, job_id, engine):
+        now = time.monotonic()
+        with self.lock:
+            if job_id != self.job_id:
+                self.rows.clear()
+                self.started, self.job_id = now, job_id
+                self.qc, self.qc_at = {}, None
+            if not job_id or now - self.last_sample < 0.5:
+                return
+            self.last_sample = now
+            elapsed = now - self.started
+            snapshots = engine.recent_snapshots(limit=1)
+            if snapshots:
+                snap = snapshots[-1]
+                self.rows.append({"elapsed_s": elapsed,
+                                  **{f"pressure_{i}_mbar": v for i, v in enumerate(snap.pressures)},
+                                  **{f"flow_{i}_ul_min": v for i, v in enumerate(snap.flows)}})
+            qc = engine.camera_qc() or {}
+            if qc and qc != self.qc:
+                self.qc_at = qc.get("at") or now
+                self.rows.append({**qc, "elapsed_s": elapsed, "state": qc.get("state") or "measuring"})
+            if not qc:
+                self.qc_at = None
+            self.qc = qc
+
+    def snapshot(self, agent, plot=False):
+        from admet.core.run_report import run_report_image
+        engine = agent.service.engine("acquisition")
+        job = agent.current
+        word = job.runs[0] if job and job.runs else None
+        with self.lock:
+            current = job and self.job_id == job.id
+            qc = dict(self.qc) if current else {}
+            rows = list(self.rows) if current and plot else []
+            qc_at = self.qc_at if current else None
+        now = time.monotonic()
+        frame, frame_at = engine.timestamped_preview() if job else (None, None)
+        return {"job": job.name if job else None, "run": word,
+                "waiting": job.waiting if job else "", "qc": qc,
+                "qc_age": now - qc_at if qc_at is not None else None,
+                "frame_age": now - frame_at if frame_at else None,
+                "frame": jpeg(frame) if frame_at and now - frame_at < 2 else None,
+                "plot": jpeg(run_report_image(rows, "Generation timeline")) if rows else None}

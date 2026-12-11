@@ -34,9 +34,20 @@ GATING_COLUMN_LABELS = {name: label for name, label, _kind, _applies in GATING_F
 GATING_KEYS = {engine: tuple(name for name, _label, _kind, applies in GATING_FIELDS if engine in applies)
                for engine in ("opencv", "cellpose")}
 # What gating leaves out of the count, and how it is said.
-REASONS = ("window", "frame_limit", "corrections")
+REASONS = ("window", "frame_limit", "corrections", "measurement")
 REASON_LABELS = {"window": "outside the skip zones", "frame_limit": "beyond the image limit",
-                 "corrections": "switched off by hand"}
+                 "corrections": "switched off by hand", "measurement": "outside measurement range"}
+
+
+def outside_ranges(values: dict, ranges: dict) -> bool:
+    """A measurement must exist and fall within each selected inclusive range."""
+    for field, (low, high) in ranges.items():
+        value = values.get(field)
+        if not isinstance(value, (int, float)) or not math.isfinite(value):
+            return True
+        if (low is not None and value < low) or (high is not None and value > high):
+            return True
+    return False
 
 
 def gating_key(gating: dict[str, Any] | None) -> str:

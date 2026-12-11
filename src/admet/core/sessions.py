@@ -56,6 +56,13 @@ class SessionStore:
                                f"VALUES ({', '.join('?' * (len(self.COLUMNS) + 1))})", [word, *values])
         return word
 
+    def import_session(self, row: dict[str, Any]) -> None:
+        """Import the session identity recorded by the originating rig."""
+        values = [json.dumps(row.get(c)) if c in self.JSON else row.get(c) for c in self.COLUMNS]
+        with self._connect() as db:
+            db.execute(f"INSERT OR IGNORE INTO sessions (id, {', '.join(self.COLUMNS)}) "
+                       f"VALUES ({', '.join('?' * (len(values) + 1))})", [row["id"], *values])
+
     def update(self, row_id: str, **fields: Any) -> None:
         """The session ROW_ID's FIELDS replaced."""
         names = [name for name in fields if name in self.COLUMNS]

@@ -54,10 +54,7 @@ the kernel. `--gui analyze` serves the analyze page on its own port beside the
 kernel's HTTP and prints both addresses; Ctrl+C stops both. Each needs its extra,
 `control` or `analyze`.
 
-Nothing about a run is a `serve` option. The liquid budget is set in `setup` and kept
-with the session (the kernel starts on the latest session's, else oil 4000, M1 700,
-M2 700 µL); whether a video is kept after its full analysis is `--keep-video` of the
-run commands.
+Open `http://<rig>:8765/live` during generation and enter the kernel token. An interactive rig console opens the page on startup. The page shows the current run word, the latest camera frame, elapsed time since the frame and QC burst, generation rate (Hz), CV of droplet length (%) and L/w. The timeline uses the renderer that writes `report.png`. Liquid counters in `status` track consumption against the session setup.
 
 `--simulated` runs every job on a simulated camera and simulated Fluigent instruments, without
 touching any hardware: the built-in commands need no `simulated=True`. The camera gives Mono8 frames
@@ -83,15 +80,14 @@ instruments or `--simulated`.
 
 ```bash
 export ADMET_RIG_URL=http://<rig ip>:8765 ADMET_RIG_TOKEN=<secret>
-uv run admet exec session etrack                    # a new session folder for the jobs after it
-uv run admet exec setup --session etrack --budget 5000,1000,1000   # the session: camera, priming, reference, rest, liquid
+uv run admet exec setup --budget 5000,1000,1000   # the session: camera, priming, reference, rest, liquid
 uv run admet exec stepped --pressures "790,410,520;790,360,470" --hold 10
 uv run admet exec stepped --flows "300,40,40;300,60,60" --hold 30 --method outline --collect 2
 uv run admet exec stepped --pressures "790,410,520" --no-guards --keep-video
 uv run admet exec reference --hold 30               # the session's reference pressures, recorded
 uv run admet exec wash                              # --ipa 300,80,80 --ipa-s 60 --dry 2000,2000,2000 --dry-s 120
 uv run admet exec view --minutes 3 --method caps
-uv run admet exec run tools/newtest.py              # a script: output as it comes, files into the session's folder
+uv run admet exec run tools/newtest.py              # a script: output as it comes, files into the receiving home
 uv run admet exec fetch <job> --wait-analysis       # its files once its videos are measured in full
 uv run admet exec status                            # the liquid left, the session, what runs, the analysis queue
 uv run admet exec sessions --limit 5                # the session setups kept on the rig, newest first
@@ -102,26 +98,9 @@ uv run admet exec status --home ~/.admet            # no --rig: a kernel in this
 uv run admet exec stepped --flows "300,40,40" --hold 5 --simulated   # a simulated kernel in this process
 ```
 
-Every one shot takes `--rig URL` and `--token TOKEN` (defaults from the environment), and
-`--home PATH` for a kernel in this process. A job command also takes `--name NAME` (the job's
-name and its folder's; the command's, or the script's stem for `run`), `--out DIR` (the root
-of the session folders, `rig_jobs`) and `--simulated` (for a kernel in this process);
-`setup` takes `--session NAME`, the new session folder's name. `COMMAND --help` lists a
-command's options.
+Set `--rig URL` and `--token TOKEN` for a remote kernel, or use `--home PATH` for a local kernel. Job commands accept `--name NAME` for display and `--out DIR` for the receiving ADMET home (default `rig_jobs`).
 
-Each job's files go to `rig_jobs/<session>_<YYYYmmdd_HHMMSS>/<name>_<job id>/` on this computer,
-for example `rig_jobs/etrack_20260612_081345/setup_20260612_081456_3e41d6/`: `job.json` (the
-job's state, output, result and `runs`, the word of the run it recorded), `script.py`, what the
-job's script wrote, and the files of its run (`steps.json`, `data.csv`, `grid.png`, `report.png`,
-then `report2.png`, `tracks.csv`, `steps.csv`, `analysis.json` once the full analysis is done),
-fetched from the run's folder on the rig; a run of several segments names its grids and analyses
-by segment, `otter-1.grid.png`, `otter-2.analysis.json`. Every `setup` starts a
-new session folder, named by `--session NAME` (`session` by default), and so does
-`admet exec session NAME`; `rig_jobs/.current_session` holds the path of the current one, and
-every later job (`run`, `stepped`, `wash`, `view`, `reference`, `fetch`) goes into it. The first
-job with no session yet starts `session_<time>`. `fetch` writes into the job's folder wherever
-it already is under `rig_jobs` (older jobs in `rig_jobs/<id>/` too), else into the current
-session's. `--out` sets another root than `rig_jobs`; folders already there are never moved.
+The submitting CLI follows the job and waits for its analyzed data. It imports the same identifiers, relative paths and metadata into the receiving home. A failed analysis is recorded with the error and the raw recording. After a disconnect, run `admet exec fetch JOB --out DIR` to receive the same delivery again.
 
 ### The commands
 
@@ -146,7 +125,7 @@ Steps of three pressures or flows, one recording, back to rest. Needs the rig. O
 | `--record` / `--no-record` | on | the camera and a recording |
 | `--guards` / `--no-guards` | on | the run guards: the drift check (by pressure), the camera, frame rate, QC and fluidics checks |
 | `--collect` | none | the steps whose droplets go to the CLEAN vessel, 1-based (`2,3` or `2-3`); the rest is WASTE |
-| `--keep-video` / `--no-keep-video` | off | keep the video after its full analysis |
+| `--keep-video` / `--no-keep-video` | retained | compatibility flag |
 
 #### reference
 
@@ -160,7 +139,7 @@ step, `"A"`). Needs the rig.
 | `--label` | `reference` | the recording's label |
 | `--record` / `--no-record` | on | the camera and a recording |
 | `--guards` / `--no-guards` | on | the run guards |
-| `--keep-video` / `--no-keep-video` | off | keep the video after its full analysis |
+| `--keep-video` / `--no-keep-video` | retained | compatibility flag |
 
 #### wash
 
@@ -205,7 +184,7 @@ A Python script run as a job, with `service`, `out`, `check`, `wait_for_user`, `
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--keep-video` / `--no-keep-video` | off | keep the videos it records after their full analysis |
+| `--keep-video` / `--no-keep-video` | retained | compatibility flag |
 
 #### status, jobs, sessions, cancel, estop, continue
 
@@ -220,11 +199,11 @@ The service commands run at once on the kernel, not as jobs, and print their lin
 | `estop` | every channel to zero, the job stopped |
 | `continue JOB [TEXT]` | the person at the rig has done what the job waits for, with what they would type |
 
-#### fetch, session
+For an unattended agent, run `admet serve` on the receiving computer. Set `ADMET_RETURN_TOKEN` to that receiver’s token and submit with `--rig URL --return-to http://<receiver>:8765`. The command returns the job ID immediately. The rig pushes the completed archive and retries across disconnects and kernel restarts until the receiver acknowledges that ID. An HTTP submitter can supply `"return_to": {"url": "http://<receiver>:8765", "token": "<receiver token>"}` in its submission.
 
-Two one shots of the client alone: `fetch JOB [--wait-analysis]` downloads a job's files, its
-own and its run's, into its folder (with `--wait-analysis` once the full analysis of its videos
-is over), and `session NAME` starts a new session folder.
+#### fetch
+
+`admet exec fetch JOB` waits for acquisition and analysis, then imports the job's delivery. HTTP clients use the authenticated delivery URL returned by `POST /jobs`. A 202 response means the job is pending. A 200 response carries the ZIP archive and receipt.
 
 ### Jobs
 
@@ -242,14 +221,17 @@ too. A command sent by name is the one-line script `RESULT = command("stepped", 
 RESULT = rig.stepped(steps=[(790, 410, 520), (790, 360, 470)], hold_s=10)
 ```
 
-**A job that records opens one run**, `runs/<word>/` (`runs/otter/`), with its first recording;
-every further recording of the same job is another segment of that run, `otter-1.avi`,
-`otter-2.avi`, each with its tag. A `stepped` that paused and resumed on a guard is one run with
-two segments, not two runs; a script that records twice, the same. The run's record (`run.db`)
-names the job, the session in force, the camera and optics in force, and lists its recordings;
-`steps.json`, `data.csv`, the grids, `report.png` and the full analysis of each segment go into
-the run's folder, and `job.json` names the run under `runs`. A command run twice is two runs. A
-run of the control window, by hand or a protocol, is a run of its own, a word too.
+Every dispatched job receives a keyword run before its first action. Additional independent protocol runs launched by a script carry the same job ID. The sender and the rig use the following layout.
+
+| Path | Contents |
+|---|---|
+| `admet.db` | Sessions, rig settings, run records, job ownership and the `analysis_results` index |
+| `jobs/<job-id>/` | Submitted script, job state, owned run words and per-video analysis status. The sender also stores `delivery.json` here. |
+| `runs/<word>/` | Sealed `run.db`, original recordings and tags, step times, sensor timeline and live QC report |
+| `analyze/results/<result-id>/` | Unified `rows.jsonl`, versioned `result.json` with processing settings, source, field names by row kind, and contour files when available |
+| `analyze/reports/<word>/<recording-stem>/` | Derived tracks, step summaries and full-analysis report |
+
+Each line of `rows.jsonl` has a `kind` and a `values` object. Use the Analyze Gating stage to change the counting gate, frame selection, inclusive ranges on numeric measurements, and object corrections, then group results by condition. For custom filters, read the original rows and select any measured field. The SQLite index links each result ID to its source recording, run word, engine, schema version, processing settings and result directory.
 
 Over HTTP (every request with `Authorization: Bearer <token>`): `GET /commands` lists the
 commands with their parameters, help, `needs` and whether this kernel can run them;
@@ -270,20 +252,11 @@ a service command at once, `GET /status`, `GET /sessions?limit=N`, `POST /estop`
   It always ends at rest, even when cancelled or failing: the latest session's rest pressures, or
   37/25/40 mbar oil/M1/M2 when the rig has no session. In a job a step may be `"A"`, the latest
   session's reference pressures (`rig.stepped(steps=["A", (790, 410, 520)])`). Each step's name,
-  values, start and end go to the run's `steps.json` (the job's own folder when nothing was
-  recorded): `started_at`/`ended_at` on the rig computer's wall clock, the clock the run's
+  values, start and end go to the run's `steps.json`: `started_at`/`ended_at` on the rig computer's wall clock, the clock the run's
   timeline and the video's first frame are stamped on, and `start_s`/`end_s` in seconds from the
   recording's start.
-- **collecting** (`--collect 2,3`, `collect=[2, 3]` in a job): the droplets of the steps named
-  go to the CLEAN vessel, everything else (the lead-in, the drift check, warm-ups, the other
-  steps, the rest) to WASTE. The console says the vessel at every phase change, from the step's
-  number alone, so a pause or a repeated step never shifts it: `##### WASTE vessel under the
-  outlet #####` first, then `##### step 2: CLEAN vessel (collect) #####` or `##### step 4: WASTE
-  vessel #####` at each step, a loud `##### NOW switch to the CLEAN vessel #####` only when the
-  vessel changes, `##### warm-up: WASTE vessel #####` after a guard pause (the repeated step says
-  its vessel again), and `##### done: remove the vessel #####` at rest. Each step in
-  `steps.json` gets `collected`, and the result `collected_steps` and `collected_s`, the time
-  collected. Without `--collect` nothing is said.
+- **collecting** (`--collect 2,3`) marks which steps use the CLEAN vessel. The console announces vessel changes. A guard pause sends the outlet back to WASTE.
+
 - **wash** pauses the liquid budget, runs IPA (every channel on the IPA table) at 300/80/80 µL/min
   for 60 s, zeroes the flows and waits for the person at the rig to put each channel on an empty
   tube, dries at 2000 mbar for 120 s, then sets every channel to 0 and releases the fluidics.
@@ -293,77 +266,16 @@ a service command at once, `GET /status`, `GET /sessions?limit=N`, `POST /estop`
   frames (`view_burst.npy`) come back with the job.
 - **reference** (`rig.reference(hold_s=30)` in a job) is a stepped run of one step, the
   latest session's reference pressures, held for `--hold` s and recorded, then back to its rest.
-- **keep-video** (`--keep-video` of `stepped`, `reference` and `run`): the job's recordings keep
-  their video after the full analysis, where it is otherwise removed.
+- **Raw recordings** stay with their run for remeasurement. The legacy `--keep-video` flag is accepted.
 
 ### Run guards
 
-`stepped` and `reference` run the guards by default; `--no-guards`
-(`guards=False` in a job, the same in the kernel's console) turns them off. One worker watches the
-streams a run produces (the live frames, the camera's frame count, the live QC, the fluidics'
-readings, the liquid budget) and evaluates a list of checks five times a second. A check is off
-while its condition holds; it trips once off for its hold without a break, and a return within the
-limit resets it. Every trip is an event in the result and in `steps.json` (`guard_events`: the
-check, when, the value, the limit, the step). The actions: `warn` says one console line per trip
-(`guard: flow drift on M1: 40.0 -> 37.0 uL/min (-7.5 %)`); `pause_and_ask` rests the chip, stops
-the recording's segment and asks at the rig (Enter goes on, `cancel` ends the job; no answer in
-10 min ends it at rest, `cancelled`); `repeat_step` runs the interrupted step again after the
-pause (without it the run goes on with the next step); `stop_at_rest` ends the run at rest with
-the reason (`cancelled`).
+| Guard | Default trigger | Scope |
+|---|---|---|
+| Wall displacement | Either detected wall shifts more than 8 px for 3 seconds | Recorded stepped and reference runs |
+| Session drift | A channel's reference-pressure ratio differs from 1 by more than 10% | Pressure steps with a saved session reference |
 
-| # | Check | Limit | Hold | Action |
-|---|---|---|---|---|
-| 1 | `walls` moved | > 8 px | 3 s | pause and ask, repeat the step |
-| 2 | `scale` changed (the walls' spacing) | > 2 % | 3 s | pause and ask, repeat the step |
-| 3 | `frames`: walls or camera lost | none seen | 2 s | pause, rest, reconnect, repeat the step |
-| 4 | `fps` below the camera's rate | < 95 % | 2 s | warn, then stop at rest |
-| 5 | `qc_drops`: QC bursts dropped | > 10 % | 5 s | warn |
-| 6 | `pressure` off its set point | > 2 mbar, 5 s after it is set | 3 s | warn |
-| 7 | `flow` drift within a step (by pressure) | > 5 % of the step's first flows | 3 s | warn |
-| 8 | `drift` between runs | ratio off by > 10 % | drift check | pause and ask |
-| 9 | `backflow` or no flow with pressure set | < 1 µL/min | 3 s | warn |
-| 10 | `rest` not reached after the run | > 5 mbar off | 15 s | hold, then warn |
-| 11 | `budget` spent | the job's limit | - | stop (the kernel's) |
-| 12 | `rate` collapse / `cv` | < 50 % of the step's first rate; CV > 20 % | 3 s | warn |
-
-- **The camera** (recorded runs, checks 1 to 3). Several times a second the two channel walls are
-  found on the live frames (the background of the last 5 frames, 0.1 s apart). Their reference is
-  measured by the worker itself over the first 2 s of the first phase with flow (the drift check's
-  warm-up, or the first step) and said with the session's walls beside it (`guard: walls at 15.2
-  and 65.1 px, 49.9 px apart (the session's 15.0 and 65.0: scale -0.2 %)`): the session's walls
-  were found at rest, where droplets sitting in the channel pull them inward by a few percent, so
-  they are not what a run compares against. On a trip the step stops, the chip goes to rest, the
-  recording's segment is stopped and kept, and the console says what moved (`camera moved: top
-  wall +9 px, bottom wall +9 px, scale +0.0 %`, or `camera lost: no walls found`). Setup's region
-  window opens on the rig (arrows move the region, Enter or Esc accepts); the new offsets go to the
-  rig's camera settings and the walls to the rig's optics and the session's. For a lost camera the
-  camera is reconnected first, and the window opens only when the region still shows no walls.
-  Then a new segment is recorded: 15 s at the interrupted step's values (over its first 2 s the
-  worker measures the walls' reference again, so the new position does not re-trip), and the step
-  again from its start. A window not accepted in 10 min ends the job at rest (`cancelled`, with
-  the reason). Every segment is a recording of the same run, `otter-1.avi`, `otter-2.avi` in
-  `runs/otter/`, each with its own grid and full analysis (`otter-2.grid.png`,
-  `otter-2.steps.csv`, the steps placed on each segment by their wall-clock times); the run's
-  `data.csv` and `report.png` cover them all, the `video` column saying which. In `steps.json`
-  each step names its `segment` and video, `segments` lists them with their recording ids, the
-  cut-short step is named `step N (interrupted)`, and `pauses` keeps when, why, the step, and the
-  walls before, at the trip and after.
-- **Drift check** (check 8; runs by pressure with a session; flow runs skip it). Before the steps,
-  and recorded: 15 s at the session's reference pressures A (a warm-up), then 15 s at the session's
-  reference flows (300/40/40 µL/min unless setup kept others) by flow. The mean pressures of its
-  last 5 s are "A now". Each channel's ratio is r = (A now − rest) / (A session − rest), and every
-  step's pressure p is run as rest + r·(p − rest), so A becomes A now. A now, the ratios and the
-  corrected steps are printed and go to the result and to `steps.json` (`drift`). When any ratio is
-  more than 10 % from 1 the chip goes to rest and the job waits at the rig: Enter goes on with the
-  corrected steps, `cancel` ends it; no answer in 10 min ends the job at rest (`cancelled`).
-- **The fluidics** (checks 6, 7, 9, 10). The flow drift's reference is the step's own flows, the
-  mean over 2 s once 3 s have passed since the step was set; the backflow check watches the
-  channels with pressure above their rest (by flow, those with a flow set); after the run the
-  pressures get up to 15 s to reach the rest before the worker warns.
-- **The limits** are settable: in a job `guards` may be a dict by check name, a number for the
-  limit or a dict with any of `limit`, `hold_s`, `settle_s`, `action`, `then`, and `False` drops
-  the check (`rig.stepped(steps=[...], guards={"walls": 12, "cv": False})`); a session keeps its
-  own under `guards` in its details, applied first.
+Either guard commands the session rest pressures and records the reason. The job waits indefinitely for acknowledgement. Enter at the rig or `admet exec continue JOB` finishes that interrupted job at rest. Starting generation again requires a new job. `--no-guards` disables both checks. Manual cancel and emergency stop remain operator commands.
 
 ### Session setup
 
@@ -457,21 +369,7 @@ console, and only they reach a job's output, beside what its script prints.
 
 ### The liquid budget and the analysis
 
-The **liquid budget** is the kernel's own: it counts what each flow sensor delivers and, once a
-channel has given its share, zeroes every channel, stops the job and refuses any job after it
-until `setup` sets the new liquid (or the kernel is restarted). The limits are set in `setup`:
-the liquid in the reservoirs goes to the session (`details.budget`) and the kernel's counters
-start over from it; a kernel starts on the latest finished session's budget, else on the default
-(oil 4000, M1 700, M2 700 µL), and `status` and the start banner say which (`budget from
-session aardvark`, `from default`). After each job every video the job recorded
-becomes a grid of 128 of its frames (`grid.png`, or `<segment>.grid.png` for a run of several
-segments; 16 × 8), spaced more densely towards the video's start and end (cosine spacing), each
-labelled with its frame and second and tinted green where the live QC row nearest it (within 1 s)
-measured droplets (a rate above 0 from at least 30 of them) with a CV of the length under 5 %.
-While no job runs, the kernel then measures each such video in full, every frame, as the analyze
-page does; a job that starts pauses it and it goes on after. The console says every 10 % of it
-(at most every 5 s), naming the run and the segment (`analysis of otter/otter-1.avi 40 %`), with
-the chunk under way, the time it took so far without the pauses, and a guess of the time left.
+Liquid counters integrate the flow sensors. Setup records the starting amounts in the session. Live generation takes priority over the offline measurement worker. If the kernel exits during measurement it measures the unfinished recording on restart and reuses completed results.
 
 Droplet size is **L/w**: the length along the channel over the channel's width (the rig optics'
 `channel_width_um`). The droplets fill the channel's width and only lengthen as they grow, so the
@@ -490,13 +388,7 @@ droplet's `length_um`, `width_um`, `l_over_w`), `analysis.json` (with `channel_w
 when the job left a `steps.json`, `steps.csv`: each step from 3 s after its start, with its L, W,
 L/w, CV of L, rate, phi, pressures, flows and sensor volume, the drift of its per-second L/w (%
 per 10 s) and `steady` when that drift is under 1 % and the CV of L under 5 %; report2.png then
-marks the steps and adds their table. These go to the run's folder (a run of several segments
-gets one set per segment, `otter-2.report2.png`, each segment's steps the ones that fell in it),
-and the video is then removed unless the job asked to keep it (a video whose analysis fails
-stays). `status` shows the queue; `admet exec fetch <job> --wait-analysis` downloads the job's
-files once it is done. A video left unmeasured when the kernel stopped is measured after it starts
-again. The run's record, timeline and the rest stay. A script runs as Python on the rig's
-computer: keep the token private and stop the kernel when it is not in use.
+marks the steps and adds their table. These reports live under `analyze/reports/<word>/<recording-stem>/`. The submitting CLI receives the measurements and reports as soon as the job's analysis finishes.
 
 ## admet control
 

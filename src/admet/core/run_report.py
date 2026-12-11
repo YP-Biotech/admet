@@ -31,6 +31,13 @@ def draw_run_report(rows: Iterable[dict[str, Any]], out_path: str | Path, *, tit
     ROWS are timeline rows (a QC row has a state); the PNG written to OUT_PATH, its path."""
     import cv2
 
+    out = Path(out_path)
+    cv2.imwrite(str(out), run_report_image(rows, title))
+    return out
+
+
+def run_report_image(rows: Iterable[dict[str, Any]], title: str = "") -> np.ndarray:
+    """Render the same timeline for a live view or an exported report."""
     rows = list(rows)
     times = [_number(row.get("elapsed_s")) for row in rows]
     origin = min((t for t in times if t is not None), default=0.0)
@@ -43,7 +50,7 @@ def draw_run_report(rows: Iterable[dict[str, Any]], out_path: str | Path, *, tit
     height = (HEIGHT - TOP - BOTTOM - 3 * GAP) // 4
     boxes = [(TOP + i * (height + GAP), height) for i in range(4)]
     unit = next((str(row["diameter_unit"]) for _t, row in qc if row.get("diameter_unit")), "px")
-    rated = [(t, row) for t, row in qc if _number(row.get("rate_hz"))]
+    rated = [(t, row) for t, row in qc if _number(row.get("rate_hz")) is not None]
 
     _panel(image, boxes[0], span, "pressure, mbar",
            [_series(fluidics, f"pressure_{i}_mbar", name, colour) for i, (name, colour) in enumerate(CHANNELS)])
@@ -61,9 +68,7 @@ def draw_run_report(rows: Iterable[dict[str, Any]], out_path: str | Path, *, tit
                [_series(qc, "diameter", "diameter", QC_COLOUR, "diameter_half")],
                right=_series(qc, "cv_percent", "CV, %", CV_COLOUR))
     _x_axis(image, boxes[-1], span)
-    out = Path(out_path)
-    cv2.imwrite(str(out), image)
-    return out
+    return image
 
 
 def draw_analysis_report(tracks: list[dict[str, Any]], rows: Iterable[dict[str, Any]], fps: float,

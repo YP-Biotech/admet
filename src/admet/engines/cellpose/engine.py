@@ -52,6 +52,7 @@ class CellposeAnalysisEngine:
                 "detect_inclusions": detector.detect_inclusions,
                 "px_to_um": config["px_to_um"],
                 "analysis_context": _analysis_context(config, detector),
+                "configuration": config,
                 "cache_dir": str(detector.cache.cache_dir) if detector.cache else None,
                 "cache_hits": getattr(detector, "cache_hits", 0),
             },

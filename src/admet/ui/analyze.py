@@ -23,7 +23,7 @@ from typing import Any
 from admet.core.droplets import CHANNEL_WIDTH_UM
 from admet.core.engine import EngineRegistry, ParamKind
 from admet.core.home import AdmetHome
-from admet.core.registry import Registry, infer_engine, run_videos, video_names
+from admet.core.registry import Registry, file_name, infer_engine, run_videos, video_names
 from admet.core.rundb import DB_NAME as RUN_DB
 from admet.engines.cellpose.detection import CellposeDetection, read_image_8bit
 from admet.engines.cellpose.metadata import pixel_size_um
@@ -37,6 +37,7 @@ from admet.ui.analyze_gating import (
     REASONS,
     gating_key,
     in_window,
+    outside_ranges,
     window_bounds,
 )
 from admet.ui.analyze_matrix import (
@@ -1652,6 +1653,7 @@ class AnalyzeWorkflowView:
                         self._video_gating_editors(target)
                     else:
                         self._image_gating_editors(target)
+                    self._measurement_ranges(target)
                     ui.label("Counts").classes("muted text-xs font-semibold uppercase mt-2")
                     self._refs["gating_counts"] = ui.table(
                         columns=[{"name": "item", "label": "Objects", "field": "item", "align": "left"},
@@ -1660,6 +1662,38 @@ class AnalyzeWorkflowView:
                     with ui.column().classes("plot-card gating-chart w-full"):
                         self._refs["gating_chart"] = ui.echart(size_histogram_chart(())).classes("w-full h-full")
             self._sync_gating_preview(target)
+
+    def _measurement_ranges(self, target: MatrixRow) -> None:
+        from nicegui import ui
+
+        kind = "detection" if target.engine == "opencv" else "droplet"
+        metadata = self._stored_result(target).metadata
+        fields = metadata.get("numeric_columns_by_kind", {}).get(kind, [])
+        limits = dict(target.settings.get("measurement_ranges") or {})
+        if not fields and not limits:
+            return
+        with ui.expansion("Measurement ranges").classes("w-full"):
+            field = ui.select(sorted(set(fields) | set(limits)), label="Field").classes("w-full")
+            low = ui.number("Minimum").props("dense")
+            high = ui.number("Maximum").props("dense")
+            def select(event):
+                low.value, high.value = limits.get(event.value, (None, None))
+            field.on_value_change(select)
+            def apply():
+                if not field.value:
+                    return
+                if low.value is not None and high.value is not None and low.value > high.value:
+                    self._notify("Minimum exceeds maximum.", "warning")
+                    return
+                if low.value is None and high.value is None:
+                    limits.pop(field.value, None)
+                else:
+                    limits[field.value] = [low.value, high.value]
+                target.settings["measurement_ranges"] = dict(limits)
+                self._gating_edited()
+            ui.button("Set range", on_click=apply)
+            for name, (minimum, maximum) in limits.items():
+                ui.label(f"{name}   {minimum if minimum is not None else '−∞'} … {maximum if maximum is not None else '∞'}")
 
     def _video_gating_editors(self, target: MatrixRow) -> None:
         """A video's gating: the window and the gate, the blur, the channel width of L/w."""
@@ -1753,8 +1787,10 @@ class AnalyzeWorkflowView:
             width = self._analysed_frame(target)[0]
             low, high = window_bounds(width, _row_float(target, "skip_left_pct", 0.0),
                                       _row_float(target, "skip_right_pct", 0.0)) if width else (0, 0)
-            return [(d, None if not width or in_window(_numeric(d.get("bbox_x")), _numeric(d.get("bbox_width")), low, high)
-                     else "window") for d in detections]
+            ranges = target.settings.get("measurement_ranges") or {}
+            return [(d, "window" if width and (low or high < width) and not in_window(
+                        _numeric(d.get("bbox_x")), _numeric(d.get("bbox_width")), low, high)
+                     else "measurement" if outside_ranges(d, ranges) else None) for d in detections]
         limit = _row_int(target, "frame_limit", 0)
         beyond = limit and _row_int(target, "image_frame", 1) > limit
         fixes = target.settings.get("corrections") or {}
@@ -1762,6 +1798,8 @@ class AnalyzeWorkflowView:
         for droplet in detections:
             fix = fixes.get(correction_key(frame_id, droplet.get("droplet_id")))
             why = "corrections" if fix and fix.get("disabled") else "frame_limit" if beyond else None
+            if why is None and outside_ranges(droplet, target.settings.get("measurement_ranges") or {}):
+                why = "measurement"
             outcomes.append((droplet, why))
         return outcomes
 
@@ -2263,12 +2301,14 @@ class AnalyzeWorkflowView:
     def _read_settings(self, row: MatrixRow) -> dict[str, Any]:
         """The settings applied when the file's rows are read, not by a run: the window and the gate
         of a video, the frame limit and the inclusions of an image folder."""
+        ranges = row.settings.get("measurement_ranges")
+        extra = {"measurement_ranges": ranges} if ranges else {}
         if row.engine == "cellpose":
-            return {"frame_limit": _row_int(row, "frame_limit", 0) or None,
+            return {**extra, "frame_limit": _row_int(row, "frame_limit", 0) or None,
                     "detect_inclusions": _row_bool(row, "detect_inclusions", True),
                     "slide_height_um": _row_float(row, "slide_height_um", 0.0) or None}
         blur = self._blur(row)
-        return {"skip_left_pct": _row_float(row, "skip_left_pct", 0.0),
+        return {**extra, "skip_left_pct": _row_float(row, "skip_left_pct", 0.0),
                 "skip_right_pct": _row_float(row, "skip_right_pct", 0.0),
                 "gate_pct": _row_float(row, "gate_pct", 50.0), "channel_width_um": _channel_width(row),
                 "exposure_us": blur["exposure_us"], "camera_fps": blur["camera_fps"], "blur_share": blur["share"]}
@@ -2753,6 +2793,7 @@ class AnalyzeWorkflowView:
                 row.settings["camera_fps"] = round(float(rate), 1)
 
     def _load_matrix(self) -> list[MatrixRow]:
+        self.store.discover_measurements()
         rows = []
         for entry in self.store.sources():
             try:
@@ -2972,8 +3013,7 @@ class AnalyzeWorkflowView:
     def _engine_settings(self, row: MatrixRow) -> dict[str, Any]:
         if row.engine == "cellpose":
             return {"px_to_um": _row_float(row, "px_to_um", IMAGING_DEFAULTS["px_to_um"]),
-                    "frame_limit": _row_int(row, "frame_limit", 0) or None,
-                    "detect_inclusions": _row_bool(row, "detect_inclusions", True)}
+                    "frame_limit": None, "detect_inclusions": True}
         settings: dict[str, Any] = {
             "microns_per_pixel": _row_float(row, "microns_per_pixel", 0.0),
             "fps": _row_float(row, "fps", 0.0),
@@ -3621,6 +3661,8 @@ def _overlay_index(raw_path: str, _mtime: float, file_id: str) -> dict[str, Any]
                 continue
             values = row.get("values") or {}
             frame = int(values.get("frame", -1))
+            if values.get("contour_path"):
+                values["contour_path"] = str(Path(raw_path).parent / "contours" / file_name(values["contour_path"]))
             frames.setdefault(frame, []).append(values)
             if row.get("kind") == "detection" and values.get("droplet_id") is not None:
                 paths.setdefault(int(values["droplet_id"]), []).append(

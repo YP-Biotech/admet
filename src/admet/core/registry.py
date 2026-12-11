@@ -17,13 +17,15 @@ from functools import lru_cache
 import json
 import logging
 import re
+import sqlite3
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from admet.core.experiments import find_sample_id
 from admet.core.rundb import read_record
-from admet.core.runs import RECORD, run_videos
+from admet.core.runs import RECORD
 from admet.core.files import write_atomic
 
 log = logging.getLogger(__name__)
@@ -97,6 +99,8 @@ def content_key(source: str | Path, settings: dict[str, Any] | None = None) -> s
         digest = hashlib.sha256(str(path).encode("utf-8"))
     kept = {key: settings[key] for key in KEY_FIELDS if settings and key in settings}
     kept.update({key: value for key, value in READ_TIME_DEFAULTS.items() if key in kept})
+    if settings and settings.get("detection_method") not in (None, "outline"):
+        kept["detection_method"] = settings["detection_method"]
     digest.update(json.dumps(kept, sort_keys=True, default=str).encode("utf-8"))
     return digest.hexdigest()[:24]
 
@@ -153,6 +157,30 @@ class Registry:
     def sources(self) -> list[dict[str, Any]]:
         return [dict(entry) for entry in self.read()["sources"] if isinstance(entry, dict) and entry.get("path")]
 
+    def discover_measurements(self) -> None:
+        """Make this home's analyzed recordings available when Analyze opens."""
+        db_path = self.root.parent / "admet.db"
+        if not db_path.is_file():
+            return
+        with closing(sqlite3.connect(db_path)) as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='analysis_results'").fetchone():
+                return
+            rows = db.execute("SELECT source_path, run_id, engine, processing_settings FROM analysis_results "
+                              "WHERE run_id IS NOT NULL ORDER BY processed_at DESC").fetchall()
+        registry = self.read()
+        known = {entry["path"] for entry in registry["sources"]} | set(registry.get("hidden_sources", []))
+        for relative, word, engine, settings in rows:
+            source = (self.root.parent / relative).resolve()
+            if str(source) in known or not source.is_file():
+                continue
+            record = read_record(source.parent / RECORD)
+            processing = json.loads(settings)
+            processing.pop("video_path", None)
+            self.add_source(source, engine=engine, run=source.parent, settings=processing,
+                            protocol=record.get("name") or word, run_time=run_time(source.parent, record),
+                            condition=record.get("condition") or protocol_condition(record))
+            known.add(str(source))
+
     def source(self, path: str | Path) -> dict[str, Any] | None:
         text = _canonical(path)
         return next((entry for entry in self.sources() if _canonical(entry["path"]) == text), None)
@@ -199,6 +227,7 @@ class Registry:
         if len(kept) == len(record["sources"]):
             return False
         record["sources"] = kept
+        record["hidden_sources"] = sorted(set(record.get("hidden_sources", [])) | {text})
         self.write(record)
         return True
 
@@ -296,12 +325,14 @@ class Registry:
 def run_videos(record: dict[str, Any]) -> list[dict[str, Any]]:
     """The videos a run's record names: its artifacts' videos, and its recording when it names a file
     or has a recording id (a kernel-recorded run has only the id: its video is <id>.avi in the folder)."""
-    videos = [video for video in record.get("artifacts", {}).get("videos", [])
-              if isinstance(video, dict) and video.get("video_path")]
-    recording = record.get("recording") if isinstance(record.get("recording"), dict) else {}
-    recording_id = recording.get("recording_id") or record.get("recording_id")
-    if recording.get("video_path") or recording_id:
-        videos.append({**recording, "recording_id": recording_id})
+    entries = [*(record.get("artifacts") or {}).get("videos", []), *(record.get("recordings") or []),
+               record.get("recording") or {"recording_id": record.get("recording_id")}]
+    videos, seen = [], set()
+    for entry in entries:
+        names = video_names(entry) if isinstance(entry, dict) else []
+        if names and not seen.intersection(names):
+            videos.append(entry)
+            seen.update(names)
     return videos
 
 

@@ -45,7 +45,7 @@ class AnalyzeBatchRunnerTests(unittest.TestCase):
             summary = json.loads((result_dir / "result.json").read_text())
             self.assertEqual((summary["source_path"], summary["sample_id"], summary["engine"]),
                              (str(source), "set01", "opencv"))
-            self.assertEqual(summary["settings"], settings)
+            self.assertEqual(summary["settings"], {**settings, "video_path": str(source)})
             self.assertTrue(summary["analyzed_at"])
             self.assertEqual(engine.calls[0]["cache_dir"], result_dir)
             self.assertEqual(engine.calls[0]["settings"], {"microns_per_pixel": 1.2, "fps": 30.0, "start_frame": 0,
@@ -138,6 +138,7 @@ class ReadTimeCacheTests(unittest.TestCase):
             first = runner.run((target,))
             summary = Path(first.jobs[0].result_dir) / "result.json"
             stale = json.loads(summary.read_text())
+            stale["settings"]["skip_left_pct"] = 10.0
             stale.pop("window", None)                                                # as a result made before
             summary.write_text(json.dumps(stale))
             again = runner.run((target,))
