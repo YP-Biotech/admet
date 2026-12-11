@@ -292,11 +292,6 @@ def _serve(args: argparse.Namespace, home: Any) -> int:
     host = "127.0.0.1" if args.host in ("0.0.0.0", "") else args.host
     live_url = f"http://{host}:{server.server_address[1]}/live"
     print(f"  live     {live_url}")
-    if agent.rig and not args.gui and sys.stdin and sys.stdin.isatty():
-        import webbrowser
-        from urllib.parse import quote
-        threading.Thread(target=webbrowser.open, args=(live_url + "#" + quote(agent.token, safe=""),),
-                         daemon=True).start()
     if sys.stdin is not None and sys.stdin.isatty():
         threading.Thread(target=agent.read_console, args=(sys.stdin.readline,), name="AgentStdin", daemon=True).start()
         print("type help here for the kernel's commands")

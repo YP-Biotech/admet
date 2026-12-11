@@ -22,19 +22,33 @@ class LiveRun:
     def __init__(self):
         self.lock = threading.Lock()
         self.rows = deque(maxlen=1200)
-        self.job_id = None
+        self.run_word = None
         self.started = self.last_sample = 0.0
         self.qc = {}
         self.qc_at = None
 
-    def sample(self, job_id, engine):
+    @staticmethod
+    def activity(agent, engine):
+        """Identify generation from the running command or the camera currently writing video."""
+        job = agent.current
+        word = engine.camera_recording_run()
+        if job and job.generating.is_set() and job.runs:
+            word = job.runs[0]
+        if not word:
+            return None, None, ""
+        if job and word in job.runs:
+            return word, job.name, job.waiting
+        return word, word, ""
+
+    def sample(self, word, engine):
         now = time.monotonic()
         with self.lock:
-            if job_id != self.job_id:
+            if word != self.run_word:
                 self.rows.clear()
-                self.started, self.job_id = now, job_id
+                self.started, self.run_word = now, word
+                self.last_sample = 0.0
                 self.qc, self.qc_at = {}, None
-            if not job_id or now - self.last_sample < 0.5:
+            if not word or now - self.last_sample < 0.5:
                 return
             self.last_sample = now
             elapsed = now - self.started
@@ -55,17 +69,16 @@ class LiveRun:
     def snapshot(self, agent, plot=False):
         from admet.core.run_report import run_report_image
         engine = agent.service.engine("acquisition")
-        job = agent.current
-        word = job.runs[0] if job and job.runs else None
+        word, title, waiting = self.activity(agent, engine)
         with self.lock:
-            current = job and self.job_id == job.id
+            current = word and self.run_word == word
             qc = dict(self.qc) if current else {}
             rows = list(self.rows) if current and plot else []
             qc_at = self.qc_at if current else None
         now = time.monotonic()
-        frame, frame_at = engine.timestamped_preview() if job else (None, None)
-        return {"job": job.name if job else None, "run": word,
-                "waiting": job.waiting if job else "", "qc": qc,
+        frame, frame_at = engine.timestamped_preview() if word else (None, None)
+        return {"job": title, "run": word,
+                "waiting": waiting, "qc": qc,
                 "qc_age": now - qc_at if qc_at is not None else None,
                 "frame_age": now - frame_at if frame_at else None,
                 "frame": jpeg(frame) if frame_at and now - frame_at < 2 else None,

@@ -141,6 +141,7 @@ class Job:
     started_at: str = ""
     ended_at: str = ""
     cancel: threading.Event = field(default_factory=threading.Event)
+    generating: threading.Event = field(default_factory=threading.Event)
     thumbnails: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     waiting: str = ""                             # what the job waits for the person at the rig to do
@@ -763,7 +764,7 @@ class Agent:
         from admet.kernel import commands
 
         context = rig_commands.Context(self.service, job.folder, check, self.budget, wait_for_user, self.simulated,
-                                       keep_video=job.keep_video)
+                                       keep_video=job.keep_video, generating=job.generating)
         namespace = commands.namespace(context)
         handler = _LogLines(job)
         logging.getLogger("admet").addHandler(handler)
@@ -1116,8 +1117,8 @@ class Agent:
         while not self._stop.is_set():
             try:
                 engine = self.service.engine("acquisition")
-                current = self.current
-                self.live.sample(current.id if current else None, engine)
+                word, _, _ = self.live.activity(self, engine)
+                self.live.sample(word, engine)
                 acquisition = getattr(engine, "_acquisition", None)
                 if acquisition is not None and acquisition.is_alive():
                     volumes = {i: float(acquisition.get_volume(i)) for i in CHANNELS}
@@ -1405,8 +1406,9 @@ def handler_for(agent: Agent) -> type[BaseHTTPRequestHandler]:
 def start(agent: Agent) -> None:
     """The agent's worker, its budget watch and its analysis started, each a daemon thread."""
     from admet.kernel.delivery import dispatch
+    from admet.kernel.generation_window import watch_windows
     for target, name in ((lambda: dispatch(agent), "AgentDelivery"), (agent.worker, "AgentWorker"), (agent.watch_budget, "AgentBudget"),
-                         (agent.analyser, "AgentAnalysis")):
+                         (agent.analyser, "AgentAnalysis"), (lambda: watch_windows(agent), "GenerationWindow")):
         threading.Thread(target=target, name=name, daemon=True).start()
 
 

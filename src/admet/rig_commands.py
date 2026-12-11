@@ -48,6 +48,7 @@ class Context:
     wait_for_user: Callable[..., bool] = _ask
     simulated: bool = False                   # simulated fluidics for every command (admet serve --simulated)
     keep_video: bool = False                  # the job's recordings keep their video after the full analysis
+    generating: threading.Event | None = None
 
 
 def _out(context: Context) -> Path:
@@ -347,6 +348,8 @@ def stepped(context: Context, steps: list, *, mode: str = "pressure", hold_s: fl
         service.do("connect_fluidics", {"simulated": _simulated(context, simulated)})
         fluidics = True
         service.do("apply_corrections", rig_corrections(service))
+        if context.generating is not None:
+            context.generating.set()
         _hold(context, 1.0)
         announce("WASTE vessel under the outlet", "WASTE")
         if record:
@@ -398,6 +401,8 @@ def stepped(context: Context, steps: list, *, mode: str = "pressure", hold_s: fl
                 if segments and "ended_at" not in segments[-1]:
                     stop_segment()
             finally:
+                if context.generating is not None:
+                    context.generating.clear()
                 end = rest_check(service, rest_pressures) if fluidics else {}
                 if end:
                     print(f"end: pressures {end['pressures']} vs rest {end['target']}: "
