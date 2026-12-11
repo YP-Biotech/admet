@@ -54,7 +54,7 @@ the kernel. `--gui analyze` serves the analyze page on its own port beside the
 kernel's HTTP and prints both addresses; Ctrl+C stops both. Each needs its extra,
 `control` or `analyze`.
 
-During generation the rig automatically opens a desktop window showing the run word, camera frame, frame and QC age, generation rate (Hz), CV of droplet length (%) and L/w. Its timeline uses the renderer that writes `report.png`. The window stays open during a guard pause and closes when generation ends. Closing it yourself leaves the run in progress. For remote viewing, open `http://<rig>:8765/live` and enter the kernel token. Liquid counters in `status` track consumption against the session setup.
+During generation the rig automatically opens a desktop window showing the run word, camera frame, frame and QC age, generation rate (Hz), CV of droplet length (%) and L/w. Its timeline uses the renderer that writes `report.png`. The window stays open during a guard pause and closes when generation ends. Closing it yourself leaves the run in progress.
 
 `--simulated` runs every job on a simulated camera and simulated Fluigent instruments, without
 touching any hardware: the built-in commands need no `simulated=True`. The camera gives Mono8 frames
