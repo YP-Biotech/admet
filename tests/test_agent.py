@@ -286,8 +286,10 @@ rundb.write_timeline(folder / "run.db", rows, 1, 1)
 
         job_id = self.submit("wait_for_user('swap the tubes')")
         self.waiting(job_id)
-        self.call("POST", f"/jobs/{job_id}/cancel", {})
-        self.assertEqual(self.wait(job_id)["state"], "cancelled")
+        with mock.patch.object(type(agent.service), "emergency_stop") as estop:
+            self.call("POST", f"/jobs/{job_id}/cancel", {})
+            self.assertEqual(self.wait(job_id)["state"], "cancelled")
+        estop.assert_not_called()                                              # a cancel ends at rest, never zeroes
 
         lines = queue.Queue()
         threading.Thread(target=agent.read_console, args=(lines.get,), daemon=True).start()
@@ -1000,13 +1002,13 @@ class SimulatedAgentTests(AgentCase):
         self.assertEqual(tag["frames_written"], recording["frames_recorded"])
         self.assertAlmostEqual(tag["acquisition_fps"], recording["acquisition_fps"], delta=20)
         record = agent.service.runs.open(word).read()
-        self.assertEqual((record["kind"], record["job"], record["name"], record["session"]), ("command", job["id"], "stepped", None))
+        self.assertEqual((record["kind"], record["job"], record["name"], record["session"]), ("command", job["id"], "t", None))
         self.assertEqual((record["camera"]["camera_height"], record["optics"]["microns_per_pixel"]), (80, 2.5))
         self.assertEqual([r["recording_id"] for r in record["recordings"]], [f"{word}-1"])
         self.assertEqual(record["recording"]["video_path"], f"{word}-1.avi")
         [listed] = agent.service.runs.list()
         self.assertEqual((listed["run_id"], listed["name"], listed["recordings"], listed["state"]),
-                         (word, "stepped", [f"{word}-1"], "completed"))
+                         (word, "t", [f"{word}-1"], "completed"))
         self.assertEqual(json.loads((run / "steps.json").read_text())["steps"][0]["name"], "step 1")
         self.assertFalse((agent.jobs_dir / job["id"] / "steps.json").exists())
         shown = json.loads(self.call("POST", "/commands/jobs", {})[1])
@@ -1019,7 +1021,7 @@ class SimulatedAgentTests(AgentCase):
         with mock.patch.object(guards.Guard, "check", side_effect=guards.GuardTrip("walls", "moved", 12)):
             job_id = self.submit("rig.stepped(steps=[(790,410,520)], hold_s=0.2, record=False)\nraise AssertionError('replayed')")
             waiting = self.waiting(job_id)
-            self.assertIn("Paused at rest", waiting["waiting"])
+            self.assertIn("the chip is at rest", waiting["waiting"])
             self.call("POST", f"/jobs/{job_id}/continue", {})
             job = self.wait(job_id)
         self.assertEqual((job["state"], job["result"]["outcome"]), ("done", "paused_at_rest"))
@@ -1048,8 +1050,8 @@ class JobsIndexTests(AgentCase):
         done = self.wait(self.submit("RESULT = 7"))
         failed = self.wait(self.submit("raise ValueError('bad')"))
         rows = JobStore(self.home.database).list()
-        self.assertEqual([(row["id"], row["name"], row["state"], row["runs"]) for row in rows],
-                         [(done["id"], "t", "done", []), (failed["id"], "t", "failed", [])])
+        self.assertEqual([(row["id"], row["name"], row["state"], len(row["runs"])) for row in rows],
+                         [(done["id"], "t", "done", 1), (failed["id"], "t", "failed", 1)])   # a job owns a run from dispatch
         self.assertTrue(all(row["submitted_at"] and row["started_at"] and row["ended_at"] for row in rows))
         JobStore(self.home.database).save({**rows[0], "id": "20261210_090000_abcdef", "state": "running",
                                            "submitted_at": "2999-01-01T00:00:00", "runs": ["otter"]})   # a kernel died on it
@@ -1064,7 +1066,7 @@ class JobsIndexTests(AgentCase):
         self.assertEqual(again.jobs["20261210_090000_abcdef"].runs, ["otter"])
         listed = commands.get("jobs")(again, limit=2)
         self.assertEqual([(j["id"], j["state"], j["runs"]) for j in listed],
-                         [(failed["id"], "failed", []), ("20261210_090000_abcdef", "cancelled", ["otter"])])
+                         [(failed["id"], "failed", failed["runs"]), ("20261210_090000_abcdef", "cancelled", ["otter"])])
         self.assertEqual(JobStore(self.home.database).list()[-1]["state"], "cancelled")      # written back
         self.assertEqual(json.loads((self.home.jobs_dir / "20261210_090000_abcdef" / "job.json").read_text())["state"],
                          "cancelled")

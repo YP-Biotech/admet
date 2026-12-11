@@ -1,4 +1,5 @@
-"""The two generation checks. A trip hands control back to the operator at rest."""
+"""The two generation checks: the session's drift (on by default) and the walls' displacement (only
+when asked for, ``guards={"walls": 8}``). A trip rests the chip and hands over to the person at the rig."""
 from __future__ import annotations
 
 import statistics
@@ -21,15 +22,15 @@ class Guard:
         self.engine = engine
         self.limits = {}
         self.wall_hold = 3.0
-        for field, default in (("walls", 8.0), ("drift", 10.0)):
+        for field, default, limit in (("walls", None, 8.0), ("drift", 10.0, 10.0)):
             value = settings.get(field, default)
             if value is False or value is None or (field == "walls" and not record):
                 continue
             if isinstance(value, dict):
                 if field == "walls":
                     self.wall_hold = float(value.get("hold_s", self.wall_hold))
-                value = value.get("limit", default)
-            self.limits[field] = float(value)
+                value = value.get("limit", limit)
+            self.limits[field] = limit if value is True else float(value)
         self.frames = deque(maxlen=5)
         self.last_frame = None
         self.reference = None

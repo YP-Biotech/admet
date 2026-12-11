@@ -120,9 +120,11 @@ events in every result.
 
 ## Guards
 
-Generation checks wall displacement during recording and session reference drift before pressure steps.
-A trip applies rest pressures and waits for operator acknowledgement, which finishes the interrupted job.
-See the [CLI reference](../reference/cli.md#run-guards) for thresholds and overrides.
+Two checks: the session's drift before the steps of a pressure run (on by default, 10 %), and the
+walls' displacement on the live frames (off unless a job asks, 8 px for 3 s). A trip rests the chip,
+keeps what was recorded, waits for Enter at the rig (10 min, then it goes on alone) and ends the job
+at rest; nothing is replayed. The live window on the rig is what watches the camera during a run.
+Limits and overrides: the [CLI reference](../reference/cli.md#run-guards).
 
 ## Analysis
 

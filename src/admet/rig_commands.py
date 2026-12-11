@@ -195,7 +195,7 @@ def _close_camera(service: Any) -> None:
 
 
 # -- run guards --------------------------------------------------------------------------------------
-GUARD_WINDOW_S = 600.0                    # legacy window timeout for camera setup
+GUARD_WINDOW_S = 600.0                    # setup's camera windows, and a guard's pause, wait this long for the person
 WARMUP_S = 15.0                           # duration of each part of the reference drift check
 REFERENCE_FLOWS = (300.0, 40.0, 40.0)     # µL/min: setup's reference flows when the session keeps none
 
@@ -280,8 +280,11 @@ def stepped(context: Context, steps: list, *, mode: str = "pressure", hold_s: fl
     ``collected`` goes to steps.json and the collected steps and time to the result. Without it
     nothing is said.
 
-    A wall displacement or session drift pauses generation at rest. Acknowledgement finishes
-    the interrupted job. The step and remaining script are never replayed."""
+    GUARDS (on by default; False turns them off; a dict sets limits by name, ``{"drift": 5}``,
+    ``{"walls": 8}`` to watch the walls too): the session's drift is checked before the steps of a
+    pressure run and maps them; a trip rests the chip, keeps what was recorded and waits for Enter
+    at the rig (GUARD_WINDOW_S, then it goes on alone); the job then ends (GenerationPaused), nothing
+    is replayed."""
     if mode not in ("pressure", "flow"):
         raise ValueError(f"mode is 'pressure' or 'flow', not {mode!r}")
     service = context.service
@@ -389,7 +392,9 @@ def stepped(context: Context, steps: list, *, mode: str = "pressure", hold_s: fl
         announce("paused: WASTE vessel", "WASTE")
         write_steps(_out(context), timed, origin, label, segments[-1]["video"] if segments else "",
                     segments=segments, pauses=pauses, drift=drift, guard_events=pauses)
-        context.wait_for_user(f"{trip}. Paused at rest. Acknowledge to finish this job.", None)
+        if not context.wait_for_user(f"{trip}: the chip is at rest. Enter ends this job; unanswered, it ends "
+                                     f"on its own in {guard_window_s / 60:g} min", guard_window_s):
+            print(f"paused at rest: not acknowledged in {guard_window_s / 60:g} min, the job ends")
         raise GenerationPaused(str(trip)) from trip
     finally:
         try:

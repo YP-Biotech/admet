@@ -13,8 +13,11 @@ class GuardTests(unittest.TestCase):
         engine.preview_frame.return_value = None
         guard = Guard(engine, {}, {"fps": 1, "frames": True, "budget": True, "scale": True,
                                   "pressure": {"action": "estop"}}, True)
-        self.assertEqual(guard.limits, {"walls": 8.0, "drift": 10.0})
+        self.assertEqual(guard.limits, {"drift": 10.0})                       # the walls only when asked for
         guard.check()
+        self.assertEqual(Guard(engine, {}, {"walls": True}, True).limits, {"walls": 8.0, "drift": 10.0})
+        self.assertEqual(Guard(engine, {}, {"walls": 12, "drift": False}, True).limits, {"walls": 12.0})
+        self.assertEqual(Guard(engine, {}, {"walls": {"limit": 6, "hold_s": 1}}, False).limits, {"drift": 10.0})
 
     def test_only_sustained_wall_displacement_pauses(self):
         engine = Mock()

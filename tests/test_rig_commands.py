@@ -143,7 +143,7 @@ class SteppedTests(unittest.TestCase):
                                      [(790, 410, 520), (700, 300, 400)], hold_s=0.1, record=False, simulated=True)
         self.assertEqual(pressures_set(run)[1], [410, REST[1]])
         self.assertEqual(len(asked), 1)
-        self.assertIsNone(asked[0][1])
+        self.assertEqual(asked[0][1], rig_commands.GUARD_WINDOW_S)                 # Enter, or on alone after 10 min
         document = json.loads((self.out / "steps.json").read_text())
         self.assertEqual(len(document["steps"]), 1)
         self.assertEqual(document["pauses"][0]["action"], ["pause"])

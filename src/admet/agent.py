@@ -644,6 +644,8 @@ class Agent:
         return [CONSOLE_HEADER, *commands.help_lines(self.can_run)]
 
     def cancel(self, job_id: str) -> Job:
+        """A queued job is dropped; a running one is told to stop and ends the way its command ends,
+        the chip at the session's rest. Only ``estop`` drops every channel to zero."""
         job = self.jobs[job_id]
         job.cancel.set()
         if job.state == "queued":
@@ -653,8 +655,6 @@ class Agent:
             self.jobs_store.save(job.indexed())
             with self._gate:
                 self._gate.notify_all()
-        elif job.state == "running":
-            self.estop("job cancelled")
         return job
 
     def proceed(self, job_id: str, text: str = "") -> Job:
@@ -1329,7 +1329,8 @@ def handler_for(agent: Agent) -> type[BaseHTTPRequestHandler]:
                     self.end_headers()
                     self.close_connection = True
                     try:
-                        delivery.stream(agent, job, self.wfile)
+                        delivery.stream(agent, job, self.wfile,
+                                        videos=parse_qs(urlparse(self.path).query).get("videos") == ["1"])
                     except (BrokenPipeError, ConnectionResetError):
                         pass
                     return
