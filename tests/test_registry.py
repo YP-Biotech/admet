@@ -123,6 +123,55 @@ class RegistryTests(unittest.TestCase):
             self.assertEqual(len(again.sources()), 3)
             self.assertEqual(len(analyze_registry(str(home)).sources()), 3)            # remembered, nothing doubled
 
+    def test_a_kernel_recorded_run_lists_its_video_by_its_recording_id(self):
+        """The kernel's record names no video file: its recording has an id, and the video is <id>.avi."""
+        from admet.core.registry import file_name, run_videos, video_names
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            run = RunStore(data).begin_recording("ref_waste_r2")
+            (run.path / "ref_waste_r2_20261208_200312.avi").write_bytes(b"v" * 2048)      # started a second later
+            run.update(state="completed", recording_id="ref_waste_r2_20261208_200312",
+                       recording={"recording_id": "ref_waste_r2_20261208_200312", "timeline": "run.db",
+                                  "output_dir": "D:\\admet\\data\\runs\\20261208_200311_ref_waste_r2"})
+            windows = RunStore(data).begin_recording("win")
+            (windows.path / "win_20261208_1.avi").write_bytes(b"w" * 2048)
+            windows.update(state="completed", recording={"video_path": "D:\\admet\\data\\runs\\x\\win_20261208_1.avi"})
+            registry = Registry(Path(tmp) / "analyze")
+
+            added = registry.scan(data)
+
+            self.assertEqual(sorted(Path(e["path"]).name for e in added),
+                             ["ref_waste_r2_20261208_200312.avi", "win_20261208_1.avi"])
+            self.assertEqual([e["engine"] for e in added], ["opencv", "opencv"])
+            self.assertEqual(registry.scan(data), [])                                           # nothing doubled
+        self.assertEqual(file_name("D:\\admet\\data\\runs\\x\\win.avi"), "win.avi")
+        self.assertEqual(file_name("/data/runs/x/win.avi"), "win.avi")
+        self.assertEqual(video_names({"video_path": "C:\\r\\a.avi", "recording_id": "a"}), ["a.avi"])
+        self.assertEqual(video_names({"recording_id": "b_20261208"}), ["b_20261208.avi"])
+        self.assertEqual(run_videos({"recording_id": "c"}), [{"recording_id": "c"}])
+        self.assertEqual(run_videos({"artifacts": {"videos": [{"video_path": "a.avi"}]}, "recording": {}}),
+                         [{"video_path": "a.avi"}])
+
+    def test_an_image_folder_added_by_hand_without_a_samples_id_is_a_sample_named_after_itself(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "set1_ns.2026-12-08-18-33-43"
+            folder.mkdir()
+            (folder / "set1_ns_A01f00d4.PNG").write_bytes(b"png")
+            labelled = Path(tmp) / "K7Q-03-r2_set101"
+            labelled.mkdir()
+            (labelled / "a.png").write_bytes(b"png")
+            registry = Registry(Path(tmp) / "analyze")
+
+            own = registry.add_source(folder, engine="cellpose")
+            by_id = registry.add_source(labelled, engine="cellpose", sample_code="K7Q-03-r2")
+            given = registry.add_source(Path(tmp) / "x.avi", engine="opencv")
+
+            self.assertEqual(own["sample_id"], "set1_ns.2026-12-08-18-33-43")        # the name is the sample
+            self.assertEqual((by_id["sample_id"], by_id["sample_code"]), ("", "K7Q-03-r2"))   # its id names it, later
+            self.assertEqual(given["sample_id"], "")                                 # a video is named by its run or file
+            self.assertEqual(registry.source(folder)["sample_id"], "set1_ns.2026-12-08-18-33-43")
+
     def test_an_export_folder_and_a_single_run_scan_too(self):
         with tempfile.TemporaryDirectory() as tmp:
             run, _ = run_with_videos(Path(tmp) / "data", "oil")

@@ -23,12 +23,22 @@ from typing import Any
 from admet.core.droplets import CHANNEL_WIDTH_UM
 from admet.core.engine import EngineRegistry, ParamKind
 from admet.core.home import AdmetHome
-from admet.core.registry import Registry, infer_engine
+from admet.core.registry import Registry, infer_engine, run_videos, video_names
 from admet.core.rundb import DB_NAME as RUN_DB
 from admet.engines.cellpose.detection import CellposeDetection, read_image_8bit
+from admet.engines.cellpose.metadata import pixel_size_um
 from admet.engines.opencv.blur import blur_px
 from admet.engines.opencv.settings import OPENCV_SETTINGS
 from admet.ui import theme
+from admet.ui.analyze_gating import (
+    GATING_COLUMN_LABELS,
+    GATING_FIELDS,
+    REASON_LABELS,
+    REASONS,
+    gating_key,
+    in_window,
+    window_bounds,
+)
 from admet.ui.analyze_matrix import (
     ANALYSE_COLUMN_LABELS,
     DEFAULT_ANALYSE_FIELDS,
@@ -36,10 +46,14 @@ from admet.ui.analyze_matrix import (
     analyse_condition_row,
     analyse_fields,
     analyse_row,
+    apply_gating_setting,
     apply_setting,
     cast_matrix_value,
     condition_row,
     files_columns,
+    gating_columns,
+    gating_field_kind,
+    gating_row,
     matrix_field_kind,
     results_columns,
     results_condition_row,
@@ -48,6 +62,7 @@ from admet.ui.analyze_matrix import (
     unassigned_row,
     wire_analyse_table,
     wire_files_list,
+    wire_gating_table,
     wire_results_table,
 )
 from admet.ui.analyze_results import (
@@ -75,6 +90,8 @@ from admet.ui.analyze_results import (
     run_label,
     stale_window,
     runs_charts,
+    size_histogram_chart,
+    write_summary,
     zip_bytes,
 )
 from admet.ui.window import log_state, panel_specs, settings_panel_state, structure_signature
@@ -101,11 +118,12 @@ class MatrixRow:
     engine: str
     sample_id: str
     cache_policy: str = "use"
-    active: bool = True                # ticked on 1. Files: goes on to the stages after it
+    active: bool = True                # ticked on 1. Runs: goes on to the stages after it
     to_run: bool = True                # ticked on 2. Analyse: in the run
-    plotted: bool = True               # ticked on 3. Results: its analysis in the plots and the export
-    live_plotted: bool = True          # ticked on 3. Results: the live QC of this video in the plots and the export
-    settings: dict[str, Any] = field(default_factory=dict)
+    to_gate: bool = True               # ticked on 3. Gating: Apply recomputes its summary
+    plotted: bool = True               # ticked on 4. Results: its analysis in the plots and the export
+    live_plotted: bool = True          # ticked on 4. Results: the live QC of this video in the plots and the export
+    settings: dict[str, Any] = field(default_factory=dict)   # the engine's settings and the gating (see analyze_gating)
     run: str = ""                      # the run folder the file came from, when it did
     protocol: str = ""                 # the run's tag or protocol
     run_time: str = ""                 # when the run began, "2026-11-17 19:30"
@@ -238,7 +256,7 @@ class AnalyzeWorkflowView:
                 roots = self.store.roots()
                 text = "runs in " + ", ".join(_compact_path(root) for root in roots) if roots else "no folder of runs yet"
                 hint = ui.label(text).classes("muted text-xs root-hint")
-                hint.props["title"] = "\n".join(roots) if roots else "Add folder… on 1. Files"
+                hint.props["title"] = "\n".join(roots) if roots else "Add folder… on 1. Runs"
             with ui.row().classes("items-center gap-2"):
                 ui.button("Rescan", on_click=self._rescan).props("dense no-caps outline")
 
@@ -291,7 +309,8 @@ class AnalyzeWorkflowView:
         # writes to a deleted element. Stages that need them create them again below.
         for key in ("action_progress", "action_progress_text", "log", "frame_image", "frame_caption",
                     "stages", "crop_label", "editor_warnings", "image_preview", "image_image", "image_caption",
-                    "corrections_table", "files_hint", "use_all_boxes"):
+                    "corrections_table", "files_hint", "use_all_boxes", "image_stages", "gating_image",
+                    "gating_caption", "gating_counts", "gating_chart"):
             self._refs.pop(key, None)
         self._table_refs = {}
         self._button_refs = []
@@ -363,12 +382,20 @@ class AnalyzeWorkflowView:
         if stage_id == "analyse":
             if not ticked:
                 return 0.0, "no files ticked"
-            analysed = sum(1 for row in ticked if self._analyzed_at(row))
+            states = [self._run_state(row) for row in ticked]
             missing = sum(1 for row in ticked if not self._row_ready(row))
-            text = f"{len(ticked)} ticked · {analysed} analysed"
+            text = f"{len(ticked)} ticked · {states.count('analyse')} to analyse · {states.count('done')} done"
             if missing:
                 text += f" · {missing} missing µm/px or FPS"
-            return analysed / len(ticked), text
+            return states.count("done") / len(ticked), text
+        if stage_id == "gating":
+            analysed = self._analysed()
+            if not analysed:
+                return 0.0, "nothing analysed yet"
+            states = [self._gating_state(row) for row in analysed]
+            return (states.count("done") / len(analysed),
+                    f"{_count(len(analysed), 'sample')} analysed · {states.count('gating')} gating to apply · "
+                    f"{states.count('done')} up to date")
         results, lives = self._results(), self._lives()
         if not results and not lives:
             return 0.0, "nothing analysed yet"
@@ -382,6 +409,8 @@ class AnalyzeWorkflowView:
                 self._render_results_table()
             elif self._stage_id() == "analyse":
                 self._render_analyse_table()
+            elif self._stage_id() == "gating":
+                self._render_gating_table()
             else:
                 self._render_files_table()
 
@@ -395,6 +424,8 @@ class AnalyzeWorkflowView:
             self._render_file_facts()
         elif kind == "file_editor":
             self._render_file_editor()
+        elif kind == "gating_editor":
+            self._render_gating_editor()
         else:
             self._render_results_plots()
 
@@ -450,7 +481,8 @@ class AnalyzeWorkflowView:
             self._refs["log"] = ui.html("").classes("log-text w-full")
 
     def _sync_tables(self) -> None:
-        row_sources = {"files": self._files_rows, "analyse": self._analyse_rows, "results": self._sample_rows}
+        row_sources = {"files": self._files_rows, "analyse": self._analyse_rows, "gating": self._gating_rows,
+                       "results": self._sample_rows}
         for key, tables in self._table_refs.items():
             tables[:] = [table for table in tables if not table.is_deleted]
             source = row_sources.get(key)
@@ -526,10 +558,11 @@ class AnalyzeWorkflowView:
                 if caption is not None:
                     caption.set_text(f"image {index} of {_image_count(source)} · frame {frame_id} · "
                                      f"{shown['width']}×{shown['height']} px")
-            table = self._refs.get("corrections_table")
-            if table is not None:
-                table.rows = _corrections_rows(target)
-                table.update()
+            stages = self._refs.get("image_stages")
+            if stages is not None:
+                stages.content = self._image_stages_html(target)
+        if target is not None and self._refs.get("gating_image") is not None:
+            self._sync_gating_preview(target)
 
     def _sync_log(self) -> None:
         log = self._refs.get("log")
@@ -577,14 +610,17 @@ class AnalyzeWorkflowView:
         if stage_id == "files":
             done = bool(self.matrix)
         elif stage_id == "analyse":
-            done = bool(ticked) and all(self._analyzed_at(row) for row in ticked)
+            done = bool(ticked) and all(self._run_state(row) == "done" for row in ticked)
+        elif stage_id == "gating":
+            analysed = self._analysed()
+            done = bool(analysed) and all(self._gating_state(row) == "done" for row in analysed)
         else:
             done = bool(self._results())
         if done:
             return StageStatus.COMPLETE
         return StageStatus.ACTIVE if stage_id == self._stage_id() else StageStatus.PENDING
 
-    # -- 1. Files -------------------------------------------------------------------------
+    # -- 1. Runs -------------------------------------------------------------------------
 
     def _render_files_table(self) -> None:
         from nicegui import ui
@@ -701,7 +737,7 @@ class AnalyzeWorkflowView:
         self._sync_action_box()
         self._notify(self._stage_summary(), "primary")
         self._mount_sidebar()
-        self._sync_tables()                              # past 1. Files the row greys out, or comes back
+        self._sync_tables()                              # past 1. Runs the row greys out, or comes back
         if self._stage_id() != "files":
             self._schedule_redraw()                         # the plots follow the ticks, once they settle
 
@@ -878,7 +914,7 @@ class AnalyzeWorkflowView:
         self.store.set_view_setting("current_condition", name)
 
     def _for_results(self) -> list[MatrixRow]:
-        """The files 3. Results lists: listed past 1. Files, grouped by condition in the conditions' order."""
+        """The files 4. Results lists: listed past 1. Runs, grouped by condition in the conditions' order."""
         rows = self._listed()
         order = list(dict.fromkeys(row.condition for row in rows))
         return sorted(rows, key=lambda row: order.index(row.condition))
@@ -973,12 +1009,7 @@ class AnalyzeWorkflowView:
                               else "unknown: set FPS on 2. Analyse"))
                 if captured and frames:
                     facts.append(("Duration", f"{frames / captured:.1f} s"))
-                for origin, scale, how in _scales(row):
-                    facts.append((f"Scale, {origin.lower()}", f"{scale:g} µm/px ({how})"))
-                facts.append(("Scale used", f"{_row_float(row, 'microns_per_pixel', 0.0):g} µm/px"))
-                facts.append(("Channel width", f"{_channel_width(row):g} µm, the w of L/w"
-                              + (" (from the recording)" if _recorded_channel_width(row) == _channel_width(row)
-                                 else "")))
+                facts += _scale_facts(row)
                 facts += self._blur_facts(row)
                 record = _video_record(source) or {}
                 camera = record.get("camera") or {}
@@ -994,6 +1025,7 @@ class AnalyzeWorkflowView:
                     facts.append(("Dropped", f"{record['frames_dropped']} frames (the disk fell behind)"))
         else:
             facts.append(("Images", str(_image_count(source))))
+            facts += _scale_facts(row)
         analyzed = self._analyzed_at(row)
         facts.append(("Analysed", analyzed or "not yet"))
         return facts
@@ -1016,7 +1048,7 @@ class AnalyzeWorkflowView:
             self._render_analyse_headers(table)
             table.on("rowClick", self._select_row_event)
             if not self.matrix:
-                ui.label("No files. Add them on 1. Files.").classes("muted text-xs")
+                ui.label("No files. Add them on 1. Runs.").classes("muted text-xs")
 
     def _render_analyse_headers(self, table: Any) -> None:
         """The Use header ticks or clears every file; a setting column's header takes a value for every
@@ -1061,13 +1093,15 @@ class AnalyzeWorkflowView:
 
     def _use_state(self) -> bool | None:
         """What the Use header shows: True when every file is ticked, False when none, None for some.
-        On 1. Files the tick is whether a file goes on; on 2. Analyse whether it is run; on 3. Results
-        whether it is in the plots and the export."""
+        On 1. Runs the tick is whether a file goes on; on 2. Analyse whether it is run; on 3. Gating whether
+        Apply takes it; on 4. Results whether it is in the plots and the export."""
         stage = self._stage_id()
         if stage == "files":
             ticked = [row.active for row in self.matrix]
         elif stage == "analyse":
             ticked = [row.to_run for row in self._listed()]
+        elif stage == "gating":
+            ticked = [row.to_gate for row in self._analysed()]
         else:
             ticked = [row.plotted for row in self._listed()]
         if not ticked or all(ticked):
@@ -1076,7 +1110,7 @@ class AnalyzeWorkflowView:
 
     def _handle_use_all(self, value: bool) -> None:
         stage = self._stage_id()
-        for row in self.matrix if stage == "files" else self._listed():
+        for row in self.matrix if stage == "files" else self._analysed() if stage == "gating" else self._listed():
             self._tick(row, stage, bool(value))
         self._save_matrix()
         self._sync_tables()
@@ -1107,7 +1141,7 @@ class AnalyzeWorkflowView:
     def _analyse_rows(self) -> list[dict[str, Any]]:
         """One row per listed file, under its condition's line, in the samples' order."""
         rows: list[dict[str, Any]] = []
-        listed = {row.uid for row in self._listed()}             # only files ticked on 1. Files go on
+        listed = {row.uid for row in self._listed()}             # only files ticked on 1. Runs go on
         shown = 0
         for condition in self._conditions():
             samples = [s for s in self._samples() if s["condition"] == condition]
@@ -1137,15 +1171,35 @@ class AnalyzeWorkflowView:
             range_text = f"first {limit}" if limit else "all"
             crop_text = "—"
         return analyse_row(row, range_text=range_text, crop_text=crop_text, status=self._file_status(row),
-                           analyzed=self._analyzed_at(row))
+                           analyzed=self._analyzed_at(row), state=self._run_state(row))
 
     def _file_status(self, row: MatrixRow) -> str:
-        """Where a file stands on 2. Analyse: new, running, done as set up now, or stale, its settings changed since."""
+        """Where a file stands on 2. Analyse, for its dot: new, running, done as set up now, or stale, its
+        detection settings changed since."""
         if self._running and row.uid in self._running_uids:
             return "running"
         if self._stored_result(row) is not None:
             return "done"
         return "stale" if row.last_result else "new"
+
+    def _run_state(self, row: MatrixRow) -> str:
+        """What Run does to a file, which tints its row on 2. Analyse: "analyse" (red) when it was never run or
+        its detection changed since; "done" (green) when its result is there; "running" while it runs."""
+        status = self._file_status(row)
+        return "analyse" if status in ("new", "stale") else status
+
+    def _gating_state(self, row: MatrixRow) -> str:
+        """What Apply does to an analysed sample, which tints its row on 3. Gating: "gating" (yellow) when a gating
+        setting or a correction changed since its summary was made, or no summary was made yet; "done" (green)."""
+        stored = self._stored_result(row)
+        if stored is None:
+            return "analyse"
+        applied = stored.applied_gating
+        return "done" if applied is not None and gating_key(applied) == gating_key(self._row_gating(row)) else "gating"
+
+    def _row_gating(self, row: MatrixRow) -> dict[str, Any]:
+        """The sample's gating as it is now: the settings applied when its rows are read, and its corrections."""
+        return {"read": self._read_settings(row), "corrections": dict(row.settings.get("corrections") or {})}
 
     def _render_file_editor(self) -> None:
         from nicegui import ui
@@ -1156,7 +1210,9 @@ class AnalyzeWorkflowView:
                 ui.label("Set-up of the selected file").classes("section-title")
                 ui.label("Select a file in the table above.").classes("muted text-xs")
                 return
-            ui.label(f"Set-up of {target.name}").classes("section-title")
+            with ui.row().classes("items-center gap-3 no-wrap w-full"):
+                ui.label(f"Set-up of {target.name}").classes("section-title grow")
+                ui.button("Reset settings", on_click=self._reset_row_settings).props("dense flat no-caps size=sm")
             if not self._row_ready(target):
                 ui.label("µm/px and FPS are missing: fill the red cells in the table above before running."
                          ).classes("editor-note editor-warning")
@@ -1205,23 +1261,32 @@ class AnalyzeWorkflowView:
                 self._refs["editor_warnings"] = ui.html("").classes("w-full")
                 self._render_timeline(target, frames)
             with ui.column().classes("gap-0 min-w-0 editor-settings"):
+                self._editor_facts(target)
                 ui.label("Detection").classes("muted text-xs font-semibold uppercase")
-                self._slider_editor(target, "skip_left_pct", "Skip left, % (droplets form here)", 0, 90)
-                self._slider_editor(target, "skip_right_pct", "Skip right, %", 0, 90)
-                self._slider_editor(target, "gate_pct", "Gate, % (droplets counted here)", 0, 100, default=50)
                 self._slider_editor(target, "satellite_px", "Satellite size, px", 3, 60, default=13)
                 self._slider_editor(target, "min_area", "Min droplet area, px²", 0, 5000, default=800)
                 self._slider_editor(target, "k_sigma", "Threshold, × noise", 1, 12, default=4)
-                ui.label("Blur").classes("muted text-xs font-semibold uppercase mt-2")
-                self._number_editor(target, "exposure_us", "Exposure, µs")
-                self._number_editor(target, "camera_fps", "Camera fps, the camera's own rate")
-                self._number_editor(target, "blur_share", "Blur share (empty: measured)")
-                ui.label("Each droplet is shorter by speed × exposure × camera fps × share; the file's "
-                         "profile shows the numbers. Applied when read: no new run.").classes("muted text-xs")
-                ui.label("Size").classes("muted text-xs font-semibold uppercase mt-2")
-                self._number_editor(target, "channel_width_um", "Channel width, µm")
-                ui.label("A droplet's size is L/w, its length along the channel over this width. Applied "
-                         "when read: no new run.").classes("muted text-xs")
+                ui.label("These change what the pipeline finds in the frames: a change is a new run. What is "
+                         "counted out of the droplets found is chosen on 3. Gating.").classes("muted text-xs")
+
+    def _editor_facts(self, target: MatrixRow) -> None:
+        """What both editors say first: the file's one scale with its origin, and what it holds."""
+        from nicegui import ui
+
+        facts = _scale_facts(target)
+        if target.engine == "opencv":
+            size = _known_video_size(Path(target.source_path))
+            if size is not None:
+                facts.append(("Frames", f"{size[0]} · {size[1]} × {size[2]} px"))
+            fps = _row_float(target, "fps", 0.0)
+            facts.append(("FPS", f"{fps:g}" if fps else "missing: type it in the table"))
+        else:
+            facts.append(("Images", str(_image_count(Path(target.source_path)))))
+        ui.label("Facts").classes("muted text-xs font-semibold uppercase")
+        for label, value in facts:
+            with ui.row().classes("facts-row no-wrap gap-2"):
+                ui.label(label).classes("muted text-xs facts-key")
+                ui.label(value).classes("text-xs")
 
     def _render_timeline(self, target: MatrixRow, frames: int) -> None:
         """Start–end on one bar and the preview frame on another, to the same scale."""
@@ -1327,21 +1392,13 @@ class AnalyzeWorkflowView:
 
     def _overlay_svg(self, target: MatrixRow, frame: int, width: int, height: int,
                      *, draft: tuple[int, int, int, int] | None = None) -> str:
-        """The crop, the skipped ends, the gate, and the stored droplets of this frame, over it."""
+        """The crop and the stored droplets of this frame, over it; the window and the gate are gating's."""
         parts = []
         x, y, w, h = draft or _roi(target, width, height)
         if (x, y, w, h) != (0, 0, width, height):
             parts.append(f'<path class="ov-dim" fill-rule="evenodd" d="M0 0h{width}v{height}H0z '
                          f'M{x} {y}h{w}v{h}H{x}z"/>')
             parts.append(f'<rect class="ov-roi" x="{x}" y="{y}" width="{w}" height="{h}"/>')
-        left = x + round(w * _row_float(target, "skip_left_pct", 0.0) / 100)
-        right = x + w - round(w * _row_float(target, "skip_right_pct", 0.0) / 100)
-        for line in (left, right):
-            if x < line < x + w:
-                parts.append(f'<line class="ov-window" x1="{line}" y1="{y}" x2="{line}" y2="{y + h}"/>')
-        gate = x + round(w * _row_float(target, "gate_pct", 50.0) / 100)
-        if x < gate < x + w:
-            parts.append(f'<line class="ov-gate" x1="{gate}" y1="{y}" x2="{gate}" y2="{y + h}"/>')
         if self.show_overlay and draft is None:
             parts.append(self._analysis_overlay(target, frame, width, height))
         return (f'<svg class="admet-overlay" viewBox="0 0 {width} {height}" preserveAspectRatio="none">'
@@ -1404,6 +1461,376 @@ class AnalyzeWorkflowView:
             for name, caption in captions.items())
         return f'<div class="stage-grid">{tiles}</div>'
 
+    def _image_stages_html(self, target: MatrixRow) -> str:
+        """Each stage of the selected image, from the folder's stored run: the image, the segmentation masks and
+        the measured objects, in a grid like the video's."""
+        if not self.show_stages:
+            return ""
+        from admet.engines.cellpose.debug import image_stages
+
+        source = Path(target.source_path)
+        frame_id = _frame_id_at(source, _row_int(target, "image_frame", 1))
+        analysis = self._stored_analysis(target)
+        try:
+            stages = image_stages(source, analysis["rows_path"].parent if analysis is not None else None, frame_id,
+                                  px_to_um=self._row_scale(target)[0])
+        except Exception as exc:
+            stages = {"error": f"Detection stages failed: {exc}"}
+        if stages["error"]:
+            return f'<div class="editor-note editor-warning">{html.escape(stages["error"])}</div>'
+        captions = {
+            "image": "1 · Image: the min-projection, its contrast equalised",
+            "masks": f"2 · Segmentation: {stages['count']} masks from Cellpose",
+            "objects": "3 · Measured objects: each outline with its equivalent diameter",
+        }
+        tiles = "".join(
+            f'<figure class="stage-tile"><img src="{_png_src(stages["images"][name])}" alt="{html.escape(caption)}">'
+            f"<figcaption>{html.escape(caption)}</figcaption></figure>"
+            for name, caption in captions.items())
+        return f'<div class="stage-grid">{tiles}</div>'
+
+    # -- 3. Gating -------------------------------------------------------------------------
+
+    def _analysed(self) -> list[MatrixRow]:
+        """The samples 3. Gating lists: listed past 1. Runs, with a stored analysis."""
+        return [row for row in self._listed() if self._stored_result(row) is not None]
+
+    def _gating_targets(self) -> list[MatrixRow]:
+        """The samples Apply takes: analysed and ticked on 3. Gating."""
+        return [row for row in self._analysed() if row.to_gate]
+
+    def _render_gating_table(self) -> None:
+        from nicegui import ui
+
+        with ui.column().classes("panel w-full gap-2 p-3"):
+            table = ui.table(columns=gating_columns(), rows=self._gating_rows(), row_key="uid").classes(
+                "slim-table matrix-table gating-table w-full").props("dense flat hide-bottom")
+            self._register_table("gating", table)
+            wire_gating_table(table, self._handle_gating_change)
+            self._render_gating_headers(table)
+            table.on("rowClick", self._select_row_event)
+            if not self._analysed():
+                ui.label("No sample analysed yet. Run the ticked files on 2. Analyse.").classes("muted text-xs")
+
+    def _render_gating_headers(self, table: Any) -> None:
+        """The Use header ticks or clears every sample; a gating column's header sets it on every ticked one
+        whose engine has that setting."""
+        from nicegui import ui
+
+        self._render_use_all_header(table)
+        for name, label, kind, _applies in GATING_FIELDS:
+            with table.add_slot(f"header-cell-{name}"), ui.element("th").classes("text-left"), \
+                    ui.element("div").classes("col-head"):
+                ui.label(label).classes("col-label")
+                if kind is ParamKind.BOOLEAN:
+                    with ui.element("div").classes("col-actions"):
+                        ui.button("on", on_click=lambda _e, f=name: self._handle_gating_header_set(f, True)).props(
+                            "dense flat no-caps size=sm")
+                        ui.button("off", on_click=lambda _e, f=name: self._handle_gating_header_set(f, False)).props(
+                            "dense flat no-caps size=sm")
+                else:
+                    entry = ui.number().props("dense outlined step=any input-class=matrix-num")
+                    entry.on("keydown.enter", lambda _e, f=name, box=entry: self._gating_header_entered(f, box))
+                    entry.on("blur", lambda _e, f=name, box=entry: self._gating_header_entered(f, box))
+
+    def _gating_header_entered(self, field: str, entry: Any) -> None:
+        value = entry.value
+        if value is None or value == "":
+            return
+        entry.value = None
+        self._handle_gating_header_set(field, value)
+
+    def _handle_gating_header_set(self, field: str, value: Any) -> None:
+        """A value entered in a gating column's header: onto every ticked sample whose engine takes it."""
+        if value is None or value == "":
+            return
+        changed = apply_gating_setting(self._analysed(), field, value)
+        label = GATING_COLUMN_LABELS.get(field, field)
+        if not changed:
+            self._notify(f"{label}: no ticked sample takes it, or every one has it already.", "secondary")
+            self._mount_sidebar()
+            return
+        shown = ("on" if value else "off") if isinstance(value, bool) else f"{value}"
+        self._gating_edited()
+        self._notify(f"{label} = {shown} on {len(changed)} ticked sample(s).", "positive")
+        self._mount_sidebar()
+
+    def _gating_rows(self) -> list[dict[str, Any]]:
+        """One row per analysed sample, in the list's order."""
+        return [gating_row(row, self._read_settings(row), status=self._gating_state(row), analyzed=self._analyzed_at(row),
+                           state=self._gating_state(row)) for row in self._analysed()]
+
+    def _handle_gating_change(self, event: Any) -> None:
+        payload = getattr(event, "args", {})
+        if not isinstance(payload, dict):
+            return
+        row = next((item for item in self.matrix if item.uid == str(payload.get("uid") or "")), None)
+        if row is None:
+            return
+        field_name, value = str(payload.get("field") or ""), payload.get("value")
+        if field_name == "active":
+            row.to_gate = bool(value)
+            self._save_matrix()
+            self._sync_use_all()
+            self._sync_action_box()
+            self._sync_tables()
+            self._mount_sidebar()
+            return
+        kind = gating_field_kind(field_name)
+        if kind is None:
+            return
+        row.settings[field_name] = cast_matrix_value(kind, value)
+        self.selected_uid = row.uid
+        self._gating_edited()
+
+    def _gating_edited(self) -> None:
+        """A gating setting or a correction changed: the row turns yellow and the editor shows what is counted;
+        Apply makes the summary."""
+        self._sync_previews()
+        self._sync_tables()
+        self._sync_action_box()
+        self._mount_sidebar()
+        self._save_matrix()
+
+    def _apply_gating(self) -> None:
+        """Apply: the summary of every ticked yellow sample made again from its stored rows."""
+        rows = [row for row in self._gating_targets() if self._gating_state(row) == "gating"]
+        if not rows:
+            self._notify("Every ticked sample is gated as set.", "secondary")
+            self._mount_sidebar()
+            return
+        made = self._summarise(rows)
+        self._notify(f"Gating applied: {_count(made, 'summary')} made again from the stored rows · see 4. Results.",
+                     "success")
+        self._log(f"gating: {made} summar{'y' if made == 1 else 'ies'} made again")
+        self._refresh(force_mount=True)
+
+    def _render_gating_editor(self) -> None:
+        """The selected sample through its gating, the same for a video and an image folder: the frame or image
+        with the stored detections drawn, counted green and left out red (a video's skipped ends shaded and
+        its gate drawn; an image's corrections applied, and made here by clicking), the gating settings, the
+        counts, and a histogram of the counted objects' sizes."""
+        from nicegui import ui
+
+        target = self._selected_row()
+        with ui.column().classes("panel w-full gap-2 p-3"):
+            if target is None or self._stored_result(target) is None:
+                ui.label("Gating of the selected sample").classes("section-title")
+                ui.label("Select an analysed sample in the table above." if self._analysed() else
+                         "Nothing analysed yet: run the ticked files on 2. Analyse.").classes("muted text-xs")
+                return
+            ui.label(f"Gating of {target.name}").classes("section-title")
+            _path_label(target.source_path)
+            source = Path(target.source_path)
+            shown = self._gating_frame_source(target)
+            with ui.element("div").classes("editor-grid w-full"):
+                with ui.column().classes("gap-1 min-w-0"):
+                    if shown["error"]:
+                        ui.label(shown["error"]).classes("editor-note editor-warning")
+                    elif target.engine == "cellpose":
+                        self._refs["gating_image"] = ui.interactive_image(
+                            shown["src"], content="", on_mouse=self._image_click(target), events=["click"], cross=False,
+                        ).classes("admet-frame admet-frame-still").style(f"max-width:{shown['width']}px")
+                    else:
+                        self._refs["gating_image"] = ui.interactive_image(shown["src"], content="", cross=False).classes(
+                            "admet-frame admet-frame-still").style(f"max-width:{shown['width']}px")
+                    self._refs["gating_caption"] = ui.label("").classes("muted text-xs")
+                    if target.engine == "cellpose":
+                        ui.label("Click a droplet to switch it off or on · shift-click adds an inclusion · "
+                                 "alt-click removes one · counted green, left out red").classes("muted text-xs")
+                    else:
+                        ui.label("The skipped ends are shaded and the gate drawn; a droplet in the window is counted, "
+                                 "green, one in a skipped end is not, red").classes("muted text-xs")
+                    if target.engine == "opencv":
+                        frames = _video_size(source)[0]
+                        start, end = _row_int(target, "start_frame", 0), _row_int(target, "end_frame", 0) or frames
+                        self._slider_editor(target, "preview_frame", "Frame", start, max(end - 1, start), default=start)
+                    else:
+                        self._slider_editor(target, "image_frame", "Image", 1, _image_count(source), default=1)
+                with ui.column().classes("gap-0 min-w-0 editor-settings"):
+                    if target.engine == "opencv":
+                        self._video_gating_editors(target)
+                    else:
+                        self._image_gating_editors(target)
+                    ui.label("Counts").classes("muted text-xs font-semibold uppercase mt-2")
+                    self._refs["gating_counts"] = ui.table(
+                        columns=[{"name": "item", "label": "Objects", "field": "item", "align": "left"},
+                                 {"name": "count", "label": "Count", "field": "count", "align": "right"}],
+                        rows=[]).classes("w-full").props("dense flat hide-bottom")
+                    with ui.column().classes("plot-card gating-chart w-full"):
+                        self._refs["gating_chart"] = ui.echart(size_histogram_chart(())).classes("w-full h-full")
+            self._sync_gating_preview(target)
+
+    def _video_gating_editors(self, target: MatrixRow) -> None:
+        """A video's gating: the window and the gate, the blur, the channel width of L/w."""
+        from nicegui import ui
+
+        ui.label("Window and gate").classes("muted text-xs font-semibold uppercase")
+        self._slider_editor(target, "skip_left_pct", "Skip left, % (droplets form here)", 0, 90)
+        self._slider_editor(target, "skip_right_pct", "Skip right, %", 0, 90)
+        self._slider_editor(target, "gate_pct", "Gate, % (droplets counted here)", 0, 100, default=50)
+        ui.label("The run searched the whole width and kept every droplet; the window and the gate choose "
+                 "among them when read: no new run.").classes("muted text-xs")
+        ui.label("Blur").classes("muted text-xs font-semibold uppercase mt-2")
+        self._number_editor(target, "exposure_us", "Exposure, µs")
+        self._number_editor(target, "camera_fps", "Camera fps, the camera's own rate")
+        self._number_editor(target, "blur_share", "Blur share (empty: measured)")
+        ui.label("Each droplet is shorter by speed × exposure × camera fps × share; the file's "
+                 "profile shows the numbers. Applied when read: no new run.").classes("muted text-xs")
+        ui.label("Size").classes("muted text-xs font-semibold uppercase mt-2")
+        self._number_editor(target, "channel_width_um", "Channel width, µm")
+        ui.label("A droplet's size is L/w, its length along the channel over this width. Applied "
+                 "when read: no new run.").classes("muted text-xs")
+
+    def _image_gating_editors(self, target: MatrixRow) -> None:
+        """An image folder's gating: the image limit, the inclusions, the slide height, and the corrections."""
+        from nicegui import ui
+
+        ui.label("Images").classes("muted text-xs font-semibold uppercase")
+        with ui.row().classes("slider-label-row w-full items-center no-wrap"):
+            ui.label("Frame limit (0 = all)").classes("muted text-xs font-semibold grow")
+            limit = ui.number(value=_row_int(target, "frame_limit", 0), min=0, step=1, format="%d").props(
+                "dense borderless input-class=text-right").classes("slider-number")
+            limit.on("blur", lambda _e: self._set_setting(target, "frame_limit", int(_numeric(limit.value) or 0)))
+        ui.checkbox("Detect inclusions", value=_row_bool(target, "detect_inclusions", True),
+                    on_change=lambda e: self._set_setting(target, "detect_inclusions", bool(e.value)))
+        with ui.row().classes("slider-label-row w-full items-center no-wrap"):
+            ui.label("Slide height, µm (0 = none)").classes("muted text-xs font-semibold grow")
+            slide = ui.number(value=_row_float(target, "slide_height_um", 0.0), min=0, step=1,
+                              format="%g").props("dense borderless input-class=text-right").classes("slider-number")
+            slide.on("blur", lambda _e: self._set_setting(target, "slide_height_um",
+                                                           float(_numeric(slide.value) or 0.0)))
+        ui.label("Applied when read: a limit lower than the images segmented counts the first ones only; the "
+                 "slide height unsquashes a droplet wider than the slide.").classes("muted text-xs")
+        ui.label("Corrections").classes("muted text-xs font-semibold uppercase mt-2")
+        self._refs["corrections_table"] = ui.table(
+            columns=[{"name": "item", "label": "Correction", "field": "item", "align": "left"},
+                     {"name": "value", "label": "Count", "field": "value", "align": "right"}],
+            rows=_corrections_rows(target)).classes("w-full").props("dense flat hide-bottom")
+        ui.button("Clear corrections", on_click=lambda: self._clear_corrections(target)).props(
+            "dense no-caps outline")
+        ui.label("Corrections count on 4. Results and in the export; the stored rows stay as found."
+                 ).classes("muted text-xs")
+
+    def _gating_frame_id(self, target: MatrixRow) -> int:
+        """The frame or image the gating editor shows: the video's preview frame, the image's frame number."""
+        if target.engine == "opencv":
+            return _preview_frame_index(target)
+        return _frame_id_at(Path(target.source_path), _row_int(target, "image_frame", 1))
+
+    def _gating_frame_source(self, target: MatrixRow) -> dict[str, Any]:
+        source = Path(target.source_path)
+        if target.engine == "opencv":
+            frame = _read_video_frame(source, _preview_frame_index(target))
+            return {**frame, "error": _friendly_video_error(frame["error"]) if frame["error"] else ""}
+        return _read_image_source(source, _row_int(target, "image_frame", 1))
+
+    def _analysed_frame(self, target: MatrixRow) -> tuple[int, int, int, int]:
+        """The frame the stored rows measure in: its width and height (the crop's when the run was cropped), and
+        where it sits in the full frame."""
+        analysis = self._stored_analysis(target) or {"settings": {}}
+        crop = analysis["settings"]
+        if crop.get("roi_width") or crop.get("roi_height"):
+            dx, dy = int(crop.get("roi_x") or 0), int(crop.get("roi_y") or 0)
+        else:
+            dx = dy = 0
+        context = self._stored_result(target).metadata if self._stored_result(target) is not None else {}
+        width, height = int(_numeric(context.get("frame_width")) or 0), int(_numeric(context.get("frame_height")) or 0)
+        if not width:
+            size = _known_video_size(Path(target.source_path)) or (0, 0, 0)
+            width, height = int(crop.get("roi_width") or size[1]), int(crop.get("roi_height") or size[2])
+        return width, height, dx, dy
+
+    def _gating_outcomes(self, target: MatrixRow, frame_id: int) -> list[tuple[dict[str, Any], str | None]]:
+        """Every stored detection of the frame or image with what gating does to it: None counted, else why not,
+        "window" (a video's skipped ends), "frame_limit" (an image beyond the limit) or "corrections"."""
+        analysis = self._stored_analysis(target)
+        if analysis is None or not analysis["rows_path"].is_file():
+            return []
+        raw = analysis["rows_path"]
+        detections = _overlay_index(str(raw), raw.stat().st_mtime, analysis["file_id"])["frames"].get(frame_id, [])
+        if target.engine == "opencv":
+            width = self._analysed_frame(target)[0]
+            low, high = window_bounds(width, _row_float(target, "skip_left_pct", 0.0),
+                                      _row_float(target, "skip_right_pct", 0.0)) if width else (0, 0)
+            return [(d, None if not width or in_window(_numeric(d.get("bbox_x")), _numeric(d.get("bbox_width")), low, high)
+                     else "window") for d in detections]
+        limit = _row_int(target, "frame_limit", 0)
+        beyond = limit and _row_int(target, "image_frame", 1) > limit
+        fixes = target.settings.get("corrections") or {}
+        outcomes = []
+        for droplet in detections:
+            fix = fixes.get(correction_key(frame_id, droplet.get("droplet_id")))
+            why = "corrections" if fix and fix.get("disabled") else "frame_limit" if beyond else None
+            outcomes.append((droplet, why))
+        return outcomes
+
+    def _gating_overlay_svg(self, target: MatrixRow, frame_id: int, outcomes: list[tuple[dict[str, Any], str | None]],
+                            width: int, height: int) -> str:
+        """The frame or image with gating on it: a video's skipped ends shaded and its gate drawn, every stored
+        detection counted green or left out red; an image's droplets with their inclusion counts, a switched-off
+        one dashed."""
+        parts = []
+        if target.engine == "opencv":
+            w, h, dx, dy = self._analysed_frame(target)
+            if w:
+                low, high = window_bounds(w, _row_float(target, "skip_left_pct", 0.0), _row_float(target, "skip_right_pct", 0.0))
+                if low > 0:
+                    parts.append(f'<rect class="ov-zone" x="{dx}" y="{dy}" width="{low}" height="{h or height}"/>')
+                if high < w:
+                    parts.append(f'<rect class="ov-zone" x="{dx + high}" y="{dy}" width="{w - high}" height="{h or height}"/>')
+                gate = dx + round(w * _row_float(target, "gate_pct", 50.0) / 100)
+                if dx < gate < dx + w:
+                    parts.append(f'<line class="ov-gate" x1="{gate}" y1="{dy}" x2="{gate}" y2="{dy + (h or height)}"/>')
+            for detection, why in outcomes:
+                klass = "ov-kept" if why is None else "ov-excluded"
+                outline = " ".join(f"{px + dx:.1f},{py + dy:.1f}" for px, py in _detection_outline(detection))
+                parts.append(f'<polygon class="{klass}" points="{outline}"><title>{_outcome_text(why)}</title></polygon>')
+        else:
+            fixes = target.settings.get("corrections") or {}
+            for droplet, why in outcomes:
+                cx, cy, radius = _droplet_circle(droplet)
+                if why == "corrections":
+                    parts.append(f'<circle class="ov-off" cx="{cx:.1f}" cy="{cy:.1f}" r="{radius:.1f}"><title>switched off</title></circle>')
+                    continue
+                klass = "ov-kept" if why is None else "ov-excluded"
+                parts.append(f'<circle class="{klass}" cx="{cx:.1f}" cy="{cy:.1f}" r="{radius:.1f}"><title>{_outcome_text(why)}</title></circle>')
+                fix = fixes.get(correction_key(frame_id, droplet.get("droplet_id")))
+                tag = "ov-count ov-count-fixed" if fix else "ov-count"
+                parts.append(f'<text class="{tag}" x="{cx:.1f}" y="{cy:.1f}">{corrected_inclusions(droplet, fix)}</text>')
+        return (f'<svg class="admet-overlay" viewBox="0 0 {width} {height}" preserveAspectRatio="none">'
+                + "".join(parts) + "</svg>")
+
+    def _sync_gating_preview(self, target: MatrixRow) -> None:
+        """The gating editor follows the sample's gating: the overlay, the caption, the corrections, the counts
+        and the histogram of the counted sizes."""
+        frame_id = self._gating_frame_id(target)
+        outcomes = self._gating_outcomes(target, frame_id)
+        image = self._refs.get("gating_image")
+        shown = self._gating_frame_source(target)
+        if image is not None and not image.is_deleted and not shown["error"]:
+            image.set_source(shown["src"])
+            image.set_content(self._gating_overlay_svg(target, frame_id, outcomes, shown["width"], shown["height"]))
+        caption = self._refs.get("gating_caption")
+        counted = sum(1 for _d, why in outcomes if why is None)
+        if caption is not None and not caption.is_deleted:
+            what = "frame" if target.engine == "opencv" else "image"
+            caption.set_text(f"{what} {frame_id} · {counted} counted, {len(outcomes) - counted} left out here")
+        table = self._refs.get("corrections_table")
+        if table is not None and not table.is_deleted:
+            table.rows = _corrections_rows(target)
+            table.update()
+        result = self._row_result(target, gating=self._row_gating(target))
+        counts = self._refs.get("gating_counts")
+        if counts is not None and not counts.is_deleted:
+            counts.rows = _gating_count_rows(result.gating_report if result is not None else {})
+            counts.update()
+        chart = self._refs.get("gating_chart")
+        if chart is not None and not chart.is_deleted and result is not None:
+            chart.options.clear()
+            chart.options.update(size_histogram_chart(result.sizes))
+            chart.update()
+
     def _render_image_editor(self, target: MatrixRow) -> None:
         """The image with the stored droplets over it; a click on a droplet corrects it."""
         from nicegui import ui
@@ -1420,7 +1847,7 @@ class AnalyzeWorkflowView:
                     frame_id = _frame_id_at(source, index)
                     image = ui.interactive_image(
                         shown["src"], content=self._image_overlay_svg(target, frame_id, shown["width"], shown["height"]),
-                        on_mouse=self._image_click(target), events=["click"], cross=False,
+                        cross=False,
                     ).classes("admet-frame admet-frame-still").style(f"max-width:{shown['width']}px")
                     self._refs["image_image"] = image
                     self._refs["image_caption"] = ui.label(
@@ -1432,54 +1859,29 @@ class AnalyzeWorkflowView:
                         ui.checkbox("Show the stored analysis", value=self.show_overlay,
                                     on_change=lambda event: self._toggle_overlay(event.value))
                         ui.label(f"from {analysis['analyzed']}").classes("muted text-xs")
-                if analysis is not None:
-                    ui.label("Click a droplet to switch it off or on · shift-click adds an inclusion · "
-                             "alt-click removes one").classes("muted text-xs")
-                else:
-                    ui.label("Run the file to see its droplets here and correct them.").classes("muted text-xs")
+                    ui.checkbox("Show detection stages", value=self.show_stages,
+                                on_change=lambda event: self._toggle_stages(event.value))
+                if analysis is None:
+                    ui.label("Run the file to see its droplets here.").classes("muted text-xs")
+                self._refs["image_stages"] = ui.html(self._image_stages_html(target)).classes("w-full")
                 self._slider_editor(target, "image_frame", "Image", 1, _image_count(source), default=1)
             with ui.column().classes("gap-2 min-w-0 editor-settings"):
+                self._editor_facts(target)
                 ui.label("Segmentation").classes("muted text-xs font-semibold uppercase")
-                with ui.row().classes("slider-label-row w-full items-center no-wrap"):
-                    ui.label("Frame limit (0 = all)").classes("muted text-xs font-semibold grow")
-                    limit = ui.number(value=_row_int(target, "frame_limit", 0), min=0, step=1, format="%d").props(
-                        "dense borderless input-class=text-right").classes("slider-number")
-                    limit.on("blur", lambda _e: self._set_setting(target, "frame_limit", int(_numeric(limit.value) or 0)))
-                ui.checkbox("Detect inclusions", value=_row_bool(target, "detect_inclusions", True),
-                            on_change=lambda e: self._set_setting(target, "detect_inclusions", bool(e.value)))
-                with ui.row().classes("slider-label-row w-full items-center no-wrap"):
-                    ui.label("Slide height, µm (0 = none)").classes("muted text-xs font-semibold grow")
-                    slide = ui.number(value=_row_float(target, "slide_height_um", 0.0), min=0, step=1,
-                                      format="%g").props("dense borderless input-class=text-right").classes("slider-number")
-                    slide.on("blur", lambda _e: self._set_setting(target, "slide_height_um",
-                                                                   float(_numeric(slide.value) or 0.0)))
-                ui.label("Corrections").classes("muted text-xs font-semibold uppercase mt-2")
-                self._refs["corrections_table"] = ui.table(
-                    columns=[{"name": "item", "label": "Correction", "field": "item", "align": "left"},
-                             {"name": "value", "label": "Count", "field": "value", "align": "right"}],
-                    rows=_corrections_rows(target)).classes("w-full").props("dense flat hide-bottom")
-                ui.button("Clear corrections", on_click=lambda: self._clear_corrections(target)).props(
-                    "dense no-caps outline")
-                ui.label("Corrections count on 3. Results and in the export; the stored rows stay as found."
-                         ).classes("muted text-xs")
+                ui.label("Cellpose segments every image of the folder once, at the scale in the table; what is "
+                         "counted, the image limit, the inclusions, the slide height and the corrections by hand, "
+                         "is chosen on 3. Gating.").classes("muted text-xs")
 
     def _image_overlay_svg(self, target: MatrixRow, frame_id: int, width: int, height: int) -> str:
-        """The stored droplets of this image as circles with their inclusion counts, corrections applied."""
+        """The stored droplets of this image as circles with their inclusion counts, as the engine found them."""
         parts = []
         analysis = self._stored_analysis(target) if self.show_overlay else None
         if analysis is not None and analysis["rows_path"].is_file():
             raw = analysis["rows_path"]
-            fixes = target.settings.get("corrections") or {}
             for droplet in _overlay_index(str(raw), raw.stat().st_mtime, analysis["file_id"])["frames"].get(frame_id, []):
                 cx, cy, radius = _droplet_circle(droplet)
-                fix = fixes.get(correction_key(frame_id, droplet.get("droplet_id")))
-                if fix and fix.get("disabled"):
-                    parts.append(f'<circle class="ov-off" cx="{cx:.1f}" cy="{cy:.1f}" r="{radius:.1f}"/>')
-                    continue
                 parts.append(f'<circle class="ov-droplet" cx="{cx:.1f}" cy="{cy:.1f}" r="{radius:.1f}"/>')
-                count = corrected_inclusions(droplet, fix)
-                tag = "ov-count ov-count-fixed" if fix else "ov-count"
-                parts.append(f'<text class="{tag}" x="{cx:.1f}" y="{cy:.1f}">{count}</text>')
+                parts.append(f'<text class="ov-count" x="{cx:.1f}" y="{cy:.1f}">{corrected_inclusions(droplet, None)}</text>')
         return (f'<svg class="admet-overlay" viewBox="0 0 {width} {height}" preserveAspectRatio="none">'
                 + "".join(parts) + "</svg>")
 
@@ -1628,7 +2030,9 @@ class AnalyzeWorkflowView:
         return {"rows_path": stored.rows_path, "file_id": stored.file_id, "settings": stored.settings,
                 "analyzed": local_time(stored.analyzed_at) if stored.analyzed_at else "an earlier run"}
 
-    # -- 3. Results -----------------------------------------------------------------------
+    # -- 4. Results -----------------------------------------------------------------------
+
+    # -- 4. Results -----------------------------------------------------------------------
 
     def _render_results_table(self) -> None:
         """The one table of the stage: a line per sample under its condition, with a tick per source it
@@ -1747,7 +2151,7 @@ class AnalyzeWorkflowView:
         return lives
 
     def _live_shown(self) -> list[MatrixRow]:
-        """The videos whose live QC is in the plots: listed past 1. Files and ticked Live on 3. Results."""
+        """The videos whose live QC is in the plots: listed past 1. Runs and ticked Live on 4. Results."""
         return [row for row in self.matrix if row.active and row.live_plotted and self._live_qc(row) is not None]
 
     def _render_results_plots(self) -> None:
@@ -1823,7 +2227,6 @@ class AnalyzeWorkflowView:
         A file is known by its path, never by its sample name: two files may be given the same name.
         """
         listed = {self._row_key(row) for row in self.matrix if row.active and (row.plotted or not ticked_only)}
-        corrections = self._corrections()
         results = []
         for row in self.matrix:
             if self._row_key(row) not in listed:
@@ -1831,16 +2234,31 @@ class AnalyzeWorkflowView:
             stored = self._stored_result(row)
             if stored is None:
                 continue
-            # Each file's rows are read with its own scale, fps, flow and corrections, so a change to one
-            # file leaves the others' parsed results in the cache.
-            fixes = json.dumps(corrections.get((row.engine, self._row_key(row)[2]), {}), sort_keys=True)
-            scales = json.dumps({"scale": [*self._row_scale(row), self._row_flow(row)],
-                                 "read": self._read_settings(row)}, sort_keys=True)
-            # The name, the condition and the replicate are the row's, stamped on after the parse: renaming or
-            # moving a file between sets re-reads nothing.
-            results.extend(replace(result, sample_id=row.name, condition=row.condition, replicate=row.replicate)
-                           for result in _cached_results(stored, fixes, scales) if _result_key(result) in listed)
+            # Read with the gating the summary was last made with (Run and Apply write it), so what is shown and
+            # exported follows Apply; the Gating editor previews the row's own gating through _row_result.
+            results.extend(result for result in self._row_results(row, stored, stored.applied_gating or self._row_gating(row))
+                           if _result_key(result) in listed)
         return results
+
+    def _row_results(self, row: MatrixRow, stored: StoredResult, gating: dict[str, Any]) -> list[FileResult]:
+        """One file's results from its stored rows under GATING, its read settings and corrections, named as the row is.
+
+        Each file's rows are read with its own scale, fps, flow and gating, so a change to one file leaves the
+        others' parsed results in the cache. The name, the condition and the replicate are the row's, stamped
+        on after the parse: renaming or moving a file between sets re-reads nothing.
+        """
+        fixes = json.dumps(gating.get("corrections") or {}, sort_keys=True)
+        scales = json.dumps({"scale": [*self._row_scale(row), self._row_flow(row)],
+                             "read": gating.get("read") or {}}, sort_keys=True)
+        return [replace(result, sample_id=row.name, condition=row.condition, replicate=row.replicate)
+                for result in _cached_results(stored, fixes, scales)]
+
+    def _row_result(self, row: MatrixRow, *, gating: dict[str, Any]) -> FileResult | None:
+        """The file's one result under GATING, or None when it has no stored analysis."""
+        stored = self._stored_result(row)
+        if stored is None:
+            return None
+        return next(iter(self._row_results(row, stored, gating)), None)
 
     def _read_settings(self, row: MatrixRow) -> dict[str, Any]:
         """The settings applied when the file's rows are read, not by a run: the window and the gate
@@ -1972,6 +2390,8 @@ class AnalyzeWorkflowView:
                     "result_key": stored.result_dir.name if stored is not None else "",
                     "analysed_at": result.analyzed_at if result is not None else "",
                     "settings": dict(row.settings), "read_settings": self._read_settings(row),
+                    "gating": dict(result.gating) if result is not None else self._row_gating(row),
+                    "gating_report": dict(result.gating_report) if result is not None else {},
                     "um_per_px": result.scale if result is not None else None,
                     "fps": result.fps if result is not None and row.engine == "opencv" else None,
                     "frames": result.frames if result is not None else None,
@@ -2152,11 +2572,12 @@ class AnalyzeWorkflowView:
             return ""
         if any(Path(item.source_path) == source for item in self.matrix):
             return ""
+        entry = self.store.add_source(source, engine=engine, sample_id="")
+        # Named after the file until written over; an image folder with no sample's id is a sample of its own.
         row = MatrixRow(uid=_uid(), source_path=str(source), engine=engine,
-                        sample_id="")                                 # named after the file until written over
+                        sample_id=str((entry or {}).get("sample_id") or ""))
         self.matrix.append(row)
         self.selected_uid = row.uid
-        self.store.add_source(source, engine=engine, sample_id="")
         _match_by_code(self.matrix)
         _name_rows(self.matrix)
         self._prefill_settings(row)
@@ -2238,7 +2659,7 @@ class AnalyzeWorkflowView:
             self._sync_action_box()
             self._notify(self._stage_summary(), "primary")
             self._mount_sidebar()
-            self._sync_tables()                          # past 1. Files the row greys out, or comes back
+            self._sync_tables()                          # past 1. Runs the row greys out, or comes back
             if self._stage_id() != "files":
                 self._schedule_redraw()                     # the plots follow the ticks, once they settle
             return
@@ -2258,7 +2679,7 @@ class AnalyzeWorkflowView:
         self._select(str(row.get("uid") or ""))
 
     def _selected_row(self) -> MatrixRow | None:
-        """The file picked in the table; past 1. Files an unticked one is not on the page, so not picked."""
+        """The file picked in the table; past 1. Runs an unticked one is not on the page, so not picked."""
         row = next((row for row in self.matrix if row.uid == self.selected_uid), None)
         if row is not None and not row.active and self._stage_id() != "files":
             return None
@@ -2266,24 +2687,27 @@ class AnalyzeWorkflowView:
 
     @staticmethod
     def _tick(row: MatrixRow, stage: str, value: bool) -> None:
-        """Each stage's Use is its own: 1. Files passes a file on, 2. Analyse runs it, 3. Results plots it."""
+        """Each stage's Use is its own: 1. Runs passes a file on, 2. Analyse runs it, 3. Gating applies to it,
+        4. Results plots it."""
         if stage == "files":
             row.active = value
         elif stage == "analyse":
             row.to_run = value
+        elif stage == "gating":
+            row.to_gate = value
         else:
             row.plotted = value
 
     def _listed(self) -> list[MatrixRow]:
-        """The files that went on from 1. Files: what the stages after it list."""
+        """The files that went on from 1. Runs: what the stages after it list."""
         return [row for row in self.matrix if row.active]
 
     def _targets(self, engine: str | None = None) -> list[MatrixRow]:
-        """The files to run: listed past 1. Files and ticked on 2. Analyse."""
+        """The files to run: listed past 1. Runs and ticked on 2. Analyse."""
         return [row for row in self.matrix if row.active and row.to_run and (engine is None or row.engine == engine)]
 
     def _shown(self) -> list[MatrixRow]:
-        """The files in the plots and the export: listed past 1. Files and ticked on 3. Results."""
+        """The files in the plots and the export: listed past 1. Runs and ticked on 4. Results."""
         return [row for row in self.matrix if row.active and row.plotted]
 
     def _row_ready(self, row: MatrixRow) -> bool:
@@ -2296,9 +2720,11 @@ class AnalyzeWorkflowView:
 
     def _prefill_settings(self, row: MatrixRow) -> None:
         """Fill what a file does not have yet: frames and crop from the video, detection defaults,
-        the FPS control recorded with it, and the µm/px control measured on its preview."""
+        the FPS control recorded with it, and the one scale the file has (see _scale)."""
         if row.engine == "cellpose":
             for key, value in IMAGING_DEFAULTS.items():
+                if key == "px_to_um":
+                    value = _recorded_scale(row) or value
                 row.settings.setdefault(key, value)
             return
         for key, value in DETECTION_DEFAULTS.items():
@@ -2344,6 +2770,7 @@ class AnalyzeWorkflowView:
                                   sample_id=str(entry.get("sample_id") or ""),
                                   cache_policy=str(entry.get("cache_policy") or "use"),
                                   active=bool(entry.get("active", True)), to_run=bool(entry.get("to_run", True)),
+                                  to_gate=bool(entry.get("to_gate", True)),
                                   plotted=bool(entry.get("plotted", True)),
                                   live_plotted=bool(entry.get("live_plotted", True)),
                                   settings=dict(entry.get("settings") or {}), run=run,
@@ -2362,6 +2789,7 @@ class AnalyzeWorkflowView:
     def _matrix_record(rows: list[MatrixRow]) -> list[dict[str, Any]]:
         return [{"path": row.source_path, "engine": row.engine, "sample_id": row.sample_id,
                  "cache_policy": row.cache_policy, "active": row.active, "to_run": row.to_run, "plotted": row.plotted,
+                 "to_gate": row.to_gate,
                  "settings": dict(row.settings), "run": row.run, "protocol": row.protocol, "run_time": row.run_time,
                  "replicate": row.replicate, "condition": row.condition, "note": row.note,
                  "last_result": row.last_result, "live_plotted": row.live_plotted,
@@ -2423,6 +2851,35 @@ class AnalyzeWorkflowView:
 
     # -- running --------------------------------------------------------------------------
 
+    async def _run(self) -> None:
+        """Run: analyse every red ticked file; its summary is then made with the sample's gating, so 4. Results
+        has it at once. A green file is left as it is."""
+        rows = [row for row in self._targets() if self._row_ready(row)]
+        to_analyse = [row for row in rows if self._run_state(row) == "analyse"]
+        if self._running:
+            return
+        if not to_analyse:
+            self._notify("Every ticked file is analysed.", "secondary")
+            self._mount_sidebar()
+            return
+        await self._run_rows(to_analyse)
+
+    def _summarise(self, rows: list[MatrixRow]) -> int:
+        """Each file's summary made from its stored rows with the sample's gating, and kept beside its rows;
+        how many."""
+        made = 0
+        for row in rows:
+            stored = self._stored_result(row)
+            result = self._row_result(row, gating=self._row_gating(row)) if stored is not None else None
+            if result is None:
+                continue
+            write_summary(stored.result_dir, result)
+            row.last_result = stored.result_dir.name
+            made += 1
+        if made:
+            self._save_matrix()
+        return made
+
     async def _run_rows(self, rows: list[MatrixRow]) -> None:
         import asyncio
 
@@ -2465,11 +2922,14 @@ class AnalyzeWorkflowView:
             self._run_progress = self._run_step_progress = 0.0
         _cached_results.cache_clear()
         by_path = {str(Path(row.source_path).resolve()): row for row in rows}
+        finished = []
         for job in report.jobs:
             row = by_path.get(str(Path(job.source_path).resolve()))
             if row is not None and job.status in {"complete", "cached"} and job.result_dir:
                 row.last_result = Path(job.result_dir).name        # tells stale from never run, later
+                finished.append(row)
         self._save_matrix()
+        summaries = self._summarise(finished)                      # the gating applied once the rows are stored
         if page.is_deleted:                    # the browser left meanwhile: the results are saved, nothing to show
             return
         stopped = [job for job in report.jobs if job.status == "stopped"]
@@ -2482,8 +2942,10 @@ class AnalyzeWorkflowView:
                          + "; ".join(f"{job.sample_id}: {', '.join(job.warnings) or job.status}" for job in failed),
                          "danger")
         else:
-            self._notify(f"Analysed {_count(len(report.jobs), 'file')} · see 3. Results.", "success")
-        self._log(f"analysis: {'stopped' if stopped else 'done'}, {done} of {len(report.jobs)} complete")
+            self._notify(f"Analysed {_count(len(report.jobs), 'file')}, {_count(summaries, 'summary')} made · "
+                         "gate on 3. Gating, see 4. Results.", "success")
+        self._log(f"analysis: {'stopped' if stopped else 'done'}, {done} of {len(report.jobs)} complete, "
+                  f"{summaries} summaries")
         self._refresh(force_mount=True)
 
     def _stop_analysis(self) -> None:
@@ -2550,10 +3012,10 @@ class AnalyzeWorkflowView:
             return self._reset_row_settings
         if action == "reset_ticked_settings":
             return self._reset_ticked_settings
-        if action == "analyze":
-            return lambda: self._run_rows(self._targets())
-        if action == "analyze_selected":
-            return lambda: self._run_rows([row for row in [self._selected_row()] if row is not None])
+        if action == "run":
+            return self._run
+        if action == "apply_gating":
+            return self._apply_gating
         if action == "stop_analysis":
             return self._stop_analysis
         if action == "export_csv":
@@ -2577,6 +3039,8 @@ class AnalyzeWorkflowView:
             return selected is not None and selected.active and self._row_ready(selected)
         if guard == "has_results":
             return bool(self._results())
+        if guard == "has_analysed":
+            return bool(self._analysed())
         if guard == "running":
             return self._running
         return True
@@ -2599,8 +3063,15 @@ class AnalyzeWorkflowView:
         if stage_id == "analyse":
             if not ticked:
                 return "No files ticked."
-            analysed = sum(1 for row in ticked if self._analyzed_at(row))
-            return f"{len(ticked)} ticked, {analysed} analysed."
+            states = [self._run_state(row) for row in ticked]
+            return f"{len(ticked)} ticked: {states.count('analyse')} to analyse, {states.count('done')} done."
+        if stage_id == "gating":
+            analysed = self._analysed()
+            if not analysed:
+                return "Nothing analysed yet."
+            states = [self._gating_state(row) for row in analysed]
+            return (f"{_count(len(analysed), 'sample')} analysed: {states.count('gating')} with gating to apply, "
+                    f"{states.count('done')} up to date.")
         results, lives = self._results(), self._lives()
         live_note = f", {_count(len(lives), 'live line')}" if lives else ""
         return (f"{_count(len(results), 'result')}{live_note} for the ticked files." if results
@@ -2636,7 +3107,7 @@ class AnalyzeWorkflowView:
 def _results_of(result_dir: str, _mtime: float, source_path: str, engine: str, sample_id: str, run: str,
                 fixes: str, scales: str) -> tuple[FileResult, ...]:
     """One file's results parsed from its rows: FIXES are its own corrections, SCALES its own
-    (µm/px, fps, flow), as JSON, so the cache is keyed by what the parse depends on and no more."""
+    (µm/px, fps, flow) and read settings, as JSON, so the cache is keyed by what the parse depends on and no more."""
     stored = load_stored_result(Path(result_dir), source_path=Path(source_path), engine=engine, sample_id=sample_id,
                                 run=run)
     if stored is None:
@@ -2692,13 +3163,13 @@ def _run_condition(run_dir: str) -> str:
 def _run_origin(run_dir: str, video_name: str) -> dict[str, str]:
     """A file's protocol, time and step from its run folder, for a file listed before these were fields."""
     from admet.core.registry import replicate_of, run_time
-    from admet.core.runs import run_videos, sealed_record
+    from admet.core.runs import sealed_record
 
     record = sealed_record(run_dir)
     protocol = str(record.get("tag") or (record.get("normalized_settings") or {}).get("protocol", {}).get("name")
                    or record.get("name") or Path(run_dir).name[16:] or Path(run_dir).name)
     videos = run_videos(record)
-    mine = next((v for v in videos if Path(str(v["video_path"])).name == video_name), None)
+    mine = next((v for v in videos if video_name in video_names(v)), None)
     return {"protocol": protocol, "run_time": run_time(run_dir, record),
             "replicate": replicate_of(mine, len(videos)) if mine is not None else None}
 
@@ -3020,31 +3491,58 @@ def _channel_width(row: MatrixRow) -> float:
 
 
 def _recorded_scale(row: MatrixRow) -> float:
-    """The µm per pixel a file starts with: the first of the scales it has (see _scales); 0 when none."""
-    scales = _scales(row)
-    return scales[0][1] if scales else 0.0
+    """The µm per pixel a file starts with: its one scale (see _scale); 0 when it has none."""
+    scale = _scale(row)
+    return scale["value"] if scale else 0.0
 
 
-def _scales(row: MatrixRow) -> list[tuple[str, float, str]]:
-    """Every scale known for a video, best first, as (where from, µm per px, how): the channel's walls
-    measured when the recording started, the walls measured now on the video itself (for a recording
-    made before control measured them), and the scale control kept with the rig, clicked or typed."""
+def _scale(row: MatrixRow) -> dict[str, Any] | None:
+    """The one scale a file has, as (value, origin, how), and nothing else.
+
+    A video's is the µm per px its channel's walls give: the walls measured when the recording started,
+    else the walls measured now on the video itself (with the recording's channel width, else the
+    chip's); only when no walls are found, the optics the record carries from control. An image
+    folder's is the pixel size its images' metadata gives (OME PhysicalSizeX). None when nothing is known.
+    """
     source = Path(row.source_path).resolve()
+    if row.engine == "cellpose":
+        size = pixel_size_um(source) if source.is_dir() else None
+        return {"value": float(size), "origin": "from the images' metadata", "how": "OME PhysicalSizeX"} if size else None
     record = _video_record(source) or {}
-    optics = record.get("optics") if isinstance(record.get("optics"), dict) else {}
-    found: list[tuple[str, float, str]] = []
     measured = record.get("optics_measured") if isinstance(record.get("optics_measured"), dict) else {}
     if _numeric(measured.get("microns_per_pixel")):
-        found.append(("Walls at the recording's start", float(measured["microns_per_pixel"]), _walls_text(measured)))
-    elif _numeric(optics.get("channel_width_um")):
-        walls = _video_wall_scale(str(source), float(optics["channel_width_um"]))
-        if walls:
-            found.append(("Walls in the video", float(walls["microns_per_pixel"]), _walls_text(walls)))
+        return {"value": float(measured["microns_per_pixel"]), "origin": "from the walls at the recording's start",
+                "how": _walls_text(measured)}
+    walls = _video_wall_scale(str(source), _recorded_channel_width(row) or CHANNEL_WIDTH_UM)
+    if walls:
+        return {"value": float(walls["microns_per_pixel"]), "origin": "from the walls in the video",
+                "how": _walls_text(walls)}
+    optics = record.get("optics") if isinstance(record.get("optics"), dict) else {}
     if _numeric(optics.get("microns_per_pixel")):
         how = {"walls": "walls clicked on control", "typed": "typed on control"}.get(str(optics.get("method")),
                                                                                      "kept with the rig")
-        found.append(("Set on control", float(optics["microns_per_pixel"]), how))
-    return found
+        channel = _numeric(optics.get("channel_width_um"))
+        return {"value": float(optics["microns_per_pixel"]), "origin": "from the record's optics, no walls found",
+                "how": how + (f", channel {channel:g} µm" if channel else "")}
+    return None
+
+
+def _scale_facts(row: MatrixRow) -> list[tuple[str, str]]:
+    """The file's scale as one line, with where it comes from and the channel width in it; a second line
+    only when a typed value is used instead."""
+    scale = _scale(row)
+    key = "px_to_um" if row.engine == "cellpose" else "microns_per_pixel"
+    typed = _row_float(row, key, 0.0)
+    if scale is not None:
+        facts = [("Scale", f"{scale['value']:g} µm/px {scale['origin']}" + (f": {scale['how']}" if scale["how"] else ""))]
+    elif row.engine == "cellpose":
+        facts = [("Scale", f"{IMAGING_DEFAULTS['px_to_um']:g} µm/px, the default: the images carry no pixel size")]
+    else:
+        facts = [("Scale", f"unknown: no walls in the video and no optics in its record; channel {_channel_width(row):g} µm")]
+    known = scale["value"] if scale is not None else (IMAGING_DEFAULTS["px_to_um"] if row.engine == "cellpose" else 0.0)
+    if typed and abs(typed - known) > 1e-6:
+        facts.append(("Typed", f"{typed:g} µm/px, used instead"))
+    return facts
 
 
 def _walls_text(walls: dict[str, Any]) -> str:
@@ -3138,6 +3636,25 @@ def _contour_points(path: str) -> Any:
 
     with np.load(path) as data:
         return data["points"]
+
+
+def _outcome_text(why: str | None) -> str:
+    return "counted" if why is None else REASON_LABELS.get(why, why)
+
+
+def _gating_count_rows(report: dict[str, Any]) -> list[dict[str, Any]]:
+    """The gating editor's counts: every object found, the counted, what each part of gating left out, and how
+    many droplets crossed the gate."""
+    if not report:
+        return [{"item": "Objects", "count": 0}]
+    left_out = report.get("left_out") or {}
+    rows = [{"item": "Objects found", "count": report.get("objects", 0)},
+            {"item": "Counted", "count": report.get("counted", 0)},
+            {"item": "Left out", "count": sum(left_out.values())}]
+    rows += [{"item": f"  {REASON_LABELS[reason]}", "count": left_out.get(reason, 0)} for reason in REASONS]
+    if report.get("gate_crossings") is not None:
+        rows.append({"item": "Crossed the gate", "count": f"{report['gate_crossings']} of {report.get('tracked', 0)} followed"})
+    return rows
 
 
 def _detection_outline(detection: dict[str, Any]) -> list[tuple[float, float]]:
@@ -3395,6 +3912,11 @@ def _style() -> str:
     .admet-overlay .ov-path { fill: none; stroke: #ffd166; stroke-width: 1.5; vector-effect: non-scaling-stroke; }
     .admet-overlay .ov-label { fill: #ffd166; font: 9px Menlo, Consolas, monospace; }
     .admet-overlay .ov-off { fill: rgba(255, 90, 95, 0.18); stroke: #ff5a5f; stroke-width: 2; stroke-dasharray: 6 4; vector-effect: non-scaling-stroke; }
+    .admet-overlay .ov-kept { fill: none; stroke: #39d353; stroke-width: 2; vector-effect: non-scaling-stroke; }
+    .admet-overlay .ov-excluded { fill: rgba(255, 90, 95, 0.18); stroke: #ff5a5f; stroke-width: 2; vector-effect: non-scaling-stroke; }
+    .admet-overlay .ov-zone { fill: rgba(76, 201, 240, 0.16); stroke: #4cc9f0; stroke-width: 1; stroke-dasharray: 5 4; vector-effect: non-scaling-stroke; }
+    .gating-chart { aspect-ratio: 4 / 3; min-height: 0; margin-top: 6px; }
+    .gating-table .q-field { max-width: 92px; }
     .admet-overlay .ov-count { fill: #ffd166; font: 600 22px Menlo, Consolas, monospace; text-anchor: middle; dominant-baseline: middle; paint-order: stroke; stroke: rgba(0,0,0,0.55); stroke-width: 3px; }
     .admet-overlay .ov-count-fixed { fill: #4cc9f0; }
     .admet-frame-still { cursor: pointer; }
@@ -3450,8 +3972,13 @@ def _style() -> str:
     .chip-folder { cursor: pointer; } .chip-folder:hover { border-color: var(--accent); }
     .sample-picker { min-width: 200px; } .sample-picker .q-field__control { min-height: 30px; }
     .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--text-disabled); margin-right: 4px; }
-    .dot-done { background: var(--success-hover); } .dot-stale { background: var(--warning); }
+    .dot-done { background: var(--success-hover); } .dot-stale, .dot-gating { background: var(--warning); }
     .dot-running { background: var(--accent); animation: dot-pulse 1s infinite; }
+    /* A row's tint: analyse (red, 2. Analyse), gating to apply (yellow, 3. Gating), up to date (green), running. */
+    .matrix-table .q-table td.run-analyse { background: color-mix(in srgb, var(--danger-hover) 14%, var(--bg-control)); }
+    .matrix-table .q-table td.run-gating { background: color-mix(in srgb, var(--warning) 20%, var(--bg-control)); }
+    .matrix-table .q-table td.run-done { background: color-mix(in srgb, var(--success-hover) 12%, var(--bg-control)); }
+    .matrix-table .q-table td.run-running { background: color-mix(in srgb, var(--accent) 12%, var(--bg-control)); }
     @keyframes dot-pulse { 50% { opacity: 0.3; } }
     .matrix-num { text-align: right; }
     .results-wrap { overflow-x: auto; }

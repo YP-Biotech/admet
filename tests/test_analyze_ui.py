@@ -1,5 +1,7 @@
+import json
 import tempfile
 import unittest
+from dataclasses import replace
 from importlib.util import find_spec
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,6 +16,7 @@ from admet.ui.analyze import (
     _addable,
     _browser_entries,
     _droplet_at,
+    _gating_count_rows,
     _roi_from_drag,
     _uid,
     apply_click,
@@ -37,10 +40,12 @@ class WorkflowShapeTests(unittest.TestCase):
     def test_three_stages_with_their_actions(self):
         workflow = create_analyze_workflow()
 
-        self.assertEqual([stage.id for stage in workflow.stages], ["files", "analyse", "results"])
-        self.assertEqual([action.label for action in workflow.stages[1].actions],
-                         ["Analyse all", "Run selected", "Stop", "Reset ticked", "Reset file settings"])
-        self.assertEqual([action.label for action in workflow.stages[2].actions], ["Export…", "Export plots"])
+        self.assertEqual([stage.id for stage in workflow.stages], ["files", "analyse", "gating", "results"])
+        self.assertEqual([stage.label for stage in workflow.stages], ["1. Runs", "2. Analyse", "3. Gating", "4. Results"])
+        self.assertEqual([action.label for action in workflow.stages[1].actions], ["Run", "Stop"])   # one action
+        self.assertEqual([action.label for action in workflow.stages[2].actions], ["Apply"])
+        self.assertEqual([action.label for action in workflow.stages[3].actions], ["Export…", "Export plots"])
+        self.assertEqual(workflow.stages[2].editor.kind, "gating_editor")
 
 
 class UidUniquenessTests(unittest.TestCase):
@@ -70,16 +75,16 @@ class MatrixChangeTests(unittest.TestCase):
         notices = []
         view._notify = lambda text, kind: notices.append((kind, text))
 
-        view._handle_header_set("detect_inclusions", False)
-
-        self.assertEqual([row.settings.get("detect_inclusions") for row in view.matrix], [False, True, False, None])
-        self.assertIn("on 2 ticked file(s)", notices[-1][1])
-        view._handle_header_set("detect_inclusions", False)
-        self.assertEqual(notices[-1][0], "secondary")                        # already so: nothing changes
         view._handle_header_set("microns_per_pixel", "2.27")
-        self.assertEqual(view.matrix[0].settings["px_to_um"], 2.27)             # the imaging engine's name for it
-        self.assertEqual(view.matrix[3].settings["microns_per_pixel"], 2.27)
-        self.assertNotIn("px_to_um", view.matrix[1].settings)
+
+        self.assertEqual([row.settings.get("px_to_um") for row in view.matrix], [2.27, None, 2.27, None])
+        self.assertEqual(view.matrix[3].settings["microns_per_pixel"], 2.27)   # the imaging engine's name for it
+        self.assertIn("on 3 ticked file(s)", notices[-1][1])
+        view._handle_header_set("microns_per_pixel", "2.27")
+        self.assertEqual(notices[-1][0], "secondary")                        # already so: nothing changes
+        view._handle_header_set("detect_inclusions", False)                  # gating, not an engine setting: no such column
+        self.assertEqual(notices[-1][0], "secondary")
+        self.assertEqual([row.settings.get("detect_inclusions") for row in view.matrix], [True, True, True, None])
         view._handle_header_set("k_sigma", "")          # left empty
         self.assertEqual(view.matrix[3].settings["k_sigma"], 4.0)
         self.assertEqual(apply_setting(view.matrix, "k_sigma", 3), [view.matrix[3]])
@@ -136,10 +141,12 @@ class MatrixChangeTests(unittest.TestCase):
             row = analyse_row(_row(sample="v", k_sigma=4.0, microns_per_pixel=1.1), range_text="0–10",
                               crop_text="full", status="new")
             self.assertEqual((row["k_sigma"], row["microns_per_pixel"], row["fps"]), (4.0, 1.1, None))
-            self.assertEqual((row["frame_limit"], row["frame_limit_applies"], row["k_sigma_applies"]), (None, False, True))
+            self.assertEqual((row["k_sigma_applies"], row["fps_applies"]), (True, True))
+            self.assertNotIn("skip_left_pct", row)                                    # gating: a column of 3. Gating
             image = analyse_row(_row(engine="cellpose", sample="i", px_to_um=2.0, detect_inclusions=True),
                                 range_text="all", crop_text="—", status="new")
-            self.assertEqual((image["microns_per_pixel"], image["detect_inclusions"], image["fps_applies"]), (2.0, True, False))
+            self.assertEqual((image["microns_per_pixel"], image["fps_applies"]), (2.0, False))
+            self.assertNotIn("frame_limit", image)
             view._handle_matrix_change(SimpleNamespace(args={"uid": view.matrix[0].uid if view.matrix else "", "field": "k_sigma", "value": "3"}))
 
     def test_a_scale_typed_in_the_table_lands_on_the_row(self):
@@ -177,7 +184,7 @@ class ReadinessTests(unittest.TestCase):
         self.assertIn("1 missing µm/px or FPS", view._progress()[1])
         view.matrix[1].settings["fps"] = 200
         self.assertTrue(view._guard_value("targets_ready"))
-        self.assertEqual(view._progress()[1], "2 ticked · 0 analysed")
+        self.assertEqual(view._progress()[1], "2 ticked · 2 to analyse · 0 done")
 
     def test_an_image_folder_needs_only_its_scale(self):
         view = _make_view()
@@ -336,7 +343,7 @@ class LiveRowTests(unittest.TestCase):
             self.assertEqual([name for name, _ in result_charts([], lives, view="aggregated")],
                              ["diameter_per_sample", "cv_per_sample", "rate_per_sample"])   # live: no L/w
             self.assertEqual(len(view._live_runs()), 1)
-            view.state = replace(view.state, index=2)                                        # 3. Results
+            view.state = replace(view.state, index=3)                                        # 4. Results
             view._handle_results_tick(SimpleNamespace(args={"uid": sample["uid"], "field": "live", "value": False}))
             self.assertEqual((video.active, video.plotted, video.live_plotted), (True, True, False))
             self.assertFalse(view._sample_rows()[1]["live"])                                 # still listed, greyed
@@ -344,7 +351,7 @@ class LiveRowTests(unittest.TestCase):
             self.assertEqual(view._result_sections(), ["aggregated", "live"])
             view._handle_results_tick(SimpleNamespace(args={"uid": sample["uid"], "field": "live", "value": True}))
             self.assertEqual([folder for folder, _label in view._live_runs()], [video.run])
-            view.state = replace(view.state, index=0)                                        # 1. Files
+            view.state = replace(view.state, index=0)                                        # 1. Runs
             view._handle_matrix_change(SimpleNamespace(args={"uid": video.uid, "field": "active", "value": False}))
             self.assertFalse(video.active)
             self.assertEqual(view._sample_rows(), [])                                        # unticked here: gone downstream
@@ -384,7 +391,7 @@ class SetTests(unittest.TestCase):
             view._use_condition("nothing")
             self.assertEqual([row.active for row in view.matrix], [True, True, False])
             c.active = True
-            view.state = replace(view.state, index=2)                                    # 3. Results
+            view.state = replace(view.state, index=3)                                    # 4. Results
             self.assertEqual([row.name for row in view._for_results()],
                              ["Oil A_rep1", "Oil A_rep2", "Water_rep1"])                 # built from the sets
             view._clear_condition()
@@ -443,6 +450,137 @@ class StoredResultTests(unittest.TestCase):
             self.assertEqual(view._results()[0].sample_id, "oil_rep1")                   # built, without a re-read
             self.assertEqual(view._read_settings(folder),
                              {"frame_limit": 3, "detect_inclusions": True, "slide_height_um": None})
+
+
+class RunTests(unittest.TestCase):
+    """Run analyses the red rows of 2. Analyse; Apply recomputes the yellow rows of 3. Gating from the stored rows."""
+
+    def _view_with_result(self, tmp: Path):
+        from tests.test_analyze_gating import _rows
+
+        store = Registry(tmp / "analyze")
+        view = _make_view(store)
+        view._notify = lambda text, kind: view.__dict__.setdefault("notices", []).append((kind, text))
+        video = tmp / "v.avi"
+        video.write_bytes(b"video")
+        clip = MatrixRow(uid=_uid(), source_path=str(video), engine="opencv", sample_id="v",
+                         settings={"microns_per_pixel": 2.0, "fps": 100.0})
+        view.matrix = [clip]
+        view.selected_uid = clip.uid
+        result_dir = store.result_dir(video, view._engine_settings(clip))
+        result_dir.mkdir(parents=True)
+        (result_dir / "result.json").write_text(json.dumps({"analyzed_at": "2026-12-10T10:00:00+00:00", "window": "whole",
+                                                            "total_droplets": 4, "file_id": "f1", "settings": {},
+                                                            "frame_width": 400, "frame_height": 80}))
+        (result_dir / "rows.jsonl").write_text("\n".join(json.dumps(row) for row in _rows()) + "\n")
+        return view, clip, result_dir
+
+    def test_analyse_is_red_or_green_and_gating_is_yellow_until_apply_recomputes_from_the_rows(self):
+        import asyncio
+
+        with tempfile.TemporaryDirectory() as tmp:
+            view, clip, result_dir = self._view_with_result(Path(tmp))
+            view.state = replace(view.state, index=1)                                    # 2. Analyse
+
+            self.assertEqual(view._run_state(clip), "done")                               # analysed: green here
+            self.assertEqual(view._progress()[1], "1 ticked · 0 to analyse · 1 done")
+            self.assertEqual([spec["label"] for spec in view._action_specs("analyse")], ["Run", "Stop"])
+            asyncio.run(view._run())
+            self.assertEqual(view.notices[-1], ("secondary", "Every ticked file is analysed."))
+            self.assertEqual(view._results()[0].droplets, 4)                              # the whole width, as set
+            view.state = replace(view.state, index=2)                                    # 3. Gating
+            self.assertEqual([spec["label"] for spec in view._action_specs("gating")], ["Apply"])
+            self.assertTrue(view._guard_value("has_analysed"))
+            self.assertEqual(view._gating_state(clip), "gating")                          # no summary yet: yellow
+            self.assertEqual(view._progress()[1], "1 sample analysed · 1 gating to apply · 0 up to date")
+            rows = view._gating_rows()
+            self.assertEqual((rows[0]["state"], rows[0]["skip_left_pct"], rows[0]["gate_pct"], rows[0]["channel_width_um"]),
+                             ("gating", 0.0, 50.0, 125.0))                                # the read-time settings, as set
+            self.assertEqual((rows[0]["frame_limit"], rows[0]["frame_limit_applies"]), (None, False))   # an image's only
+
+            view._apply_gating()
+
+            self.assertTrue((result_dir / "summary.json").is_file())
+            self.assertEqual(view._gating_state(clip), "done")
+            self.assertEqual(view._results()[0].droplets, 4)
+            self.assertIn("0 of 4", view._sample_rows()[1]["cv_left_out"])
+            self.assertEqual(view.notices[-1][0], "success")
+            view._apply_gating()
+            self.assertEqual(view.notices[-1], ("secondary", "Every ticked sample is gated as set."))
+            view._handle_gating_change(SimpleNamespace(args={"uid": clip.uid, "field": "skip_left_pct", "value": 15}))
+            self.assertEqual(clip.settings["skip_left_pct"], 15.0)
+            self.assertEqual(view._gating_state(clip), "gating")                          # a gating setting changed: yellow
+            self.assertEqual(view._results()[0].droplets, 4)                              # Results keep the last summary
+            self.assertEqual(view._row_result(clip, gating=view._row_gating(clip)).droplets, 3)   # the editor previews it
+            view._handle_gating_header_set("skip_right_pct", 15)                          # on every ticked sample
+            self.assertEqual(view._row_result(clip, gating=view._row_gating(clip)).droplets, 2)
+            self.assertEqual(_make_view(view.store).matrix[0].settings["skip_right_pct"], 15.0)   # kept with the sample
+            self.assertEqual(view._stored_result(clip).result_dir, result_dir)             # the same rows: no new run
+            view._apply_gating()
+            self.assertEqual((view._gating_state(clip), view._results()[0].droplets), ("done", 2))
+            self.assertIn("2 outside the skip zones", view._sample_rows()[1]["cv_left_out"])
+            self.assertEqual(view._results()[0].gating["read"]["skip_left_pct"], 15.0)
+            clip.settings["k_sigma"] = 6.0                                                 # detection changed: red
+            self.assertEqual(view._run_state(clip), "analyse")
+            self.assertEqual(view._analyse_rows()[0]["state"], "analyse")
+            self.assertEqual(view._gating_rows(), [])                                     # not analysed as set: not on Gating
+            view._handle_gating_change(SimpleNamespace(args={"uid": clip.uid, "field": "active", "value": False}))
+            self.assertFalse(clip.to_gate)
+
+    @unittest.skipUnless(find_spec("nicegui"), "NiceGUI is not installed")
+    def test_every_stage_renders_and_both_editors_look_alike(self):
+        from nicegui import Client
+        from nicegui.page import page
+
+        from tests.test_cellpose_helpers import ome_png
+
+        with tempfile.TemporaryDirectory() as tmp:
+            view, clip, _result_dir = self._view_with_result(Path(tmp))
+            folder = Path(tmp) / "imgs"
+            folder.mkdir()
+            ome_png(folder / "a01f00d4.png", pixel_size=0.88)
+            view._append_source(folder)
+            images = view.matrix[-1]
+            view._summarise([clip])
+            view.show_stages = True
+            for index in (0, 1, 2, 3):
+                view.state = replace(view.state, index=index)
+                for uid in (clip.uid, images.uid):
+                    view.selected_uid = uid
+                    with Client(page(""), request=None):
+                        view.render()                                              # every stage, both editors
+                    if index == 1 and uid == images.uid:
+                        self.assertIn("image_stages", view._refs)                  # the image's stage tiles
+                        self.assertIn("Run the folder first", view._refs["image_stages"].content)
+                        self.assertNotIn("corrections_table", view._refs)         # the corrections live on 3. Gating
+                    if index == 2 and uid == clip.uid:
+                        self.assertIn("gating_counts", view._refs)                 # the gating editor, for a video
+                        self.assertIn("gating_chart", view._refs)
+                        self.assertEqual(view._refs["gating_counts"].rows[1]["count"], 4)   # counted
+            self.assertEqual((images.sample_id, images.settings["px_to_um"]), ("imgs", 0.88))   # the metadata's scale
+            self.assertEqual(images.settings["detect_inclusions"], True)                        # gating's own default
+
+    def test_the_gating_editor_shows_the_frames_droplets_as_counted_or_left_out(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            view, clip, _result_dir = self._view_with_result(Path(tmp))
+            clip.settings["skip_left_pct"], clip.settings["skip_right_pct"] = 15.0, 15.0
+
+            outcomes = view._gating_outcomes(clip, 15)                                     # the droplet in the left tenth
+            svg = view._gating_overlay_svg(clip, 15, outcomes, 400, 80)
+
+            self.assertEqual([why for _d, why in outcomes], ["window"])
+            self.assertIn("ov-excluded", svg)
+            self.assertIn("outside the skip zones", svg)
+            self.assertEqual(svg.count("ov-zone"), 2)                                       # both skipped ends shaded
+            self.assertIn("ov-gate", svg)
+            counted = view._gating_outcomes(clip, 5)                                        # a droplet in the middle
+            self.assertEqual([why for _d, why in counted], [None])
+            self.assertIn("ov-kept", view._gating_overlay_svg(clip, 5, counted, 400, 80))
+            report = view._row_result(clip, gating=view._row_gating(clip)).gating_report
+            rows = {row["item"].strip(): row["count"] for row in _gating_count_rows(report)}
+            self.assertEqual((rows["Objects found"], rows["Counted"], rows["Left out"], rows["outside the skip zones"]),
+                             (4, 2, 2, 2))
+            self.assertEqual(_gating_count_rows({})[0]["count"], 0)
 
 
 class StopTests(unittest.TestCase):
@@ -516,7 +654,7 @@ class DownstreamTests(unittest.TestCase):
         self.assertIsNone(view._use_state())                                              # some to run
         view._handle_use_all(True)
         self.assertTrue(b.to_run)
-        view.state = replace(view.state, index=0)                                        # 1. Files
+        view.state = replace(view.state, index=0)                                        # 1. Runs
         view._handle_matrix_change(SimpleNamespace(args={"uid": b.uid, "field": "active", "value": False}))
         self.assertEqual((b.active, b.to_run), (False, True))
         self.assertEqual([row["rep"] for row in view._files_rows() if row["kind"] == "sample"],
@@ -624,32 +762,37 @@ class SampleTests(unittest.TestCase):
         view._append_source(folder)
         return view, store, folder
 
-    def test_files_are_listed_as_samples_under_their_condition_and_a_folder_waits_unassigned(self):
+    def test_files_are_listed_as_samples_under_their_condition_and_a_folder_is_a_sample_of_its_own(self):
         with tempfile.TemporaryDirectory() as tmp:
             view, _store, folder = self._view_with_runs(Path(tmp))
 
             samples = view._samples()
             self.assertEqual([(s["name"], s["condition"], s["primary"].rep) for s in samples],
-                             [("Oil 3_rep1", "Oil 3", "rep 1"), ("Oil 3_rep2", "Oil 3", "rep 2"),
-                              ("Oil 3_rep3", "Oil 3", "rep 3")])                      # numbered across the two runs
+                             [("plate3_A1", "", "plate3_A1"), ("Oil 3_rep1", "Oil 3", "rep 1"),
+                              ("Oil 3_rep2", "Oil 3", "rep 2"), ("Oil 3_rep3", "Oil 3", "rep 3")])   # numbered across the two runs
             rows = view._files_rows()
-            self.assertEqual([r["kind"] for r in rows], ["condition", "sample", "sample", "sample", "condition", "unassigned"])
+            self.assertEqual([r["kind"] for r in rows], ["condition", "sample", "sample", "sample", "condition", "sample"])
             self.assertEqual((rows[0]["alias"], rows[0]["count"], rows[0]["active"], rows[0]["mixed"]),
                              ("Oil 3", "3 samples", True, False))
             self.assertEqual((rows[1]["rep"], rows[1]["images"], rows[1]["live"]), ("rep 1", "", ""))
-            self.assertEqual((rows[4]["alias"], rows[4]["fixed"]), ("Unassigned", True))
-            self.assertEqual(rows[5]["images"], "plate3_A1")
+            self.assertEqual((rows[4]["alias"], rows[4]["fixed"]), ("No condition", False))
+            self.assertEqual((rows[5]["rep"], rows[5]["images"]), ("plate3_A1", "plate3_A1"))   # added by hand: its name is the sample
+            self.assertFalse(view.matrix[-1].unassigned)
+            self.assertEqual([r["sample_id"] for r in view._analyse_rows()],
+                             ["Oil 3", "rep 1", "rep 2", "rep 3", "No condition", "plate3_A1"])   # the condition line first
+            self.assertEqual([r["kind"] for r in view._analyse_rows()][:2], ["condition", "file"])
+            view._unassign(view.matrix[-1])
+            self.assertTrue(view.matrix[-1].unassigned)                                # taken out by hand: it waits
+            rows = view._files_rows()
+            self.assertEqual((rows[4]["alias"], rows[4]["fixed"], rows[5]["kind"]), ("Unassigned", True, "unassigned"))
             self.assertEqual([o["label"] for o in rows[5]["options"]],
                              ["Oil 3 · rep 1", "Oil 3 · rep 2", "Oil 3 · rep 3", "new sample…"])
-            self.assertTrue(view.matrix[-1].unassigned)
-            self.assertEqual([r["sample_id"] for r in view._analyse_rows()],
-                             ["Oil 3", "rep 1", "rep 2", "rep 3", "plate3_A1"])              # the condition line first
-            self.assertEqual([r["kind"] for r in view._analyse_rows()][:2], ["condition", "file"])
 
     def test_a_folder_joins_a_sample_from_the_picker_or_becomes_one_of_its_own(self):
         with tempfile.TemporaryDirectory() as tmp:
             view, store, folder = self._view_with_runs(Path(tmp))
             loose = view.matrix[-1]
+            view._unassign(loose)
 
             view._handle_assign(SimpleNamespace(args={"uid": loose.uid, "sample": "Oil 3_rep2"}))
 
@@ -731,24 +874,44 @@ class SampleTests(unittest.TestCase):
                                                                  ("Cells M", "pressure 310 mbar")])   # the video's own
             self.assertEqual(view._details(row)[0], ("Run", run.run_id))
 
-    def test_a_files_status_is_new_done_or_stale(self):
+    def test_a_files_status_is_new_done_or_stale_and_its_gating_state_yellow_or_green(self):
         from unittest.mock import patch
+
+        from admet.ui.analyze_results import StoredResult
 
         view = _make_view()
         row = _row(sample="v")
         view.matrix = [row]
         with patch.object(view, "_stored_result", return_value=None):
-            self.assertEqual(view._file_status(row), "new")
+            self.assertEqual((view._file_status(row), view._run_state(row)), ("new", "analyse"))
             row.last_result = "abc"
-            self.assertEqual(view._file_status(row), "stale")
+            self.assertEqual((view._file_status(row), view._run_state(row)), ("stale", "analyse"))
             view._running, view._running_uids = True, {row.uid}
-            self.assertEqual(view._file_status(row), "running")
+            self.assertEqual((view._file_status(row), view._run_state(row)), ("running", "running"))
             view._running, view._running_uids = False, set()
-        with patch.object(view, "_stored_result", return_value=object()):
-            self.assertEqual(view._file_status(row), "done")
+            self.assertEqual(view._gating_state(row), "analyse")                       # not on 3. Gating at all
+        stored = StoredResult(source_path=Path(row.source_path), engine="opencv", sample_id="v", result_dir=Path("/r"),
+                              metadata={})
+        with patch.object(view, "_stored_result", return_value=stored):
+            stored = replace(stored, summary={"gating": view._row_gating(row)})      # the summary made as set now
+        with patch.object(view, "_stored_result", return_value=stored):
+            self.assertEqual((view._file_status(row), view._run_state(row)), ("done", "done"))
+            self.assertEqual(view._gating_state(row), "done")
+            self.assertEqual(view._analyse_row(row)["state"], "done")
+            row.settings["skip_left_pct"] = 10                                       # a gating setting changed since
+            self.assertEqual((view._run_state(row), view._gating_state(row)), ("done", "gating"))   # red/green stay; yellow on Gating
+            self.assertIn("dot-gating", view._gating_rows()[0]["status"])
+            self.assertEqual(view._gating_rows()[0]["state"], "gating")
+            row.settings["skip_left_pct"] = 0.0
+            self.assertEqual(view._gating_state(row), "done")
+            row.settings["corrections"] = {"1:0": {"disabled": True}}                 # a correction changed since
+            self.assertEqual(view._gating_state(row), "gating")
+        with patch.object(view, "_stored_result", return_value=replace(stored, summary={})):
+            self.assertEqual(view._gating_state(row), "gating")                     # no summary yet: Apply makes one
         row.last_result = "abc"
         with patch.object(view, "_stored_result", return_value=None):
             self.assertIn("dot-stale", view._analyse_row(row)["status"])
+            self.assertEqual(view._analyse_row(row)["state"], "analyse")
 
 
 
