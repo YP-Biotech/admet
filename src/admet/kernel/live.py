@@ -1,13 +1,11 @@
-"""Read-only generation monitor, served by the kernel on its existing HTTP port."""
+"""What a run shows while it goes: the latest frame, the live QC and the fluidics, sampled by the
+kernel for the generation window on the rig's screen (admet.kernel.generation_window); not served over HTTP."""
 from __future__ import annotations
 
 import base64
 import threading
 import time
 from collections import deque
-from pathlib import Path
-
-PAGE = Path(__file__).with_name("live.html")
 
 
 def jpeg(image):

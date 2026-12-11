@@ -1289,16 +1289,10 @@ def handler_for(agent: Agent) -> type[BaseHTTPRequestHandler]:
             return json.loads(self.rfile.read(length) or b"{}") if length else {}
 
         def do_GET(self) -> None:
-            if urlparse(self.path).path == "/live":
-                from admet.kernel.live import PAGE
-                return self._send(200, raw=PAGE.read_bytes(), kind="text/html; charset=utf-8")
             if not self._authorised():
                 return
             parts = [unquote(p) for p in urlparse(self.path).path.strip("/").split("/") if p]
             try:
-                if parts == ["live", "data"]:
-                    plot = parse_qs(urlparse(self.path).query).get("plot") == ["1"]
-                    return self._send(200, agent.live.snapshot(agent, plot))
                 if parts == ["status"]:
                     return self._send(200, agent.status())
                 if parts == ["commands"]:

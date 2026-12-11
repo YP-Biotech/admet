@@ -292,9 +292,6 @@ def _serve(args: argparse.Namespace, home: Any) -> int:
               "--port picks another port", file=sys.stderr)
         return 2
     _banner(args, agent, home, log_file, made, found)
-    host = "127.0.0.1" if args.host in ("0.0.0.0", "") else args.host
-    live_url = f"http://{host}:{server.server_address[1]}/live"
-    print(f"  live     {live_url}")
     if sys.stdin is not None and sys.stdin.isatty():
         threading.Thread(target=agent.read_console, args=(sys.stdin.readline,), name="AgentStdin", daemon=True).start()
         print("type help here for the kernel's commands")
