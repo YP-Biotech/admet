@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import uuid
 from datetime import datetime
@@ -30,6 +31,8 @@ from admet.core.files import write_atomic
 
 RECORD = rundb.DB_NAME             # a sealed run's file in its folder
 HOME_DB = rundb.HOME_DB            # every run of a home, in the home
+log = logging.getLogger(__name__)
+
 RUNS_DIR = "runs"
 RUN_ID = re.compile(r"[a-z]+\d*|\d{8}_\d{6}_[a-z0-9_]+")       # a word, or a run of 0.2 by its folder's name
 FINISHED = frozenset({"completed", "failed", "cancelled", "paused_at_rest"})
@@ -120,7 +123,10 @@ class Run:
 
     def _seal_if_finished(self, record: dict[str, Any]) -> None:
         if record.get("state") in FINISHED:
-            self.seal()
+            try:
+                self.seal()
+            except OSError as exc:                # the record is safe in admet.db; the next change seals again
+                log.warning("run %s not sealed yet: %s", self.run_id, exc)
 
     @property
     def name(self) -> str:
