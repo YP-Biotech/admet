@@ -120,36 +120,11 @@ events in every result.
 
 ## Guards
 
-One worker. It subscribes to the streams a run produces (frames and live QC,
-fluidics readings, recording statistics) and evaluates a list of checks at one
-cadence. A check is data:
-
-```
-field       what is watched (walls, scale, fps, qc_drops, pressure, flow, rate, budget)
-reference   the session's value, the set point, or the run's own first seconds
-condition   the comparison and its limit
-hold_s      how long it must hold before it trips
-action      warn | pause-and-ask | repeat-step | stop-at-rest
-```
-
-The checks, with the defaults proposed:
-
-| # | Check | Limit | Hold | Action |
-|---|---|---|---|---|
-| 1 | walls moved | > 8 px | 3 s | pause-and-ask, repeat step |
-| 2 | scale changed | > 2 % (re-referenced after an accepted window) | 3 s | pause-and-ask, repeat step |
-| 3 | walls or camera lost | none seen | 2 s | pause, rest, reconnect, repeat step |
-| 4 | frame rate below the camera's | < 95 % | 2 s | warn, then stop-at-rest |
-| 5 | QC bursts dropped | > 10 % | 5 s | warn |
-| 6 | pressure off its set point | > 2 mbar after settling | 3 s | warn |
-| 7 | flow drift within a step | > 5 % at constant pressure | a step | warn |
-| 8 | drift between runs | ratio off by > 10 % | drift check | pause-and-ask |
-| 9 | backflow or no flow | < 0 or ~0 with pressure set | 3 s | warn |
-| 10 | rest not reached | end check off | 15 s | hold, then warn |
-| 11 | budget spent | limit | - | stop |
-| 12 | rate collapse | < 50 % of the step's start, or CV > 20 % | 3 s | warn, optional skip |
-
-`--no-guards` turns the worker off; a session may keep its own list.
+Two checks: the session's drift before the steps of a pressure run (on by default, 10 %), and the
+walls' displacement on the live frames (off unless a job asks, 8 px for 3 s). A trip rests the chip,
+keeps what was recorded, waits for Enter at the rig (10 min, then it goes on alone) and ends the job
+at rest; nothing is replayed. The live window on the rig is what watches the camera during a run.
+Limits and overrides: the [CLI reference](../reference/cli.md#run-guards).
 
 ## Analysis
 

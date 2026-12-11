@@ -10,14 +10,19 @@ from __future__ import annotations
 import json
 import shutil
 import threading
+import tempfile
+import sqlite3
+from contextlib import closing, contextmanager
+import os
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from admet.core.analysis_index import record_result
 from admet.core.engine import EngineRegistry, action_spec
-from admet.core.registry import content_key, infer_engine
+from admet.core.registry import READ_TIME_DEFAULTS, content_key, infer_engine
 from admet.core.run import JsonlRunSink, RunJob, RunResult
 from admet.core.files import write_atomic
 
@@ -60,6 +65,22 @@ ROWS = "rows.jsonl"
 RESULT = "result.json"
 
 
+@contextmanager
+def _result_writer(directory: Path):
+    """Serialize writers of the same measurement set, including separate Analyze processes."""
+    locks = directory.parent.parent / ".analysis-locks"
+    locks.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(locks / directory.name, timeout=1.0)) as db:
+        while True:
+            try:
+                db.execute("BEGIN IMMEDIATE")
+                break
+            except sqlite3.OperationalError as error:
+                if error.sqlite_errorcode != sqlite3.SQLITE_BUSY:
+                    raise
+        yield
+
+
 @dataclass(frozen=True)
 class AnalyzeTarget:
     source_path: Path
@@ -87,7 +108,8 @@ class AnalyzeBatchReport:
 
 
 class AnalyzeBatchRunner:
-    def __init__(self, registry: EngineRegistry, *, results_dir: str | Path) -> None:
+    def __init__(self, registry: EngineRegistry, *, results_dir: str | Path, checkpoint=None) -> None:
+        self.checkpoint = checkpoint
         self.registry = registry
         self.results_dir = Path(results_dir)
 
@@ -165,46 +187,56 @@ class AnalyzeBatchRunner:
             action = action_spec(engine.actions, "run_analysis")
             action_settings = {key: value for key, value in target.settings.items()
                                if key in set(action.params) - {"video_path", "input_dir"}}
+            if engine_id == "cellpose":
+                action_settings.update(frame_limit=None, detect_inclusions=True)
+            elif engine_id == "opencv":
+                action_settings.update({k: v for k, v in READ_TIME_DEFAULTS.items() if k in action.params})
             key = content_key(source, action_settings)
             result_dir = self.results_dir / key
-            if cache_policy == "discard" and result_dir.exists():
-                shutil.rmtree(result_dir)
-            if cache_policy == "use" and engine_id == "cellpose" and action_settings.get("frame_limit") \
-                    and not _serves(result_dir, engine_id):
-                # A run over every frame serves a frame limit: the limit is applied when the rows are read.
-                whole = self.results_dir / content_key(source, {**action_settings, "frame_limit": None})
-                if _serves(whole, engine_id):
-                    result_dir = whole
-            rows_path, result_path = result_dir / ROWS, result_dir / RESULT
-            if cache_policy == "use" and _serves(result_dir, engine_id):
-                metadata = dict(_read_json(result_path))
-                metadata["cached"] = True
-                result = RunResult(job_id=job_id, engine=engine_id, action="run_analysis", status="cached",
-                                   metadata=metadata)
-            else:
-                result_dir.mkdir(parents=True, exist_ok=True)
-                try:
-                    with JsonlRunSink(rows_path) as sink:
-                        result = engine.run(RunJob(
-                            id=job_id, engine=engine_id, action="run_analysis", settings=action_settings,
-                            inputs=_job_inputs(engine_id, source), cache_dir=result_dir, sink=sink,
-                            progress=file_progress,
-                            metadata={"sample_id": sample_id, "item_id": sample_id, "file_id": key,
-                                      "source_path": str(source), "cache_policy": cache_policy},
-                        ))
-                    result = replace(result, metadata={
-                        **result.metadata,
-                        "analyzed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                        "source_path": str(source), "engine": engine_id, "sample_id": sample_id, "file_id": key,
-                        "settings": dict(target.settings),
-                    })
-                    _write_json(result_path, dict(result.metadata))
-                except AnalysisStopped:
-                    # Stopped mid-file: no result.json, so the folder reads as not done.
-                    reports.append(_stopped_report(index, target, sample_id))
-                    continue
-            reports.append(_job_report(result, sample_id=sample_id, source_path=str(source),
-                                       cache_policy=cache_policy, result_dir=str(result_dir)))
+            with _result_writer(result_dir):
+                if cache_policy == "discard" and result_dir.exists():
+                    shutil.rmtree(result_dir)
+                rows_path, result_path = result_dir / ROWS, result_dir / RESULT
+                if cache_policy == "use" and _serves(result_dir, engine_id):
+                    metadata = dict(_read_json(result_path))
+                    metadata["cached"] = True
+                    metadata.setdefault("engine", engine_id)
+                    result = RunResult(job_id=job_id, engine=engine_id, action="run_analysis", status="cached",
+                                       metadata=metadata)
+                else:
+                    result_dir.mkdir(parents=True, exist_ok=True)
+                    fd, temporary = tempfile.mkstemp(prefix=".rows-", dir=result_dir)
+                    os.close(fd)
+                    try:
+                        with JsonlRunSink(temporary) as sink:
+                            result = engine.run(RunJob(
+                                id=job_id, engine=engine_id, action="run_analysis", settings=action_settings,
+                                inputs=_job_inputs(engine_id, source), cache_dir=result_dir, sink=sink,
+                                progress=file_progress, checkpoint=self.checkpoint,
+                                metadata={"measurement_set": True, "sample_id": sample_id, "item_id": sample_id, "file_id": key,
+                                          "source_path": str(source), "cache_policy": cache_policy},
+                            ))
+                        os.replace(temporary, rows_path)
+                        result = replace(result, metadata={
+                            **result.metadata,
+                            "analyzed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                            "source_path": str(source), "engine": engine_id, "sample_id": sample_id, "file_id": key,
+                            "schema_version": 1, "rows_path": ROWS,
+                            "numeric_columns_by_kind": {k: sorted(v) for k, v in sink.numeric_columns.items()},
+                            "columns_by_kind": {k: sorted(v) for k, v in sink.columns.items()},
+                            "settings": {**engine.settings.defaults(), **action_settings,
+                                         **({"video_path": str(source)} if engine_id == "opencv" else {"input_dir": str(source)})},
+                        })
+                        _write_json(result_path, dict(result.metadata))
+                    except AnalysisStopped:
+                        # Stopped mid-file: no result.json, so the folder reads as not done.
+                        reports.append(_stopped_report(index, target, sample_id))
+                        continue
+                    finally:
+                        Path(temporary).unlink(missing_ok=True)
+                record_result(result_dir, source, result.metadata)
+                reports.append(_job_report(result, sample_id=sample_id, source_path=str(source),
+                                           cache_policy=cache_policy, result_dir=str(result_dir)))
         if on_progress is not None:
             on_progress(100.0)
         return AnalyzeBatchReport(jobs=tuple(reports))

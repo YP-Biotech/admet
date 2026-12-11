@@ -371,11 +371,10 @@ def stepped(ctx: Any, *,
             method: Annotated[QC, "live QC method"] = "caps",
             label: Annotated[str, "the recording's label"] = "stepped",
             record: Annotated[bool, "the camera and a recording"] = True,
-            guards: Annotated[bool, "the run guards: the drift check (by pressure), the camera, frame rate, QC "
-                                    "and fluidics checks"] = True,
+            guards: Annotated[bool, "pause at rest for wall displacement or session drift"] = True,
             collect: Annotated[Numbers | None, "the steps whose droplets go to the CLEAN vessel, 1-based "
                                                "(2,3 or 2-3); the rest is WASTE"] = None,
-            keep_video: Annotated[bool, "keep the video after its full analysis"] = False) -> dict[str, Any]:
+            keep_video: Annotated[bool, "compatibility flag (raw recordings are retained)"] = False) -> dict[str, Any]:
     """Steps of three pressures (mbar) or flows (uL/min), each held, in one recording, back to rest."""
     from admet import rig_commands
 
@@ -392,7 +391,7 @@ def reference(ctx: Any, *,
               label: Annotated[str, "the recording's label"] = "reference",
               record: Annotated[bool, "the camera and a recording"] = True,
               guards: Annotated[bool, "the run guards"] = True,
-              keep_video: Annotated[bool, "keep the video after its full analysis"] = False) -> dict[str, Any]:
+              keep_video: Annotated[bool, "compatibility flag (raw recordings are retained)"] = False) -> dict[str, Any]:
     from admet import rig_commands
 
     ctx.keep_video = keep_video
@@ -442,7 +441,7 @@ def view(ctx: Any, *,
 @command("run", help="a Python script run as a job, with service, out, check, wait_for_user, rig and command",
          script=lambda args: str(args["script"]))
 def run(ctx: Any, script: Annotated[Source, "the script, by its path"], *,
-        keep_video: Annotated[bool, "keep the videos it records after their full analysis"] = False) -> Any:
+        keep_video: Annotated[bool, "compatibility flag (raw recordings are retained)"] = False) -> Any:
     """The script run with a job's namespace; what it left in RESULT."""
     ctx.keep_video = keep_video
     names = namespace(ctx)
@@ -456,7 +455,7 @@ def show_status(status: dict[str, Any]) -> list[str]:
     used = ", ".join(f"{name} {spent['used_ul']:g}/{spent['limit_ul']:g} uL" for name, spent in budget.items()
                      if isinstance(spent, dict))
     lines = [f"liquid used: {used} (budget from {budget.get('source') or 'default'})"
-             + (f"; spent on {', '.join(budget['tripped'])}, jobs refused" if budget["tripped"] else "")
+             + (f"; spent on {', '.join(budget['tripped'])}" if budget["tripped"] else "")
              + ("; paused" if budget.get("paused") else "")]
     found = status["session"]
     lines.append(f"session {found['id']} of {found['started_at']}: reference {found['reference_pressures']} mbar, "

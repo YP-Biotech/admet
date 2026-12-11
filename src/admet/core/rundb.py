@@ -36,6 +36,7 @@ DB_NAME = "run.db"
 HOME_DB = "admet.db"
 SCHEMA_VERSION = 2
 BUSY_TIMEOUT_S = 10.0
+SEAL_TRIES, SEAL_WAIT_S = 10, 0.3           # os.replace retried on a transient Windows file lock
 COMMIT_INTERVAL_S = 1.0
 READONLY_ATTEMPTS = 20            # tries at a read-only open of a database being written
 READONLY_RETRY_S = 0.05
@@ -467,7 +468,14 @@ def seal(target: Target, run_db: str | Path) -> Path:
     if rows:
         write_timeline(part, rows, *channel_counts(columns))
     fold(part)
-    os.replace(part, run_db)
+    for attempt in range(SEAL_TRIES):
+        try:
+            os.replace(part, run_db)
+            return run_db
+        except PermissionError:                   # Windows: a reader still holds one of the files
+            if attempt == SEAL_TRIES - 1:
+                raise
+            time.sleep(SEAL_WAIT_S)
     return run_db
 
 

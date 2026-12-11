@@ -19,7 +19,7 @@ GUI_EXTRAS = {"control": ("PySide6", "control"), "analyze": ("nicegui", "analyze
 HOME_HELP = "the folder the kernel works in: admet.db, runs/, jobs/, logs/ (default: ADMET_HOME or ~/.admet)"
 HOST_HELP = "the network interface HTTP listens on: 127.0.0.1 for this machine only, 0.0.0.0 for the network (default)"
 JOBS_ROOT = "rig_jobs"                            # where a one shot keeps the jobs' files, by session
-CLIENT_COMMANDS = ("fetch", "session")            # one shots of the client alone, beside the registered commands
+CLIENT_COMMANDS = ("fetch",)            # one shots of the client alone, beside the registered commands
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -70,7 +70,7 @@ def build_parser() -> argparse.ArgumentParser:
         "exec", help="a command on a kernel: the one at --rig ($ADMET_RIG_URL), else one started here for the call",
         description="Runs one of the kernel's commands as a one shot. With --rig URL (or $ADMET_RIG_URL and "
                     "$ADMET_RIG_TOKEN) it goes to that kernel over HTTP: a job is submitted, its output streamed and "
-                    "its files fetched into rig_jobs/<session>_<time>/<name>_<job id>/; a service command prints its "
+                    "its delivery received into rig_jobs/, an ADMET home (jobs/, runs/, analyze/), by job id; a service command prints its "
                     "answer. Without --rig a kernel is started in this process on --home for the call; the rig's "
                     "commands then need instruments or --simulated. COMMAND --help gives a command's options.")
     add_command_parsers(one_shot.add_subparsers(dest="exec_command", required=True, metavar="COMMAND"))
@@ -83,18 +83,11 @@ def add_command_parsers(sub: Any) -> None:
 
     for found in commands.commands():
         parser = found.add_parser(sub, help=found.help + (f" (needs the {found.needs})" if found.needs else ""))
-        if found.name == "setup":
-            parser.add_argument("--session", default="session", metavar="NAME",
-                                help="the new session folder's name under --out (default session)")
         _client_options(parser, job=found.job)
     fetch = sub.add_parser("fetch", help="download a job's files (report2.png, tracks.csv, analysis.json, ...)")
     fetch.add_argument("job", metavar="JOB", help="the job's id")
-    fetch.add_argument("--wait-analysis", action="store_true",
-                       help="first wait until the full analysis of its videos is over")
+    fetch.add_argument("--videos", action="store_true", help="the recordings' videos in the delivery too")
     _client_options(fetch, out=True)
-    session = sub.add_parser("session", help="start a new session folder the jobs after it go into")
-    session.add_argument("name", metavar="NAME")
-    _client_options(session, out=True)
 
 
 def _client_options(parser: argparse.ArgumentParser, *, job: bool = False, out: bool = False) -> None:
@@ -105,12 +98,18 @@ def _client_options(parser: argparse.ArgumentParser, *, job: bool = False, out: 
     group.add_argument("--token", help="the kernel's token (default: $ADMET_RIG_TOKEN)")
     group.add_argument("--home", help=f"for a kernel in this process: {HOME_HELP}")
     if job:
+        group.add_argument("--wait-analysis", action="store_true",
+                           help="stay until the rig has measured the recordings and receive the delivery now "
+                                "(else: admet exec fetch JOB later)")
+        group.add_argument("--videos", action="store_true", help="the recordings' videos in the delivery too")
+        group.add_argument("--return-to", metavar="URL", help="submit and disconnect; the rig pushes the delivery "
+                           "to this ADMET kernel once measured (its token from ADMET_RETURN_TOKEN)")
         group.add_argument("--simulated", action="store_true",
                            help="for a kernel in this process: a simulated camera and fluidics, no hardware")
-        group.add_argument("--name", default="", help="the job's name and its folder's (default: the command)")
+        group.add_argument("--name", default="", help="the job's display name (default: the command)")
     if job or out:
         group.add_argument("--out", type=Path, default=Path(JOBS_ROOT),
-                           help=f"the root of the session folders the files go to (default {JOBS_ROOT})")
+                           help=f"the ADMET home for delivered jobs and runs (default {JOBS_ROOT})")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -153,11 +152,10 @@ def run_command(args: argparse.Namespace) -> int:
     """admet exec: ARGS's command on the kernel at --rig ($ADMET_RIG_URL), else on one started here for the call."""
     from admet.kernel import client
 
-    if args.exec_command == "session":
-        print(f"session folder {client.new_session(args.out, args.name)}")
-        return 0
     url = args.rig or os.environ.get(client.ENV_URL, "")
     try:
+        if getattr(args, "return_to", None) and not url:
+            raise client.RigError("--return-to requires --rig or ADMET_RIG_URL")
         if url:
             return _on(args, client.Rig.from_env(url, args.token))
         return _local(args)
@@ -171,7 +169,7 @@ def _on(args: argparse.Namespace, rig: Any, *, local: bool = False) -> int:
     from admet.kernel import client, commands
 
     if args.exec_command == "fetch":
-        client.fetch(rig, args.job, args.out, args.wait_analysis)
+        client.fetch(rig, args.job, args.out, videos=args.videos)
         return 0
     found = commands.get(args.exec_command)
     given = found.given(args)
@@ -180,15 +178,21 @@ def _on(args: argparse.Namespace, rig: Any, *, local: bool = False) -> int:
         for line in found.show(result) if found.show is not None else [json.dumps(result, indent=1)]:
             print(line)
         return 0
-    if found.name == "setup":
-        print(f"session folder {client.new_session(args.out, args.session)}")
     name = args.name or _job_name(found, given)
     if found.name == "run":
         body = {"script": str(given["script"]), "name": name, "keep_video": bool(given.get("keep_video"))}
     else:
         body = {"command": found.name, "args": given, "name": name}
+    if args.return_to:
+        token = os.environ.get("ADMET_RETURN_TOKEN")
+        if not token:
+            raise client.RigError("--return-to requires the receiver token in ADMET_RETURN_TOKEN")
+        body["return_to"] = {"url": args.return_to, "token": token, "videos": bool(args.videos)}
     job = rig.call("POST", "/jobs", body)["id"]
-    state = client.follow(rig, job, args.out, name, local=local)
+    if args.return_to:
+        print(f"Submitted job {job}. Delivery to {args.return_to} after analysis.")
+        return 0
+    state = client.follow(rig, job, args.out, name, local=local, wait=args.wait_analysis, videos=args.videos)
     return 0 if state["state"] == "done" else 1
 
 

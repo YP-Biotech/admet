@@ -41,6 +41,7 @@ class DropletPipeline:
         self.background: np.ndarray | None = None
         self.threshold_value: float | None = None
         self.noise_sigma: float | None = None
+        self.checkpoint = None
         self.frame_count = 0
         self.progress_callback: Callable[[int, str], None] | None = None
         self.frame_callback: Callable[[dict], None] | None = None
@@ -140,15 +141,20 @@ class DropletPipeline:
         roi = self.config.get("video", {}).get("roi")
         width = int(roi[2]) if roi else self.video_reader.get_properties()["width"]    # the frames are cropped
         gate = int(round(width * float(self.detection.get("gate_pct", 50.0)) / 100))
-        self.tracker = Tracker(max_miss=int(tracking.get("max_miss", 2)), gate_x=gate if 0 < gate < width else None)
+        measure_only = processing_config.get("measure_only", False)
+        self.tracker = Tracker(max_miss=int(tracking.get("max_miss", 2)),
+                               gate_x=gate if not measure_only and 0 < gate < width else None)
 
         self.video_reader.seek_frame(start_frame)
         for frame_idx, frame in self.video_reader.get_frame_generator():
+            if self.checkpoint:
+                self.checkpoint()
             absolute = start_frame + frame_idx
             if absolute >= end_frame:
                 break
             result = self._process_frame(frame, absolute)
-            self.spacings.extend(spacings(result["properties"]))
+            if not measure_only:
+                self.spacings.extend(spacings(result["properties"]))
             self.tracker.update(result["properties"], absolute)
             self._cache_detection_assets(result)
             if store_preview_frames and (processed % preview_stride == 0 or processed == total_frames - 1):
@@ -237,7 +243,7 @@ class DropletPipeline:
         np.savez_compressed(chunk_path, points=packed, offsets=np.asarray(offsets, dtype=np.int64),
                             lengths=np.asarray(lengths, dtype=np.int32))
         for idx, (props, _) in enumerate(self.contour_cache_buffer):
-            props["contour_path"] = str(chunk_path)
+            props["contour_path"] = chunk_path.relative_to(self.cache_dir).as_posix()
             props["contour_offset"] = int(offsets[idx])
             props["contour_length"] = int(lengths[idx])
         self.contour_cache_buffer = []
@@ -427,6 +433,27 @@ class DropletPipeline:
         fps = self._fps()
         scale = float(self.config.get("analysis", {}).get("microns_per_pixel", 1.0))
         total_detections = sum(d["count"] for d in self.all_detections)
+        roi = self.config.get("video", {}).get("roi")
+        shape = self.video_reader.get_properties() if self.video_reader else {}
+        measured = {
+            "frame_width": int(roi[2]) if roi else int(shape.get("width") or 0),      # as the rows measure, cropped
+            "frame_height": int(roi[3]) if roi else int(shape.get("height") or 0),
+            "total_droplets": len(tracks),
+            "total_detections": total_detections,
+            "frames_processed": self.frame_count,
+            "frame_data": self.all_detections,
+            "stored_frames": self.stored_frame_data,
+            "analysis": self.config.get("analysis", {}),
+            "detection": dict(self.detection),
+            "threshold": self.threshold_value,
+            "noise_sigma": self.noise_sigma,
+            "tracks": tracks,
+            "cache_dir": str(self.cache_dir) if self.cache_dir else None,
+        }
+        measured.update(speed_px_frame=self.tracker.speed() if self.tracker else 0.0,
+                        channel_width_um=self._channel_width_um())
+        if self.config.get("processing", {}).get("measure_only"):
+            return measured
         diameters = [t["mean_diameter_um"] for t in tracks]
         mean_diameter_um = float(np.mean(diameters)) if diameters else 0.0
         std_diameter_um = float(np.std(diameters)) if diameters else 0.0
@@ -451,14 +478,8 @@ class DropletPipeline:
         else:
             frequency = 0.0
         true_stats, droplet_geometry = self._compute_true_statistics(tracks)
-        roi = self.config.get("video", {}).get("roi")
-        shape = self.video_reader.get_properties() if self.video_reader else {}
         return {
-            "frame_width": int(roi[2]) if roi else int(shape.get("width") or 0),      # as the rows measure, cropped
-            "frame_height": int(roi[3]) if roi else int(shape.get("height") or 0),
-            "total_droplets": len(tracks),
-            "total_detections": total_detections,
-            "frames_processed": self.frame_count,
+            **measured,
             "avg_droplets_per_frame": total_detections / self.frame_count if self.frame_count else 0.0,
             "channel_width_um": self._channel_width_um(),
             "mean_length_um": mean_length_um,
@@ -474,15 +495,7 @@ class DropletPipeline:
             "generation": generation,
             "processing_time": elapsed,
             "fps_achieved": self.frame_count / elapsed if elapsed > 0 else 0.0,
-            "frame_data": self.all_detections,
-            "stored_frames": self.stored_frame_data,
-            "analysis": self.config.get("analysis", {}),
-            "detection": dict(self.detection),
-            "threshold": self.threshold_value,
-            "noise_sigma": self.noise_sigma,
-            "tracks": tracks,
             "trajectory": self.trajectory_meta,
             "true_stats": true_stats,
             "droplet_geometry": droplet_geometry,
-            "cache_dir": str(self.cache_dir) if self.cache_dir else None,
         }

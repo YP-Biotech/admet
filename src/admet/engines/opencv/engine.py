@@ -47,6 +47,7 @@ class OpenCVAnalysisEngine:
                 "row_count": row_count,
                 "sample_id": Path(video_path).stem,
                 "cache_dir": data.get("cache_dir"),
+                "configuration": data["configuration"],
                 "frames_processed": data.get("frames_processed", 0),
                 "total_detections": data.get("total_detections", 0),
                 "total_droplets": data.get("total_droplets", 0),
@@ -72,14 +73,22 @@ class OpenCVAnalysisEngine:
     ) -> tuple[dict[str, Any], int]:
         config = self._config_from_settings(settings, cache_dir=cache_dir)
 
+        if job and job.metadata.get("measurement_set"):
+            config.setdefault("processing", {})["measure_only"] = True
+            config["tracking"].update(min_count=1, trajectory_counter=False)
         pipeline = DropletPipeline(config)
         if job is not None and job.progress is not None:
             pipeline.set_progress_callback(job.progress)
         pipeline.set_video(video_path)
-        data = pipeline.run()
+        pipeline.checkpoint = job.checkpoint if job else None
+        try:
+            data = pipeline.run()
+        finally:
+            pipeline.video_reader.release()
         if "error" in data:
             raise RuntimeError(data["error"])
 
+        data["configuration"] = config
         row_count = self._write_raw_rows(job, data) if job is not None else 0
         return data, row_count
 
@@ -108,6 +117,8 @@ class OpenCVAnalysisEngine:
         )
         row_count += 1
         for frame in result.get("frame_data", []):
+            if job.checkpoint:
+                job.checkpoint()
             frame_index = frame.get("frame")
             job.sink.write(
                 {
@@ -119,7 +130,6 @@ class OpenCVAnalysisEngine:
                     "values": {
                         "frame": frame_index,
                         "count": frame.get("count", 0),
-                        "properties": frame.get("properties", ()),
                     },
                 }
             )
@@ -231,7 +241,7 @@ def pipeline_config(settings: dict[str, Any], *, cache_dir: Path | None = None) 
                      "channel_width_um": settings.get("channel_width_um") or CHANNEL_WIDTH_UM},
     }
     if cache_dir is not None:
-        config["processing"] = {"cache_dir": str(cache_dir)}
+        config["processing"] = {"cache_dir": str(cache_dir), "store_preview_frames": False}
     video_config: dict[str, Any] = {}
     if settings.get("start_frame"):
         video_config["start_frame"] = settings["start_frame"]

@@ -38,12 +38,13 @@ The list comes back as you left it.
 
 | Stage | What you do there |
 |---|---|
-| **1. Files** | **Add folder…** takes a folder of runs (a data folder, the export folder on the server, or one run) and lists every run's videos as samples under their generation condition; **Add files…** takes single videos and image folders. Tick **Use** on the samples to take on; put an image folder into its sample from the picker. The selected sample's first frame and facts are shown below the list. Only ticked files go on to 2. Analyse and 3. Results. |
-| **2. Analyse** | Fill in **µm/px** and **FPS** for every ticked file (red cells are missing; both are prefilled for recordings made by `admet control`), set a file up on its preview when it needs a crop or other detection, then **Analyse all**. It runs every ticked file that has no result yet or whose detection settings changed since, and skips the rest. **Run selected** runs one file; **Stop** ends a run at its next step. |
-| **3. Results** | View only: one row per sample with its numbers, the plots, and **Export…** / **Export plots**. |
+| **1. Runs** | **Add folder…** takes a folder of runs (a data folder, the export folder on the server, or one run) and lists every run's videos as samples under their generation condition; **Add files…** takes single videos and image folders. Tick **Use** on the samples to take on; put an image folder into its sample from the picker. The selected sample's first frame and facts are shown below the list. Only ticked files go on to the stages after it. |
+| **2. Analyse** | How each file is analysed: fill in **µm/px** and **FPS** for every ticked file (red cells are missing; both are prefilled from the recording or the images' metadata), set a file up on its preview when it needs a crop or other detection, then **Run**. A **red** row is analysed (never run, or its detection changed since), a **green** one is done. The engines detect and measure only. **Stop** ends a run at its next step. |
+| **3. Gating** | What is counted, out of the stored rows: one row per analysed sample with the settings that are applied when its rows are read, never by a new run: a video's skipped ends, gate, blur and channel width; an image folder's image limit, inclusions, slide height and the corrections made by hand. A **yellow** row's gating changed since its summary was made; **Apply** recomputes it from the stored rows; **green** is up to date. The selected sample is shown with every stored detection drawn, counted or left out. |
+| **4. Results** | View only: one row per sample with the counted objects' numbers and what gating left out, the plots, and **Export…** / **Export plots**. |
 
 Image folders are analysed with Cellpose and videos with OpenCV; both go through the
-same three stages.
+same four stages.
 
 ## Samples and files
 
@@ -79,7 +80,7 @@ Label what you collected with the sample's id: rename the folder the microscope
 writes so that its name holds the id, anywhere in it, in any case, with the parts
 joined by `-`, `_`, `.`, a space or nothing, the replicate as `r2` or `rep2`:
 `K7Q-03-r2_set101.2026-11-26-14-03-11`, `k7q_03_rep2`. Watch the folder the
-microscope writes into (**Add folder…** on 1. Files) and every folder of
+microscope writes into (**Add folder…** on 1. Runs) and every folder of
 images named with an id is listed by itself and put into the sample of that id,
 in the condition of its video, when the video is there. Put elsewhere or taken out
 by hand, it stays where you put it. A folder with an id no run has is a sample of
@@ -100,7 +101,7 @@ control` when there is one, else from the protocol itself. Runs of one protocol 
 the same setpoints thus fall into one condition on their own, whatever day they
 ran. Type over a condition's line to give it an alias, `Oil 300`; the derived
 condition stays beside it, and every sample of the condition takes the alias in its
-name. Conditions carry through to 3. Results: the table groups its lines by
+name. Conditions carry through to 4. Results: the table groups its lines by
 condition with the condition in a column, every file of a condition shares its hue
 in the plots with a shade per file, and the export carries the condition and the
 replicate of every row. A file in no condition is grouped by its sample name alone.
@@ -156,51 +157,117 @@ diameter, that of the circle of the droplet's area, is kept as a secondary numbe
 labelled *projected diameter*. An image folder's droplets lie free in a slide, so
 their size stays their diameter.
 
-Two kinds of settings. **Frame range, crop, threshold × noise, satellite size and
-min droplet area** change what the pipeline finds in the frames; change one and the
-video is read again. Everything else is applied when the stored rows are read, in
-under a second, so changing it updates Results and the export at once: **µm/px** and
-**FPS** (the engine measures in pixels and frames), the **channel width** (the w of
-L/w), and **skip left / right** (% of
-the width left out, where droplets form and where they leave) and the **gate** (% of
-the width, where droplets are counted as they pass). The run always searches the
-whole width and keeps every droplet; the window and the gate choose among them.
-µm/px and FPS are filled from the recording's own record when control measured
-them, the FPS as the frames arrived and the µm/px from the walls clicked on the
-preview; a typed value wins. Tick *Show detection stages* to see each detection
-step on the preview frame. *Reset file settings* puts the selected file back to
-the defaults and to the recording's µm/px and FPS.
+Two kinds of settings, on two steps. **Frame range, crop, threshold × noise,
+satellite size and min droplet area** change what the pipeline finds in the
+frames; change one and the video is read again: they are the settings of 2.
+Analyse, with **µm/px** and **FPS**. Everything applied when the stored rows are
+read, in under a second, is gating, on [3. Gating](#gating): the window and the
+gate, the blur, the channel width. Tick *Show detection stages* to see each
+detection step on the preview frame. *Reset settings*, by the editor's title, puts
+the selected file back to the defaults and to its scale and FPS. The two editors,
+a video's and an image folder's, are laid out alike: the facts first (the one
+scale line, what the file holds), the engine's own settings, and the frame or
+image with its detection stages.
+
+### One scale
+
+A file has one scale, shown on 1. Runs and in the editor with where it comes
+from, and nothing else. A video's is the µm/px its channel's walls give: the walls measured when
+the recording started, else the walls measured now on the video itself, with the
+recording's channel width (else 125 µm) in the same line; only when no walls are
+found does the scale the record carries from control stand in. An image folder's
+scale is the pixel size written in its images' metadata: an EVOS or Gen5 export is
+a PNG with an OME-XML chunk, and its `PhysicalSizeX` is the µm/px (the stage
+positions and the field in the same chunk are kept with the analysis). The FPS of a
+video is the rate the frames arrived at, from its record. A value typed over
+either is the only other thing the facts show, as *Typed*, and it wins.
 
 To set one thing on many files, type it in the column's header: every ticked file
 whose engine has that setting takes it as soon as the value is entered. The
 **Columns** dropdown above the table chooses which settings are shown as columns
 (µm/px, FPS, the frame range and the detection settings; the frames and crop
 summaries too), and the box in the **Use** header ticks or clears every file at
-once. The **Status** dot says where a file stands: grey not run, blue running,
-green analysed as set up now, amber its detection settings changed since, so
-**Analyse all** will run it again. Every setting column also edits per file, in its row. A value in a header
+once. Every setting column also edits per file, in its row. A value in a header
 lands, for example *Detect inclusions* off on every image folder, or
 one µm/px on every video. Unticked files are left alone.
+
+### Run and the row colours
+
+**Run** is the one action of the stage. Every ticked row is coloured by what Run
+will do to it:
+
+- **red**: analyse. The file was never run, or a detection setting (frame range,
+  crop, threshold, satellite size, min area) changed since its result was made.
+- **green**: done; the result is there as set up now.
+
+The dot in the **Status** column says the same: grey not run, blue running, amber
+its detection changed since, green done. **Stop** ends a run at its next step,
+and the files already finished keep their results. A freshly analysed file gets
+its first summary at once, with its sample's gating as it is, so 4. Results
+has it without a step of your own.
 
 ## Setting an image folder up
 
 Image folders are grouped into frames by name (`…_z01_…a01f001d4.tif`: z-slice and
 frame), min-projected over z and segmented with Cellpose. Cellpose is the slow part
-and runs once per folder: inclusions are always counted after it, and *Detect
-inclusions* only says whether they are shown; a *Frame limit* lower than the frames
-already segmented is applied when read, a higher one segments the new frames. **Slide
-height** is applied when read too: a droplet wider than the chamber it is imaged
-in, 130 to 160 µm in a 100 µm slide, is flattened, and its footprint reads larger
-than the droplet was. With the height given, every droplet wider than it is taken
-as a disc of that height with a rounded rim, and its diameter is that of the
-sphere of the same volume: a 140 µm footprint in a 100 µm slide is a 130 µm
-droplet, 185 µm is 160 µm. A droplet no wider than the slide is as seen, and 0
-turns the correction off. Areas stay the footprints measured. The editor shows each
-image with the stored droplets drawn over it: a circle per droplet with its
-inclusion count. Corrections are made on the image: **click** a droplet to switch
-it off (or back on), **shift-click** to add an inclusion, **alt-click** to remove
-one. They are saved with the project and count on **3. Results** and in the export;
-the stored rows stay as found, and *Clear corrections* drops them.
+and runs once per folder, at the scale in the table; inclusions are always counted
+after it. Everything else about an image folder is gating (see
+[3. Gating](#gating)): the image limit, whether inclusions are shown, the slide
+height and the corrections made by hand. The editor shows each image with the
+stored droplets drawn over it as the engine found them, a circle per droplet with
+its inclusion count. Tick *Show detection stages* to see the selected image
+through the pipeline, as the video editor shows a frame: the image (the
+min-projection, its contrast equalised), the segmentation masks Cellpose found and
+the measured objects (each outline with its equivalent diameter); the stages come
+from the folder's stored run, so they appear once the folder has been run. The
+folder's scale comes from its images' metadata (see [One scale](#one-scale)), and
+an image folder added with **Add files…** whose name carries no sample id is a
+sample of its own, named after the folder.
+
+## Gating
+
+The engines detect and measure once; what is counted out of the rows they stored
+is chosen on **3. Gating**, by the settings that are applied when the rows are
+read, so changing one never runs an engine again. Its table has one row per
+analysed sample with those settings as columns, each dimmed where the sample's
+engine has no such setting; a value typed in a column's header lands on every
+ticked row whose engine takes it, and every column also edits per row.
+
+For a video: **skip left / right** (% of the width left out, where droplets form
+and where they leave) and the **gate** (% of the width, where droplets are counted
+as they pass); the run always searches the whole width and keeps every droplet, and
+the window and the gate choose among them. The **blur**: exposure, the camera's own
+rate and the share of the smear the outline grew by (empty: measured on the video),
+by which each droplet is shorter along the flow. The **channel width**, the w of
+L/w. For an image folder: the **image limit** (a limit lower than the images
+segmented counts the first ones only; a higher one segments the new images on the
+next run), **detect inclusions** (whether the inclusion counts are shown), the
+**slide height** (a droplet wider than the chamber it is imaged in, 130 to 160 µm
+in a 100 µm slide, is flattened and its footprint reads larger than the droplet
+was; with the height given, every droplet wider than it is taken as a disc of that
+height with a rounded rim, and its diameter is that of the sphere of the same
+volume: a 140 µm footprint in a 100 µm slide is a 130 µm droplet, 185 µm is 160
+µm; 0 turns it off, and areas stay the footprints measured), and the
+**corrections** made by hand on the image.
+
+A row is **yellow** when its gating, a setting or a correction, changed since its
+summary was last made, or no summary was made yet; **Apply** then makes the
+summary again from the stored rows, and the row turns **green**. 4. Results and
+the export read every sample with the gating of its last summary, so what they
+show follows Apply; the editor below the table previews the gating as it is.
+
+The editor is the same for both engines: the frame or image (pick it with the
+slider) with every stored detection drawn, counted green and left out red (hover
+one for why). A video's skipped ends are shaded and its gate line drawn; a droplet
+in a skipped end is not counted. An image's droplets carry their inclusion counts
+with the corrections applied, and the corrections are made here: **click** a
+droplet to switch it off (or back on; a switched-off one is dashed), **shift-click**
+to add an inclusion, **alt-click** to remove one; they are saved with the sample
+and *Clear corrections* drops them. Beside the frame: the sample's gating settings
+with the same help as always, the counts (the objects found, the counted, and what
+each part of gating left out: outside the skip zones, beyond the image limit,
+switched off by hand; for a video also how many of the followed droplets crossed
+the gate), and a histogram of the counted objects' sizes.
 
 ## Results
 
@@ -208,11 +275,15 @@ The stage is one page with one table, in the Action Panel: one line per sample
 under its condition's line. Each sample has a tick per source it has, **OpenCV**
 for its video's analysis, **Cellpose** for its image folder's, **Live** for what
 the rig measured while the video was recorded, with that source's numbers beside
-the tick: droplets, **L/w** (with L, W and w under it), the CV of L, the volume
-per droplet (with the flow's under it when known), the projected diameter and the
-rate from OpenCV; diameter, CV and
-inclusions per droplet from Cellpose; rate and CV from the rig, with its state in
-the rig's colour. A source with no number yet says why, *not run* or *stale*. A
+the tick: droplets, **L/w** (the counted objects' median, with the mean, L, W and
+w under it), the CV of L, the volume
+per droplet (with the flow's under it when known), the projected diameter, the
+rate and **Left out**, how many of the objects found gating left out and why
+(outside the skip zones, beyond the image limit, switched off by hand), from
+OpenCV; the median diameter, CV, inclusions per droplet and what was left out from
+Cellpose; rate and CV from the rig, with its state in
+the rig's colour. Every number is over the counted objects, as gated on 3. Gating.
+A source with no number yet says why, *not run* or *stale*. A
 tick off greys its numbers and takes that source out of every plot and the export;
 the ticks are remembered. The table follows each tick at once; the plots are drawn
 again once the ticking has rested for a moment, so ticking several samples is one
@@ -244,7 +315,7 @@ marker (`oil_rep2`, `oil #2`) are replicates of one group and share its hue.
 **Export…** asks for a folder on the server, the last one chosen proposed, and a
 background process writes `analysis_<date>_<time>.tar.gz` there; the page stays
 usable while it works and says when the archive is whole. The archive holds a
-folder of the same name with three files, over what is ticked on 3. Results when
+folder of the same name with three files, over what is ticked on 4. Results when
 Export is pressed and read with the settings of the moment, so window, gate, frame
 limit, slide height and hand corrections are applied:
 
@@ -262,14 +333,20 @@ limit, slide height and hand corrections are applied:
   `live`: droplets, L/w mean and SD, L mean, SD and CV, W mean, the channel width,
   the plug volume of the median droplet and the flow's volume per droplet for
   videos; projected diameter mean, SD and CV, area mean and SD, rate and speed;
-  mean inclusions for image folders, and the rig's state for live rows.
+  mean inclusions for image folders, and the rig's state for live rows; then
+  `l_over_w_median`, `projected_diameter_median_um`, `left_out_count` and
+  `left_out`, what gating left out in words. Every statistic is over the counted
+  objects.
 - `details.json`, everything else: when and with which version, each condition
   with its protocol and setpoints, and each sample with its note and its files,
-  where they came from, their result key, every setting, the scale and fps, and
-  the live QC in full.
+  where they came from, their result key, every setting, the gating (its read
+  settings and corrections) and what it left out, the scale and fps, and the live
+  QC in full.
 
 ## Where results go
 
 - `analyze/results/<key>/` in the home: one folder per file and detection settings,
-  with the detections (`rows.jsonl`) and the summary (`result.json`).
-- `analyze/registry.json`: the folders watched and the file list as left.
+  with the detections (`rows.jsonl`), the engine's summary (`result.json`) and,
+  once Run or Apply made it, `summary.json`: the gating applied and what it left out.
+- `analyze/registry.json`: the folders watched and the file list as left, each
+  file with its settings, the gating among them.

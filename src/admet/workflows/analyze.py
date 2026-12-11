@@ -4,15 +4,15 @@ from .model import EditorSpec, SettingsSpec, Stage, StageAction, StageInstructio
 
 
 def create_analyze_workflow() -> Workflow:
-    """Three steps: pick the files, set each up and run, view what was found."""
+    """Four steps: pick the runs, set how each is analysed and run, gate what is counted, view the results."""
     return Workflow(
         workflow_id="analyze",
         label="Analysis",
         stages=(
             Stage(
                 "files",
-                "1. Files",
-                description="The files to analyse.",
+                "1. Runs",
+                description="The runs to analyse.",
                 instruction_cards=(
                     StageInstruction("Add a folder of runs (a data or export folder), or single videos and image "
                                      "folders, to analyse.", guard="not has_matrix_rows"),
@@ -20,7 +20,7 @@ def create_analyze_workflow() -> Workflow:
                                      "images and live QC. Tick Use on the ones to take on; put an image folder "
                                      "into its sample from the picker. Then go to 2. Analyse."),
                 ),
-                settings_panel=SettingsSpec("matrix", title="Files"),
+                settings_panel=SettingsSpec("matrix", title="Runs"),
                 actions=(
                     StageAction("Add folder…", "browse_folder"),
                     StageAction("Add files…", "browse_source", variant="secondary"),
@@ -32,33 +32,50 @@ def create_analyze_workflow() -> Workflow:
                 "analyse",
                 "2. Analyse",
                 action="analyze",
-                description="Set each file up and run.",
+                description="How each file is analysed: its engine's detection and measurement.",
                 instruction_cards=(
-                    StageInstruction("No files ticked. Tick Use on 1. Files.", guard="not has_targets"),
+                    StageInstruction("No files ticked. Tick Use on 1. Runs.", guard="not has_targets"),
                     StageInstruction("Fill in µm/px and FPS for every ticked file: the red cells are missing.",
                                      guard="not targets_ready"),
-                    StageInstruction("Analyse all runs every ticked file that has no result yet or whose detection "
-                                     "settings changed since. Select a file only to crop it or change its detection."),
+                    StageInstruction("Run analyses every red ticked file: never run, or its detection changed since; "
+                                     "a green one is done. The engines detect and measure only; what is counted is "
+                                     "chosen on 3. Gating. Select a file to crop it or change its detection."),
                 ),
                 settings_panel=SettingsSpec("matrix", title="Ticked files"),
                 actions=(
-                    StageAction("Analyse all", "analyze", guard="targets_ready", completes=True),
-                    StageAction("Run selected", "analyze_selected", guard="selected_ready", variant="secondary"),
+                    StageAction("Run", "run", guard="targets_ready", completes=True),
                     StageAction("Stop", "stop_analysis", guard="running", variant="warning"),
-                    StageAction("Reset ticked", "reset_ticked_settings", guard="has_targets", variant="secondary"),
-                    StageAction("Reset file settings", "reset_row_settings", guard="has_selected",
-                                variant="secondary"),
                 ),
                 editor=EditorSpec("file_editor"),
             ),
             Stage(
+                "gating",
+                "3. Gating",
+                description="What is counted, out of the stored rows.",
+                instruction_cards=(
+                    StageInstruction("Nothing analysed yet. Run the ticked files on 2. Analyse.",
+                                     guard="not has_analysed"),
+                    StageInstruction("Gating is applied when the stored rows are read, never by a new run: a video's "
+                                     "skipped ends, gate, blur and channel width; an image folder's image limit, "
+                                     "inclusions, slide height and the corrections made by hand. A yellow row's "
+                                     "gating changed since its summary: Apply recomputes it from the stored rows. "
+                                     "Select a sample to see what is counted."),
+                ),
+                settings_panel=SettingsSpec("matrix", title="Analysed samples"),
+                actions=(
+                    StageAction("Apply", "apply_gating", guard="has_analysed", completes=True),
+                ),
+                editor=EditorSpec("gating_editor"),
+            ),
+            Stage(
                 "results",
-                "3. Results",
-                description="What the analysis found.",
+                "4. Results",
+                description="What the analysis found, as gated.",
                 instruction_cards=(
                     StageInstruction("Nothing analysed yet. Run the ticked files on 2. Analyse.",
                                      guard="not has_results"),
-                    StageInstruction("View only. Export takes the ticked files' results."),
+                    StageInstruction("View only: the counted objects' numbers, as gated on 3. Gating. Export takes "
+                                     "the ticked files' results."),
                 ),
                 settings_panel=SettingsSpec("results", title="Per file"),
                 actions=(

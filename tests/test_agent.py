@@ -30,15 +30,9 @@ TINY = {"oil": 0.5, "m1": 0.5, "m2": 0.5}
 
 class AgentCase(unittest.TestCase):
     def setUp(self):
-        from dataclasses import replace
-
-        from admet import guards
-
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.home = AdmetHome(tmp.name).ensure()
-        quick_rest = tuple(replace(c, hold_s=0.2) if c.field == "rest" else c for c in guards.CHECKS)
-        self.enterContext(mock.patch.object(guards, "CHECKS", quick_rest))     # the simulated pressures lag
 
     def start(self, budget=None, analyse=None, simulated=False):
         agent = Agent(self.home, TOKEN, budget, simulated=simulated)
@@ -125,32 +119,18 @@ class AgentTests(AgentCase):
         self.assertIn("ValueError: bad", failed["error"])
         self.assertEqual(self.call("GET", "/runs/../admet.db")[0], 403)                  # nothing outside the runs
         self.assertEqual(self.call("GET", f"/jobs/{job['id']}/files/../script.py")[0], 404)
-        self.assertEqual(json.loads(self.call("GET", "/runs")[1]), [])                   # no job recorded
+        self.assertEqual(set(json.loads(self.call("GET", "/runs")[1])), {word + "/" for word in job["runs"] + failed["runs"]})
 
-    def test_a_spent_budget_stops_the_job_and_every_job_after_it(self):
-        agent = self.start({"oil": 4000.0, "m1": 0.5, "m2": 700.0})
-        script = """
-import time
-service.do("connect_fluidics", {"simulated": True}); service.do("apply_corrections")
-doc = {"name": "f", "steps": [{"name": "f", "sensor_setpoints": {"1": 60}, "trigger_type": "time",
-        "trigger_params": {"duration_s": 20}, "timeout_s": 40, "on_complete": "zero"}]}
-service.execute_protocol_plan(service.plan_protocol("run_json_protocol", {"protocol": doc})["plan_id"])
-while True:
-    check()
-    time.sleep(0.1)
-"""
-        job = self.wait(self.submit(script))
-        self.assertEqual(job["state"], "cancelled", job["error"])
-        self.assertIn("m1", job["error"])
-        self.assertEqual(agent.budget.tripped, ["m1"])
-        self.assertEqual(self.call("POST", "/jobs", {"script": "pass"})[0], 409)          # refused from now on
-        end = time.monotonic() + 10                   # the stop lands on the protocol's own thread
-        while agent.service.state()["running"] and time.monotonic() < end:
-            time.sleep(0.05)
-        self.assertFalse(agent.service.state()["running"])
-        agent.service.do("disconnect_fluidics")
+    def test_a_spent_budget_counts_usage_and_accepts_the_next_job(self):
+        agent = self.start(TINY)
+        source = object()
+        agent.budget.update(source, {1: 0.0})
+        agent.budget.update(source, {1: 2.0})
+        self.assertEqual(agent.budget.used["m1"], 2.0)
+        job = self.wait(self.submit("check(); RESULT = 7"))
+        self.assertEqual(job["result"], 7)
 
-    def test_a_video_the_job_recorded_becomes_a_frame_grid_and_goes(self):
+    def test_a_video_the_job_recorded_gets_a_frame_grid(self):
         import cv2
 
         agent = self.start()
@@ -173,7 +153,7 @@ writer.release()
         self.assertEqual(self.call("GET", f"/runs/{word}/grid.png")[1], (folder / "grid.png").read_bytes())
         job = self.analysed(job["id"])
         self.assertEqual(job["analysis"][word]["state"], "done")
-        self.assertFalse((folder / f"{word}-1.avi").exists())
+        self.assertTrue((folder / f"{word}-1.avi").exists())
         self.assertTrue((folder / "run.db").exists())
         self.assertFalse((agent.jobs_dir / job["id"] / "grid.png").exists())                 # no copies in the job's
         grid = cv2.imread(str(folder / "grid.png"), cv2.IMREAD_GRAYSCALE)
@@ -192,10 +172,10 @@ writer.release()
         folder = Path(self.home.runs_dir) / word
         self.assertEqual(job["analysis"][word]["state"], "done")
         self.assertTrue((folder / f"{word}-1.avi").exists())
-        self.assertTrue((folder / "analysis.json").exists())
+        self.assertTrue((self.home.root / job["analysis"][word]["report_path"] / "analysis.json").exists())
         self.assertTrue(json.loads((Path(self.home.jobs_dir) / job["id"] / "job.json").read_text())["keep_video"])
 
-    def test_a_video_encoded_after_the_job_ended_still_becomes_its_grid_and_goes(self):
+    def test_a_video_encoded_after_the_job_ended_still_gets_its_grid(self):
         agent = self.start()
         agent.encode_wait = 5.0
         script = OPEN_RUN + """
@@ -224,7 +204,7 @@ threading.Thread(target=encode).start()
         self.assertTrue((folder / "grid.png").is_file())
         self.assertEqual(self.call("GET", f"/jobs/{job['id']}/files/grid.png")[1], (folder / "grid.png").read_bytes())
         self.analysed(job["id"])
-        self.assertFalse((folder / f"{word}-1.avi").exists())
+        self.assertTrue((folder / f"{word}-1.avi").exists())
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg is not installed")
     def test_a_run_of_two_segments_leaves_its_grids_and_its_data_with_the_video_frame_of_each_row(self):
@@ -270,7 +250,7 @@ rundb.write_timeline(folder / "run.db", rows, 1, 1)
         self.assertEqual((at["qc", "12:00:05.000"]["video"], at["qc", "12:00:05.000"]["frame"]), (f"{word}-1.avi", "30"))
         self.assertEqual((at["qc", "12:00:25.000"]["video"], at["qc", "12:00:25.000"]["frame"]), (f"{word}-2.avi", "50"))
         self.assertEqual((at["fluidics", "12:00:01.000"]["frame"], at["qc", "12:00:15.000"]["frame"]), ("", ""))
-        self.assertFalse(list(Path(self.home.runs_dir).rglob("*.avi")))
+        self.assertEqual(len(list(Path(self.home.runs_dir).rglob("*.avi"))), 2)
 
     def test_a_console_that_stops_taking_lines_never_stops_a_job_nor_the_status(self):
         release = threading.Event()
@@ -306,8 +286,10 @@ rundb.write_timeline(folder / "run.db", rows, 1, 1)
 
         job_id = self.submit("wait_for_user('swap the tubes')")
         self.waiting(job_id)
-        self.call("POST", f"/jobs/{job_id}/cancel", {})
-        self.assertEqual(self.wait(job_id)["state"], "cancelled")
+        with mock.patch.object(type(agent.service), "emergency_stop") as estop:
+            self.call("POST", f"/jobs/{job_id}/cancel", {})
+            self.assertEqual(self.wait(job_id)["state"], "cancelled")
+        estop.assert_not_called()                                              # a cancel ends at rest, never zeroes
 
         lines = queue.Queue()
         threading.Thread(target=agent.read_console, args=(lines.get,), daemon=True).start()
@@ -636,7 +618,7 @@ def fake_analyser(frames=10, delay=0.0, log=None, fail=None, droplets=300):
 
 
 class FullAnalysisTests(AgentCase):
-    def test_a_recorded_video_is_measured_after_the_job_its_files_kept_and_the_video_removed(self):
+    def test_a_recorded_video_and_its_measurements_are_kept_after_the_job(self):
         console = io.StringIO()
         with mock.patch.object(agent_module, "_CONSOLE", Console(console)):
             self.start(analyse=fake_analyser())
@@ -645,16 +627,17 @@ class FullAnalysisTests(AgentCase):
         folder = Path(self.home.runs_dir) / word
         entry = job["analysis"][word]
         self.assertEqual((entry["state"], entry["progress"], entry["droplets"]), ("done", 100.0, 300))
+        reports = self.home.root / entry["report_path"]
         for name in ("report2.png", "tracks.csv", "analysis.json"):
-            self.assertTrue((folder / name).is_file(), name)
+            self.assertTrue((reports / name).is_file(), name)
             self.assertIn(name, job["files"])
-            self.assertEqual(self.call("GET", f"/jobs/{job['id']}/files/{name}")[1], (folder / name).read_bytes())
-        self.assertFalse((folder / f"{word}-1.avi").exists())
-        summary = json.loads((folder / "analysis.json").read_text())
+            self.assertEqual(self.call("GET", f"/jobs/{job['id']}/files/{name}")[1], (reports / name).read_bytes())
+        self.assertTrue((folder / f"{word}-1.avi").exists())
+        summary = json.loads((reports / "analysis.json").read_text())
         self.assertEqual((summary["total_droplets"], summary["microns_per_pixel"], summary["scale_source"]),
                          (300, 2.0, "optics"))
         self.assertEqual(summary["steady"]["rate_hz"], 100.0)
-        rows = list(csv.DictReader(io.StringIO((folder / "tracks.csv").read_text())))
+        rows = list(csv.DictReader(io.StringIO((reports / "tracks.csv").read_text())))
         self.assertEqual((len(rows), rows[1]["t_s"]), (300, "0.0100"))
         saved = json.loads((Path(self.home.jobs_dir) / job["id"] / "job.json").read_text())
         self.assertEqual(saved["analysis"][word]["state"], "done")
@@ -675,15 +658,15 @@ import json
                                                           "start_s": 0.0, "end_s": 9.0}]}))
 """
         job = self.analysed(self.wait(self.submit(script))["id"])
-        folder = Path(self.home.runs_dir) / job["runs"][0]
+        reports = self.home.root / job["analysis"][job["runs"][0]]["report_path"]
         self.assertIn("steps.csv", job["files"])
-        rows = list(csv.DictReader(io.StringIO((folder / "steps.csv").read_text())))
+        rows = list(csv.DictReader(io.StringIO((reports / "steps.csv").read_text())))
         self.assertEqual([(r["step"], r["start_s"], r["end_s"], r["droplets"], r["steady"]) for r in rows],
                          [("step 1", "3.0000", "9.0000", "600", "1")])
-        summary = json.loads((folder / "analysis.json").read_text())
+        summary = json.loads((reports / "analysis.json").read_text())
         self.assertEqual((summary["channel_width_um"], summary["l_over_w"], summary["length_um"]), (40.0, 1.0, 40.0))
         self.assertEqual(summary["steps"][0]["l_over_w"], 1.0)
-        header = (folder / "tracks.csv").read_text().splitlines()[0].split(",")
+        header = (reports / "tracks.csv").read_text().splitlines()[0].split(",")
         self.assertTrue({"length_um", "width_um", "l_over_w", "volume_nl"} <= set(header))
 
     def test_a_video_left_unmeasured_is_measured_when_the_agent_starts(self):
@@ -704,15 +687,13 @@ import json
         job = self.analysed(jobs.name)
         self.assertEqual(job["analysis"]["20261201_120000_a"]["state"], "done")
         self.assertTrue({"report2.png", "tracks.csv", "analysis.json"} <= set(job["files"]))
-        self.assertFalse((runs / "20261201_120000_a" / "a_step01.avi").exists())
+        self.assertTrue((runs / "20261201_120000_a" / "a_step01.avi").exists())
+        reports = self.home.analyze_dir / "reports" / "20261201_130000_b" / "b_step01"
         end = time.monotonic() + 10
-        while not (runs / "20261201_130000_b" / "analysis.json").exists() and time.monotonic() < end:
+        while not (reports / "analysis.json").exists() and time.monotonic() < end:
             time.sleep(0.05)
-        self.assertTrue((runs / "20261201_130000_b" / "report2.png").is_file())
-        end = time.monotonic() + 5                                                       # no job's: goes too
-        while (runs / "20261201_130000_b" / "b_step01.avi").exists() and time.monotonic() < end:
-            time.sleep(0.05)
-        self.assertFalse((runs / "20261201_130000_b" / "b_step01.avi").exists())
+        self.assertTrue((reports / "report2.png").is_file())
+        self.assertTrue((runs / "20261201_130000_b" / "b_step01.avi").exists())
         self.assertFalse((runs / "20261201_140000_c" / "report2.png").exists())
 
     def test_a_failed_analysis_keeps_the_video_and_says_so(self):
@@ -840,7 +821,7 @@ class AgentChunkTests(AgentCase):
         return write_train(Path(home.runs_dir) / self.RUN / "x_step01.avi")
 
     def outputs(self, home):
-        folder = Path(home.runs_dir) / self.RUN
+        folder = home.analyze_dir / "reports" / self.RUN / "x_step01"
         summary = json.loads((folder / "analysis.json").read_text())
         summary.pop("analysis_s")
         return (folder / "tracks.csv").read_text(), summary
@@ -881,7 +862,7 @@ class AgentChunkTests(AgentCase):
                       console.getvalue())
         self.assertEqual(len(runs), 2)
         self.assertFalse((folder / ".analysis").exists())
-        self.assertFalse((folder / "x_step01.avi").exists())
+        self.assertTrue((folder / "x_step01.avi").exists())
         third = self.agent(other)
         third._analyse(third._analyses.pop(0))
         self.assertEqual(self.outputs(self.home), self.outputs(other))
@@ -1021,93 +1002,29 @@ class SimulatedAgentTests(AgentCase):
         self.assertEqual(tag["frames_written"], recording["frames_recorded"])
         self.assertAlmostEqual(tag["acquisition_fps"], recording["acquisition_fps"], delta=20)
         record = agent.service.runs.open(word).read()
-        self.assertEqual((record["kind"], record["job"], record["name"], record["session"]), ("command", job["id"], "stepped", None))
+        self.assertEqual((record["kind"], record["job"], record["name"], record["session"]), ("command", job["id"], "t", None))
         self.assertEqual((record["camera"]["camera_height"], record["optics"]["microns_per_pixel"]), (80, 2.5))
         self.assertEqual([r["recording_id"] for r in record["recordings"]], [f"{word}-1"])
         self.assertEqual(record["recording"]["video_path"], f"{word}-1.avi")
         [listed] = agent.service.runs.list()
         self.assertEqual((listed["run_id"], listed["name"], listed["recordings"], listed["state"]),
-                         (word, "stepped", [f"{word}-1"], "completed"))
+                         (word, "t", [f"{word}-1"], "completed"))
         self.assertEqual(json.loads((run / "steps.json").read_text())["steps"][0]["name"], "step 1")
         self.assertFalse((agent.jobs_dir / job["id"] / "steps.json").exists())
         shown = json.loads(self.call("POST", "/commands/jobs", {})[1])
         self.assertEqual((shown[-1]["id"], shown[-1]["runs"]), (job["id"], [word]))
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg is not installed")
-    def test_a_camera_moved_mid_step_pauses_at_rest_and_restarts_the_step_in_a_new_segment(self):
-        from admet import guards, rig_commands
-        from admet.engines.acquisition.camera import simulated
-
-        from admet.core import full_analysis
-
-        seed_simulated_rig(self.home)
-        self.enterContext(mock.patch.object(simulated, "FPS", 400.0))
-        self.enterContext(mock.patch.multiple(rig_commands, LEAD_S=0.2, TAIL_S=0.3, WARMUP_S=0.3))
-        self.enterContext(mock.patch.object(guards, "REFERENCE_S", 0.5))
-        self.enterContext(mock.patch.object(full_analysis, "STEP_SKIP_S", 0.5))     # 2 s steps still give a row
-        agent = self.start(simulated=True, analyse=fake_analyser())
-        events, set_pressures = [], rig_commands.set_pressures
-
-        def apply(service, values):
-            values = tuple(float(v) for v in values)
-            events.append(values)
-            set_pressures(service, values)
-            if values == (790.0, 410.0, 520.0) and events.count(values) == 1:     # the chip moves under the camera
-                agent.service.engine("acquisition").camera.device._frames = simulated.frames_at(320, 80, 0, 10)
-
-        def window(context, sensor_s, roi_s, width_um, *, again=False, must_accept=False, ask=True):
-            events.append(("window", again, must_accept, ask))
-            self.enterContext(mock.patch.object(simulated, "WALLS", (5.0, 55.0)))   # the chip stays where it moved to
-            return ({"offset_x": 0, "offset_y": 0}, {"channel_width_um": 125.0, "frame": [320, 80],
-                                                     "microns_per_pixel": 2.5, "wall_px": [15.0, 65.0]})
-
-        self.enterContext(mock.patch.object(rig_commands, "set_pressures", apply))
-        self.enterContext(mock.patch.object(rig_commands, "_place_camera", window))
-        job = self.wait(self.submit("RESULT = rig.stepped(steps=[(700, 300, 400), (790, 410, 520)], hold_s=2.0, "
-                                    "guards={'walls': {'hold_s': 0.4}, 'scale': {'hold_s': 0.4}, 'frames': {'hold_s': 1.0}})"),
-                        seconds=60)
-        self.assertEqual(job["state"], "done", job["error"])
-        rest = tuple(rig_commands.REST)
-        self.assertEqual(events, [(700.0, 300.0, 400.0), (790.0, 410.0, 520.0), rest, ("window", True, True, True),
-                                  (790.0, 410.0, 520.0), (790.0, 410.0, 520.0), rest])     # warm-up, then the step
-        pause, = job["result"]["pauses"]
-        self.assertTrue(pause["why"].startswith("camera moved: "), pause)
-        self.assertEqual((pause["step"], pause["segment_before"], pause["segment_after"]), (2, 1, 2))
-        self.assertEqual(([round(w) for w in pause["walls_before"]], pause["walls_after"]), ([15, 65], [15.0, 65.0]))
-        self.assertEqual([round(w) for w in pause["walls_seen"]], [5, 55])
-        self.assertEqual([step["step"] for step in job["result"]["steps"]], [1, 2])
-        self.assertEqual(len(job["result"]["recording"]["segments"]), 2)
-        guard_events = job["result"]["guard_events"]
-        trips = [e for e in guard_events if e["kind"] == "trip" and e["check"] in ("walls", "scale", "frames")]
-        self.assertEqual([(t["check"], t["action"], t["step"]) for t in trips],
-                         [("walls", ["pause_and_ask", "repeat_step"], 2)])
-        references = [e for e in guard_events if e["kind"] == "reference"]        # the start, then after the window
-        self.assertEqual([[round(w) for w in r["walls"]] for r in references], [[15, 65], [5, 55]])
-        self.assertEqual([r["session"] for r in references], [None, None])     # the rig has optics, no session
-        [word] = job["runs"]                                                   # one run, two segments inside it
-        run = Path(self.home.runs_dir) / word
-        document = json.loads((run / "steps.json").read_text())
-        self.assertEqual([(s["name"], s["segment"], s["video"]) for s in document["steps"]],
-                         [("step 1", 1, f"{word}-1.avi"), ("step 2 (interrupted)", 1, f"{word}-1.avi"),
-                          ("step 2", 2, f"{word}-2.avi")])
-        self.assertEqual([(s["segment"], s["recording_id"], s["video"]) for s in document["segments"]],
-                         [(1, f"{word}-1", f"{word}-1.avi"), (2, f"{word}-2", f"{word}-2.avi")])   # beside steps.json
-        self.assertEqual([s["video"] for s in job["result"]["recording"]["segments"]], [f"{word}-1.avi", f"{word}-2.avi"])
-        self.assertEqual(document["pauses"][0]["step"], 2)
-        self.assertEqual([e["check"] for e in document["guard_events"]], [e["check"] for e in guard_events])
-        self.assertEqual(job["thumbnails"], [f"{word}-1.grid.png", f"{word}-2.grid.png"])
-        record = agent.service.runs.open(word).read()
-        self.assertEqual([r["recording_id"] for r in record["recordings"]], [f"{word}-1", f"{word}-2"])
-        self.assertEqual([r["video_path"] for r in record["recordings"]], [f"{word}-1.avi", f"{word}-2.avi"])
-        self.assertEqual(agent.service.runs.list()[0]["recordings"], [f"{word}-1", f"{word}-2"])
-        analysed = self.analysed(job["id"])
-        self.assertEqual({key: a["state"] for key, a in analysed["analysis"].items()},
-                         {f"{word}/{word}-1.avi": "done", f"{word}/{word}-2.avi": "done"})   # one analysis per segment
-        steps = {n: [row["step"] for row in csv.DictReader(io.StringIO((run / f"{word}-{n}.steps.csv").read_text()))]
-                 for n in (1, 2)}
-        self.assertEqual(steps, {1: ["step 1", "step 2 (interrupted)"], 2: ["step 2"]})   # each segment its own steps
-        self.assertTrue({f"{word}-{n}.{name}" for n in (1, 2) for name in ("report2.png", "tracks.csv", "steps.csv", "analysis.json")}
-                        <= set(analysed["files"]))
+    def test_guard_acknowledgement_finishes_the_script_at_rest(self):
+        from admet import guards
+        self.start(simulated=True)
+        with mock.patch.object(guards.Guard, "check", side_effect=guards.GuardTrip("walls", "moved", 12)):
+            job_id = self.submit("rig.stepped(steps=[(790,410,520)], hold_s=0.2, record=False)\nraise AssertionError('replayed')")
+            waiting = self.waiting(job_id)
+            self.assertIn("the chip is at rest", waiting["waiting"])
+            self.call("POST", f"/jobs/{job_id}/continue", {})
+            job = self.wait(job_id)
+        self.assertEqual((job["state"], job["result"]["outcome"]), ("done", "paused_at_rest"))
 
     def test_a_temporary_home_is_made_fresh_and_removed_with_its_log(self):
         root = temp_home()
@@ -1133,8 +1050,8 @@ class JobsIndexTests(AgentCase):
         done = self.wait(self.submit("RESULT = 7"))
         failed = self.wait(self.submit("raise ValueError('bad')"))
         rows = JobStore(self.home.database).list()
-        self.assertEqual([(row["id"], row["name"], row["state"], row["runs"]) for row in rows],
-                         [(done["id"], "t", "done", []), (failed["id"], "t", "failed", [])])
+        self.assertEqual([(row["id"], row["name"], row["state"], len(row["runs"])) for row in rows],
+                         [(done["id"], "t", "done", 1), (failed["id"], "t", "failed", 1)])   # a job owns a run from dispatch
         self.assertTrue(all(row["submitted_at"] and row["started_at"] and row["ended_at"] for row in rows))
         JobStore(self.home.database).save({**rows[0], "id": "20261210_090000_abcdef", "state": "running",
                                            "submitted_at": "2999-01-01T00:00:00", "runs": ["otter"]})   # a kernel died on it
@@ -1149,7 +1066,7 @@ class JobsIndexTests(AgentCase):
         self.assertEqual(again.jobs["20261210_090000_abcdef"].runs, ["otter"])
         listed = commands.get("jobs")(again, limit=2)
         self.assertEqual([(j["id"], j["state"], j["runs"]) for j in listed],
-                         [(failed["id"], "failed", []), ("20261210_090000_abcdef", "cancelled", ["otter"])])
+                         [(failed["id"], "failed", failed["runs"]), ("20261210_090000_abcdef", "cancelled", ["otter"])])
         self.assertEqual(JobStore(self.home.database).list()[-1]["state"], "cancelled")      # written back
         self.assertEqual(json.loads((self.home.jobs_dir / "20261210_090000_abcdef" / "job.json").read_text())["state"],
                          "cancelled")
@@ -1163,7 +1080,7 @@ class BudgetTests(unittest.TestCase):
         budget.update(first, {0: 104.0, 1: 2.0, 2: 0.0})
         budget.update(first, {0: 103.0, 1: 2.0, 2: 0.0})                  # a falling reading is no delivery
         budget.update(second, {0: 0.0, 1: 0.0, 2: 0.0})                   # reconnected: counters from 0
-        self.assertEqual(budget.update(second, {0: 7.0, 1: 2.0, 2: 0.0}), ["oil"])
+        self.assertEqual(budget.update(second, {0: 7.0, 1: 2.0, 2: 0.0}), [])
         self.assertEqual((budget.used["oil"], budget.used["m1"]), (11.0, 4.0))
         self.assertEqual(budget.as_dict()["source"], "default")
         budget.reset({"oil": 20.0, "m1": 5.0, "m2": 5.0}, "session 3")           # setup: counters over, baseline kept

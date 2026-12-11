@@ -1053,6 +1053,19 @@ class AcquisitionEngine:
     def acknowledge_camera_frame(self) -> None:
         self._camera.acknowledge_frame()
 
+    def camera_recording_run(self) -> str | None:
+        camera = self._camera.acquisition
+        writer = camera.writer if camera and camera.recording else None
+        directory = getattr(writer, "output_dir", None)
+        return Path(directory).name if directory else None
+
+    def preview_frame(self):
+        """Latest published preview image, safe for readers to retain."""
+        return self._camera.latest_frame()
+
+    def timestamped_preview(self):
+        return self._camera.timestamped_preview()
+
     def camera_stats(self) -> dict[str, Any]:
         """The live camera's latest statistics and resulting rate (CameraController.live_stats)."""
         return self._camera.live_stats()

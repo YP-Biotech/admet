@@ -13,28 +13,10 @@ in the agent's console while no job waits is a command (``help`` lists them from
 rig's commands, sent as ordinary jobs, and status, cancel and estop, so the rig works without the
 network too. A command that needs the rig is refused on an analysis-only kernel.
 
-A job that records opens one run, runs/<word>/, with its first recording; every further recording
-of the job (a stepped that paused and resumed) is another segment of that run, <word>-<n>.avi, so
-one command execution is one run however often the camera stopped. The liquid budget is the
-agent's, not the script's: it counts what the flow sensors deliver on each channel and, once a
-channel has given its share, zeroes every channel, stops the job and refuses any job after it. Its
-limits come from the latest session's setup (details.budget), else the default, and setup resets
-them. After each job every video the job recorded, once encoded, becomes a grid of 128 of its
-frames, denser towards its start and end, each frame tinted green where the live QC passed then; a
-video that gives no grid stays, and the job's warnings say so. Everything else the run wrote stays.
-The job's run leaves, in its folder, its grids, data.csv (its timeline with the video and frame of
-each row) and report.png (pressures, flows and live QC over time); the job's files, fetched by
-clients, are its own and its run's.
-
-Each video with a grid is then measured in full, every frame, by a thread of its own at a lower
-priority and only while no job runs: a job that starts pauses it within a frame, and it goes on once
-the job has ended. It leaves report2.png (the full analysis against the live QC, droplet size as
-L/w), tracks.csv, steps.csv (when the run's steps.json says where its steps were) and analysis.json
-beside the run's other files, and the video is removed (unless the agent keeps videos, or the job asked
-to keep its own); a video
-whose analysis fails stays. The analysis goes in chunks of 20 s of video, each kept in the run's
-.analysis folder once measured: an agent that stops (Ctrl+C, a crash) loses the chunk under way
-only, and a video left unmeasured is measured from its last kept chunk once the agent starts again.
+A job owns its keyword run from dispatch. Acquisition keeps videos, sensor data and the QC report
+in runs/<word>. Idle time measures each recording into analyze/results. The sender receives the
+job, its runs and analysis over the authenticated delivery endpoint. The liquid counters are
+telemetry. The generation guards pause at rest until acknowledged.
 """
 
 from __future__ import annotations
@@ -136,10 +118,6 @@ class Budget:
                 self._last[index] = volume
                 if name in self.used and volume > previous and not self.on_hold:
                     self.used[name] += volume - previous
-            over = [name for name in self.limits if self.used[name] >= self.limits[name]]
-            for name in over:
-                if name not in self.tripped:
-                    self.tripped.append(name)
             return list(self.tripped)
 
     def as_dict(self) -> dict[str, Any]:
@@ -163,6 +141,7 @@ class Job:
     started_at: str = ""
     ended_at: str = ""
     cancel: threading.Event = field(default_factory=threading.Event)
+    generating: threading.Event = field(default_factory=threading.Event)
     thumbnails: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     waiting: str = ""                             # what the job waits for the person at the rig to do
@@ -176,11 +155,21 @@ class Job:
     def files(self) -> list[str]:
         """The job's own files, then its runs' (prefixed with the run's word when it has several):
         the reports and analyses, never the videos nor run.db."""
-        found = sorted(p.name for p in self.folder.iterdir() if p.is_file()) if self.folder.is_dir() else []
+        found = sorted(p.name for p in self.folder.iterdir() if p.is_file() and not p.name.startswith(".")) if self.folder.is_dir() else []
         for word in self.runs:
             folder = self._run_folder(word)
             if folder is not None:
                 found += [f"{self._prefix(word)}{name}" for name in run_files(folder)]
+        found.extend(self.report_files())
+        return sorted(set(found))
+
+    def report_files(self) -> dict[str, Path]:
+        found = {}
+        for entry in list(self.analysis.values()):
+            if entry.get("report_path") and entry["run"] in self.runs:
+                folder = self.folder.parent.parent / "analyze" / "reports" / entry["run"] / Path(entry["video"]).stem
+                for name in run_files(folder):
+                    found[self._prefix(entry["run"]) + name] = folder / name
         return found
 
     def file(self, name: str) -> Path | None:
@@ -193,7 +182,7 @@ class Job:
             prefix, folder = self._prefix(word), self._run_folder(word)
             if folder is not None and name.startswith(prefix) and name[len(prefix):] in run_files(folder):
                 return folder / name[len(prefix):]
-        return None
+        return self.report_files().get(name)
 
     def _prefix(self, word: str) -> str:
         return "" if len(self.runs) == 1 else f"{word}."
@@ -236,9 +225,8 @@ class Job:
                    runs_dir=folder.parent.parent / "runs")
 
     def save(self) -> None:
-        self.folder.mkdir(parents=True, exist_ok=True)
-        (self.folder / "job.json").write_text(json.dumps(self.summary(lines=OUTPUT_LINES), indent=1, default=str),
-                                              encoding="utf-8")
+        from admet.core.files import write_atomic
+        write_atomic(self.folder / "job.json", json.dumps(self.summary(lines=OUTPUT_LINES), indent=1, default=str))
 
     def warn(self, text: str) -> None:
         """A warning kept with the job, in its output and on the agent's console."""
@@ -553,14 +541,16 @@ class Agent:
         self.jobs_dir = Path(home.jobs_dir)
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
         self.jobs_store = JobStore(home.database)
+        from admet.kernel.live import LiveRun
+        self.live = LiveRun()
         self._load_jobs()
         self._queue: list[Job] = []
         self._wake = threading.Condition()
         self._stop = threading.Event()
         self.current: Job | None = None
-        from admet.core.full_analysis import analyse_video
+        from admet.kernel.measure import measure_recording
 
-        self.analyse = analyse_video                  # (video, fps, optics, wait, progress, keep=) -> its tracks and scale
+        self.analyse = measure_recording                  # (video, fps, optics, wait, progress, keep=) -> its tracks and scale
         self._analyses: list[Analysis] = []
         self._gate = threading.Condition()            # a job running and the analysis under way, kept apart
         self._job_active = False
@@ -576,6 +566,12 @@ class Agent:
             if job.state in ("queued", "running"):
                 job.state, job.error = "cancelled", f"the kernel stopped while the job was {row['state']}"
                 job.ended_at = job.ended_at or datetime.now().isoformat(timespec="seconds")
+                for word in job.runs:
+                    if not self.service.runs.exists(word):
+                        continue
+                    run = self.service.runs.open(word)
+                    if run.read().get("job") == job.id:
+                        run.update(state="cancelled", job_state="cancelled", job_ended_at=job.ended_at)
                 self.jobs_store.save(job.indexed())
                 with contextlib.suppress(OSError):
                     job.save()
@@ -597,24 +593,27 @@ class Agent:
         return not found.needs or self.rig is not False
 
     # -- jobs ------------------------------------------------------------------------------------
-    def submit(self, script: str, name: str = "", *, keep_video: bool = False) -> Job:
-        if self.budget.tripped:
-            raise RuntimeError(f"the liquid budget is spent on {', '.join(self.budget.tripped)}; once the reservoirs "
-                               f"are refilled, setup sets the new budget (or restart admet serve)")
+    def submit(self, script: str, name: str = "", *, keep_video: bool = False, return_to=None) -> Job:
+        from admet.kernel.delivery import return_address
+        from admet.core.files import write_atomic
+        destination = return_address(return_to) if return_to is not None else None
         job_id = f"{datetime.now():%Y%m%d_%H%M%S}_{uuid.uuid4().hex[:6]}"
         job = Job(job_id, name or job_id, script, self.jobs_dir / job_id, keep_video=keep_video,
                   runs_dir=Path(self.home.runs_dir))
         job.folder.mkdir(parents=True)
         (job.folder / "script.py").write_text(script, encoding="utf-8")
+        job.save()
         self.jobs[job_id] = job
         self.jobs_store.save(job.indexed())
         say(f"job {job.name} ({job_id}) received: {_headline(script)}")
+        if destination:
+            write_atomic(self.home.root / ".outbox" / f"{job_id}.json", json.dumps(destination))
         with self._wake:
             self._queue.append(job)
             self._wake.notify()
         return job
 
-    def submit_command(self, name: str, args: dict[str, Any], job_name: str = "") -> Job:
+    def submit_command(self, name: str, args: dict[str, Any], job_name: str = "", *, return_to=None) -> Job:
         """The registered job command NAME with ARGS (as JSON gives them, or Python values) as a job;
         ValueError for arguments the command does not take, RuntimeError when this kernel cannot run it."""
         from admet.kernel import commands
@@ -626,7 +625,8 @@ class Agent:
             raise RuntimeError(f"{name} needs the {found.needs}: this kernel is analysis only (no instruments); "
                                "start admet serve at the rig, or with --simulated")
         valid = found.validate(args)
-        return self.submit(found.job_script(valid), job_name or name, keep_video=bool(valid.get("keep_video")))
+        return self.submit(found.job_script(valid), job_name or name, keep_video=bool(valid.get("keep_video")),
+                           return_to=return_to)
 
     def run_service(self, name: str, args: dict[str, Any]) -> list[str]:
         """The registered service command NAME run now with ARGS; its result as lines for the console."""
@@ -644,12 +644,17 @@ class Agent:
         return [CONSOLE_HEADER, *commands.help_lines(self.can_run)]
 
     def cancel(self, job_id: str) -> Job:
+        """A queued job is dropped; a running one is told to stop and ends the way its command ends,
+        the chip at the session's rest. Only ``estop`` drops every channel to zero."""
         job = self.jobs[job_id]
         job.cancel.set()
         if job.state == "queued":
             job.state = "cancelled"
-        elif job.state == "running":
-            self.estop("job cancelled")
+            job.ended_at = datetime.now().isoformat(timespec="seconds")
+            job.save()
+            self.jobs_store.save(job.indexed())
+            with self._gate:
+                self._gate.notify_all()
         return job
 
     def proceed(self, job_id: str, text: str = "") -> Job:
@@ -726,11 +731,8 @@ class Agent:
         self.jobs_store.save(job.indexed())
         started = time.time()
         say(f"job {job.name} started")
-        self.service.begin_job(job.id)
 
         def check() -> None:
-            if self.budget.tripped:
-                raise Cancelled(f"liquid budget spent on {', '.join(self.budget.tripped)}")
             if job.cancel.is_set():
                 raise Cancelled("cancelled")
 
@@ -762,7 +764,7 @@ class Agent:
         from admet.kernel import commands
 
         context = rig_commands.Context(self.service, job.folder, check, self.budget, wait_for_user, self.simulated,
-                                       keep_video=job.keep_video)
+                                       keep_video=job.keep_video, generating=job.generating)
         namespace = commands.namespace(context)
         handler = _LogLines(job)
         logging.getLogger("admet").addHandler(handler)
@@ -770,9 +772,18 @@ class Agent:
         sys.stdout = proxy
         state = "failed"                                   # the job ends once its recordings are settled
         try:
+            def link_run(word):
+                job.runs.append(word)
+                self.jobs_store.save(job.indexed())
+                job.save()
+
+            self.service.begin_job(job.id, job.name, on_run=link_run)
             exec(compile(job.script, f"{job.name}.py", "exec"), namespace)
+            self.service.wait_for_job_plans(check)
             job.result, state = _plain(namespace.get("RESULT")), "done"
-        except (Cancelled, rig_commands.RunStopped) as exc:
+        except rig_commands.GenerationPaused as exc:
+            state, job.result = "done", {"outcome": "paused_at_rest", "reason": str(exc)}
+        except Cancelled as exc:
             state, job.error = "cancelled", str(exc)
         except BaseException as exc:                       # a script's SystemExit too: the agent stays up
             job.error = "".join(traceback.format_exception(exc))[-4000:]
@@ -783,7 +794,7 @@ class Agent:
             logging.getLogger("admet").removeHandler(handler)
             job.ended_at = datetime.now().isoformat(timespec="seconds")
             job.keep_video = job.keep_video or context.keep_video
-            job.runs = self.service.end_job()
+            job.runs = self.service.end_job() or job.runs
             try:
                 job.thumbnails = self._settle_videos(job, state)
             except Exception as exc:
@@ -792,6 +803,8 @@ class Agent:
             job.state = state
             job.save()
             self.jobs_store.save(job.indexed())
+            with self._gate:
+                self._gate.notify_all()
             used = ", ".join(f"{name} {spent['used_ul']:g}/{spent['limit_ul']:g} uL"
                              for name, spent in self.budget.as_dict().items() if isinstance(spent, dict))
             reason = f": {job.error.strip().splitlines()[-1]}" if job.error else ""
@@ -817,6 +830,8 @@ class Agent:
             prefix = "" if len(job.runs) == 1 else f"{word}."
             unfinished = self._wait_for_encodes(folder)
             for name, why in unfinished.items():
+                job.analysis[f"{word}/{name}"] = {"run": word, "video": name, "state": "failed",
+                                                   "progress": 0, "error": why}
                 job.warn(f"no frame grid for {word}/{name}: {why}; what it recorded is kept")
             videos = [video for video in sorted(folder.glob("*.avi")) if not video.name.endswith(".part.avi")]
             spans = [_video_span(video, read_recording_tag(video)) for video in videos]
@@ -838,13 +853,18 @@ class Agent:
                     grid = frame_grid(video, folder / "grid.png" if len(videos) == 1 else None,
                                       qc_rows=qc, fps=span[2] if span else 0.0)
                 except Exception as exc:
-                    job.warn(f"no frame grid for {word}/{video.name}, the video is kept: {exc}")
-                    continue
-                made.append(f"{prefix}{grid.name}")
+                    job.warn(f"no frame grid for {word}/{video.name}: {exc}")
+                else:
+                    made.append(f"{prefix}{grid.name}")
                 self._queue_analysis(Analysis(word, folder, video, "" if len(videos) == 1 else f"{video.stem}.",
                                               job, self.keep_videos or job.keep_video))
             with contextlib.suppress(Exception):
-                self.service.runs.open(word).update(job_state=state, job_ended_at=job.ended_at)
+                outcome = job.result.get("outcome") if isinstance(job.result, dict) else None
+                run_state = "completed" if state == "done" else state
+                if outcome == "paused_at_rest":
+                    run_state = outcome
+                self.service.runs.open(word).update(state=run_state, outcome=outcome,
+                                                    job_state=state, job_ended_at=job.ended_at)
         return made
 
     def _wait_for_encodes(self, folder: Path) -> dict[str, str]:
@@ -916,7 +936,9 @@ class Agent:
                 self.analysing, self._working = item, True
             try:
                 self._analyse(item)
-            except Exception:
+            except Exception as exc:
+                item.entry.update(state="failed", error=str(exc), paused=False)
+                self._save(item.job)
                 log.exception("the analysis of %s failed", item.name)
             finally:
                 with self._gate:
@@ -954,7 +976,9 @@ class Agent:
         entry = item.entry
         tag = read_recording_tag(item.video) or {}
         fps = float(tag.get("acquisition_fps") or 0.0)
-        optics = dict(self.service.rig().get("optics") or {})
+        from admet.core.runs import Run
+        record = Run(item.folder).read()
+        optics = {**(record.get("optics") or {}), **(tag.get("optics") or {})}
         entry.update(state="running", progress=0.0, paused=False)
         self._save(item.job)
         size = item.video.stat().st_size / 1e6 if item.video.is_file() else 0.0
@@ -962,6 +986,7 @@ class Agent:
         started = time.monotonic()
         try:
             result = self.analyse(item.video, fps, optics, self._hold, _Progress(item, started), keep=item.kept)
+            entry["result_id"] = result.get("result_id")
             self._hold()
             info = self._write_analysis(item, result | {"first_frame_at": tag.get("first_frame_at"),
                                                         "channel_width_um": result.get("channel_width_um")
@@ -988,15 +1013,15 @@ class Agent:
         shutil.rmtree(item.kept, ignore_errors=True)
         with contextlib.suppress(OSError):
             item.kept.parent.rmdir()                  # when no other video's chunks are kept there
-        if not item.keep_video:
-            item.video.unlink(missing_ok=True)
+
         entry.update(state="done", progress=100.0, paused=False, droplets=info["total_droplets"],
                      seconds=info["analysis_s"])
+        entry["result_id"] = info.get("result_id")
         self._save(item.job)
         steady = info["steady"]
         say(f"analysis of {item.name} done in {info['analysis_s']:.1f} s: {info['total_droplets']} droplets, "
             f"{steady['rate_hz'] or 0:g} Hz, L/w {steady['l_over_w'] or 0:g}, CV of L {steady['cv_length_percent'] or 0:g} %"
-            f" in the steady window; {len(info['steps'])} steps, {len(info['sequence']['groups'])} size groups,"
+            f" ({'steady window' if steady['found'] else 'whole recording'}); {len(info['steps'])} steps, {len(info['sequence']['groups'])} size groups,"
             f" alternation {info['sequence'].get('alternation_index') or 0:g}")
 
     def _write_analysis(self, item: Analysis, result: dict[str, Any], seconds: float) -> dict[str, Any]:
@@ -1021,16 +1046,22 @@ class Agent:
                 "analysis_s": round(seconds, 2), "pipeline_frequency_hz": result.get("frequency_hz"),
                 **summarise(tracks, rows, fps, frames, steps=steps, **sizes),
                 "sequence": sequence_analysis(tracks, fps, frames, scale or 1.0)}
+        result_id = result.get("result_id")
+        directory = self.home.analyze_dir / "reports" / item.run / item.video.stem
+        directory.mkdir(parents=True, exist_ok=True)
+        info.update(result_id=result_id, report_path=directory.relative_to(self.home.root).as_posix())
+        item.entry.update(result_id=result_id, report_path=info["report_path"])
         notes = [f"scale {scale:.4g} um/px from {info['scale_source']}",
                  f"{frames} frames at {fps:g} fps, analysed in {seconds:.1f} s"]
-        written = [write_tracks(tracks, fps, item.folder / f"{item.stem}tracks.csv", **sizes),
-                   draw_analysis_report(tracks, rows, fps, item.folder / f"{item.stem}report2.png",
+        written = [write_tracks(tracks, fps, directory / f"{item.stem}tracks.csv", **sizes),
+                   draw_analysis_report(tracks, rows, fps, directory / f"{item.stem}report2.png",
                                         title=f"{item.run}  {item.video.name}  full analysis", frames=frames,
                                         notes=notes, steps=steps, **sizes)]
         if info["steps"]:
-            written.append(write_steps(info["steps"], item.folder / f"{item.stem}steps.csv"))
-        summary = item.folder / f"{item.stem}analysis.json"
-        summary.write_text(json.dumps(info, indent=1, default=str), encoding="utf-8")
+            written.append(write_steps(info["steps"], directory / f"{item.stem}steps.csv"))
+        summary = directory / f"{item.stem}analysis.json"
+        from admet.core.files import write_atomic
+        write_atomic(summary, json.dumps(info, indent=1, default=str))
         return info
 
     def _save(self, job: Job | None) -> None:
@@ -1049,6 +1080,12 @@ class Agent:
         runs = Path(self.home.runs_dir)
         if not runs.is_dir():
             return
+        for job in self.jobs.values():
+            for entry in job.analysis.values():
+                if (entry["state"] in ("pending", "running") and
+                        not (runs / entry["run"] / entry["video"]).is_file()):
+                    entry.update(state="failed", paused=False, error="Recording missing on kernel restart")
+                    self._save(job)
         owners = {run: job for job in self.jobs.values() for run in job.runs}
         for folder in sorted(runs.iterdir()):
             if not folder.is_dir() or not RUN_ID.fullmatch(folder.name):
@@ -1058,7 +1095,17 @@ class Agent:
             several = len(videos) > 1 or any(folder.glob("*.analysis.json"))     # a sibling measured and gone
             for video in videos:
                 stem = f"{video.stem}." if several else ""
-                if video.name in encoding or (folder / f"{stem}analysis.json").exists():
+                report = self.home.analyze_dir / "reports" / folder.name / video.stem / f"{stem}analysis.json"
+                job = owners.get(folder.name)
+                if report.is_file() and job:
+                    with contextlib.suppress(OSError, ValueError, KeyError):
+                        info = json.loads(report.read_text(encoding="utf-8"))
+                        key = folder.name if not stem else f"{folder.name}/{video.name}"
+                        job.analysis[key] = {"run": folder.name, "video": video.name, "state": "done",
+                                             "progress": 100, "droplets": info["total_droplets"], "seconds": info["analysis_s"],
+                                             "result_id": info.get("result_id"), "report_path": info["report_path"]}
+                        self._save(job)
+                if video.name in encoding or (folder / f"{stem}analysis.json").exists() or report.is_file():
                     continue
                 job = owners.get(folder.name)
                 self._queue_analysis(Analysis(folder.name, folder, video, stem, job,
@@ -1066,20 +1113,16 @@ class Agent:
                 say(f"analysis of {folder.name}/{video.name} queued: left unmeasured when the agent last stopped")
 
     def watch_budget(self) -> None:
-        """Read the sensors' volumes a few times a second; a channel over its share stops everything."""
+        """Read the sensors' volumes a few times a second; report usage without interrupting jobs."""
         while not self._stop.is_set():
             try:
                 engine = self.service.engine("acquisition")
+                word, _, _ = self.live.activity(self, engine)
+                self.live.sample(word, engine)
                 acquisition = getattr(engine, "_acquisition", None)
                 if acquisition is not None and acquisition.is_alive():
                     volumes = {i: float(acquisition.get_volume(i)) for i in CHANNELS}
-                    before = list(self.budget.tripped)
-                    over = self.budget.update(acquisition, volumes)
-                    if over and over != before:
-                        log.error("liquid budget spent on %s: every channel zeroed", ", ".join(over))
-                        self.estop(f"liquid budget spent on {', '.join(over)}")
-                        if self.current is not None:
-                            self.current.cancel.set()
+                    self.budget.update(acquisition, volumes)
             except Exception:
                 log.debug("budget reading failed", exc_info=True)
             self._stop.wait(0.2)
@@ -1267,6 +1310,24 @@ def handler_for(agent: Agent) -> type[BaseHTTPRequestHandler]:
                     since = int(parse_qs(urlparse(self.path).query).get("since", ["0"])[0] or 0)
                     return self._send(200, {**job.summary(lines=OUTPUT_LINES), "output": job.output[since:],
                                             "output_count": len(job.output)})
+                if len(parts) == 3 and parts[0] == "jobs" and parts[2] == "delivery":
+                    from admet.kernel import delivery
+                    job = agent.jobs[parts[1]]
+                    with agent._gate:
+                        available = agent._gate.wait_for(lambda: delivery.ready(job) or agent._stop.is_set(), timeout=15)
+                    if not available or not delivery.ready(job):
+                        return self._send(202, {"state": job.state})
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/zip")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.close_connection = True
+                    try:
+                        delivery.stream(agent, job, self.wfile,
+                                        videos=parse_qs(urlparse(self.path).query).get("videos") == ["1"])
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                    return
                 if len(parts) == 4 and parts[0] == "jobs" and parts[2] == "files":
                     found = agent.jobs[parts[1]].file(parts[3])
                     if found is None:
@@ -1293,15 +1354,24 @@ def handler_for(agent: Agent) -> type[BaseHTTPRequestHandler]:
                 return
             parts = [p for p in urlparse(self.path).path.strip("/").split("/") if p]
             try:
+                if len(parts) == 2 and parts[0] == "deliveries":
+                    import zipfile
+                    from admet.kernel.delivery import accept
+                    try:
+                        folder = accept(agent, self.rfile, int(self.headers.get("Content-Length") or 0), parts[1])
+                    except (zipfile.BadZipFile, KeyError, TypeError, ValueError) as exc:
+                        return self._send(400, {"error": str(exc)})
+                    agent.jobs[parts[1]] = Job.saved(folder)
+                    return self._send(200, {"received": parts[1]})
                 if parts == ["jobs"]:
                     body = self._body()
                     if body.get("command"):
                         job = agent.submit_command(str(body["command"]), dict(body.get("args") or {}),
-                                                   str(body.get("name") or ""))
+                                                   str(body.get("name") or ""), return_to=body.get("return_to"))
                     else:
                         job = agent.submit(str(body.get("script") or ""), str(body.get("name") or ""),
-                                           keep_video=bool(body.get("keep_video")))
-                    return self._send(201, {"id": job.id})
+                                           keep_video=bool(body.get("keep_video")), return_to=body.get("return_to"))
+                    return self._send(201, {"id": job.id, "delivery": f"/jobs/{job.id}/delivery"})
                 if len(parts) == 2 and parts[0] == "commands":
                     from admet.kernel import commands
 
@@ -1330,8 +1400,10 @@ def handler_for(agent: Agent) -> type[BaseHTTPRequestHandler]:
 
 def start(agent: Agent) -> None:
     """The agent's worker, its budget watch and its analysis started, each a daemon thread."""
-    for target, name in ((agent.worker, "AgentWorker"), (agent.watch_budget, "AgentBudget"),
-                         (agent.analyser, "AgentAnalysis")):
+    from admet.kernel.delivery import dispatch
+    from admet.kernel.generation_window import watch_windows
+    for target, name in ((lambda: dispatch(agent), "AgentDelivery"), (agent.worker, "AgentWorker"), (agent.watch_budget, "AgentBudget"),
+                         (agent.analyser, "AgentAnalysis"), (lambda: watch_windows(agent), "GenerationWindow")):
         threading.Thread(target=target, name=name, daemon=True).start()
 
 
